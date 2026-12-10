@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #0b0e11;
+  --color-panel: #12161c;
+  --color-panel2: #1a1e24;
+  --color-line: #21262e;
+  --color-line2: #2b3139;
+  --color-up: #0ecb81;
+  --color-down: #f6465d;
+  --color-accent: #f0b90b;
+  --color-muted: #848e9c;
+  --color-faint: #5e6673;
+}
+
+/* 全站直角：任何元素的圆角一律归零 */
+*, *::before, *::after {
+  border-radius: 0 !important;
+}
+
+html, body {
+  background: var(--color-bg);
+  color: #eaecef;
+  font-family: "Inter", ui-sans-system, system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection { background: #f0b90b; color: #000; }
+
+* { scrollbar-width: thin; scrollbar-color: #2b3139 transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2b3139; border: 2px solid #0b0e11; }
+::-webkit-scrollbar-thumb:hover { background: #3d4450; }
+
+@keyframes flashUp {
+  0% { background-color: rgba(14,203,129,0.22); }
+  100% { background-color: transparent; }
+}
+@keyframes flashDown {
+  0% { background-color: rgba(246,70,93,0.22); }
+  100% { background-color: transparent; }
+}
+.flash-up { animation: flashUp 0.55s ease-out; }
+.flash-down { animation: flashDown 0.55s ease-out; }
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+.pulse-dot { animation: pulseDot 1.1s ease-in-out infinite; }
+
+input[type="number"]::-webkit-inner-spin-button { opacity: 0.35; }

@@ -1,0 +1,79 @@
+openapi: 3.0.3
+info:
+  title: Binance Trader API
+  description: 小盘币种实时监控与自动化交易系统 HTTP 接口（Echo）。行情恒为真实币安，执行通道恒为实盘（未启用时拒单）。
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /api/health:
+    get:
+      summary: 健康检查
+      responses: { "200": { description: OK } }
+  /api/status:
+    get:
+      summary: 全局状态（熔断/延迟/权重/余额/今日盈亏/监控池规模）
+      responses: { "200": { description: Status } }
+  /api/symbols:
+    get:
+      summary: 监控池扫描快照数组（1m/5m/15m 涨跌、量比、价差、波动率）
+      responses: { "200": { description: Snapshot[] } }
+  /api/symbols/{symbol}/candles:
+    get:
+      summary: 1m K 线（窗口聚合，含启动回填的真实历史）
+      parameters:
+        - { name: symbol, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 60, maximum: 300 } }
+      responses: { "200": { description: Candle[] } }
+  /api/config:
+    get:
+      summary: 读取当前生效配置
+      responses: { "200": { description: Config } }
+    put:
+      summary: 热更新策略/风控/过滤阈值（密钥与基址字段不可经 HTTP 修改）
+      requestBody: { content: { application/json: { schema: { type: object } } } }
+      responses:
+        { "200": { description: Updated Config }, "400": { description: Validation error } }
+  /api/strategy/toggle:
+    post:
+      summary: 启停策略引擎
+      requestBody: { content: { application/json: { schema: { type: object, properties: { enabled: { type: boolean } } } } } }
+      responses: { "200": { description: Updated Config } }
+  /api/killswitch:
+    post:
+      summary: 熔断开关（true 暂停新开仓）
+      requestBody: { content: { application/json: { schema: { type: object, properties: { halted: { type: boolean } } } } } }
+      responses: { "200": { description: Status } }
+  /api/positions:
+    get:
+      summary: 当前持仓列表
+      responses: { "200": { description: Position[] } }
+  /api/positions/{symbol}/close:
+    post:
+      summary: 平仓指定币种
+      parameters: [{ name: symbol, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
+      responses: { "200": { description: "{order, realizedPnlUsdt}" }, "400": { description: Error } }
+  /api/positions/close-all:
+    post:
+      summary: 紧急全平所有持仓
+      responses: { "200": { description: "{closed: n}" } }
+  /api/orders/manual:
+    post:
+      summary: 手动下单（LONG/SHORT，金额受风控上限约束）
+      requestBody: { content: { application/json: { schema: { type: object, required: [symbol], properties: { symbol: { type: string }, side: { type: string }, usdt: { type: number } } } } } }
+      responses: { "200": { description: Order }, "400": { description: Error } }
+  /api/orders:
+    get:
+      summary: 历史订单（最新在前）
+      parameters: [{ name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }]
+      responses: { "200": { description: Order[] } }
+  /api/signals:
+    get:
+      summary: 历史信号（最新在前）
+      parameters: [{ name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }]
+      responses: { "200": { description: Signal[] } }
+  /ws:
+    get:
+      summary: WebSocket 实时推送（snapshot/signal/order/positions/status/config 事件）
+      responses: { "101": { description: Switching Protocols } }

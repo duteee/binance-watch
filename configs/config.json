@@ -1,0 +1,49 @@
+{
+  "server": {
+    "addr": ":8080"
+  },
+  "market": {
+    "feed": "binance",
+    "universe": "spot",
+    "maxQuoteVolume24h": 5000000,
+    "minQuoteVolume24h": 200000,
+    "maxSymbols": 300,
+    "excludeStable": true,
+    "refreshIntervalSec": 300
+  },
+  "strategy": {
+    "enabled": true,
+    "priceChange1mPct": 3,
+    "priceDrop5mPct": 4,
+    "volumeSurgeRatio": 5,
+    "volumeSurgeWindowMin": 60,
+    "spreadExpandPct": 1.5,
+    "cooldownMin": 10
+  },
+  "risk": {
+    "capitalUsdt": 100000,
+    "maxOrderUsdt": 2000,
+    "maxOpenPositions": 5,
+    "dailyLossLimitUsdt": 3000,
+    "takeProfitPct": 8,
+    "stopLossPct": 4,
+    "trailingStopPct": 3
+  },
+  "execution": {
+    "mode": "live",
+    "orderType": "MARKET"
+  },
+  "binance": {
+    "liveTrading": false,
+    "apiKeyEnv": "BINANCE_API_KEY",
+    "apiSecretEnv": "BINANCE_API_SECRET",
+    "weightLimitPerMin": 1200,
+    "apiBase": "https://data-api.binance.vision",
+    "wsBase": "wss://data-stream.binance.vision"
+  },
+  "notify": {
+    "webhookUrl": ""
+  },
+  "feedModeEffective": "binance",
+  "universeType": "spot"
+}
