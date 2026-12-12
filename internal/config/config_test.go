@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -33,5 +34,70 @@ func TestLoadNormalizesLegacyFeed(t *testing.T) {
 	}
 	if got := m.Get().Market.Feed; got != "binance" {
 		t.Fatalf("legacy feed must normalize to binance, got %s", got)
+	}
+}
+
+func TestScannerConfigHotUpdate(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(p, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 旧配置文件无 scanner 段时应回退默认窗口，且默认含 24h 窗口（86400 由迁移并入）。
+	if got := m.Get().Scanner; len(got.ChangeWindowsSec) != 4 || got.ChangeWindowsSec[3] != 86400 || !got.ShowChange24h || got.VolatilityWindowSec != 900 {
+		t.Fatalf("scanner defaults wrong: %+v", got)
+	}
+	patch := m.Get()
+	patch.Scanner = ScannerConfig{ChangeWindowsSec: []int{1800, 30, 120, 120}, VolatilityWindowSec: 300, ShowChange24h: false}
+	if _, err := m.Update(patch); err != nil {
+		t.Fatalf("update scanner: %v", err)
+	}
+	got := m.Get().Scanner
+	if len(got.ChangeWindowsSec) != 3 || got.ChangeWindowsSec[0] != 30 || got.ChangeWindowsSec[1] != 120 || got.ChangeWindowsSec[2] != 1800 {
+		t.Fatalf("scanner windows not normalized/applied: %+v", got)
+	}
+	if got.VolatilityWindowSec != 300 || got.ShowChange24h {
+		t.Fatalf("scanner vol/show24h wrong: %+v", got)
+	}
+	if ws := m.Get().ScannerWindows(); len(ws) != 3 {
+		t.Fatalf("ScannerWindows() = %v", ws)
+	}
+	// 落盘后重载仍生效。
+	m2, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2 := m2.Get().Scanner; len(got2.ChangeWindowsSec) != 3 || got2.ChangeWindowsSec[2] != 1800 || got2.ShowChange24h {
+		t.Fatalf("scanner not persisted: %+v", got2)
+	}
+}
+
+func TestSetUniverseRuntime(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(p, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetUniverseRuntime("coinm"); err != nil {
+		t.Fatal(err)
+	}
+	got := m.Get()
+	if got.Market.Universe != "coinm" || !strings.Contains(got.Binance.APIBase, "dapi.binance.com") {
+		t.Fatalf("coinm runtime switch wrong: universe=%s apiBase=%s", got.Market.Universe, got.Binance.APIBase)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), "coinm") {
+		t.Fatal("runtime switch must persist to config file")
+	}
+	if err := m.SetUniverseRuntime("bogus"); err == nil {
+		t.Fatal("invalid universe must be rejected")
 	}
 }

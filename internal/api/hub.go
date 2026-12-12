@@ -4,32 +4,96 @@ import (
 	"encoding/json"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-// Hub 前端 WebSocket 广播中枢。
+// Hub 前端 WebSocket 广播中枢（actor 模型）：每个连接有独立的写协程与缓冲队列，
+// Broadcast 只做非阻塞投递——慢客户端只会丢自己的消息（前端可轮询 REST 补齐），
+// 不再像旧实现那样串行写全部连接，一个卡死客户端阻塞全场并挡住 Register/Unregister。
+const wsSendBuffer = 64
+
+type wsClient struct {
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+	once sync.Once
+}
+
+// close 幂等关闭客户端（注销与写协程退出都可调用）。
+func (c *wsClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
+// deliver 非阻塞投递一帧：队列满即丢弃（慢客户端降级，不反压全局广播）。
+func (c *wsClient) deliver(b []byte) {
+	select {
+	case c.send <- b:
+	default:
+		slog.Debug("ws client send buffer full, dropping message")
+	}
+}
+
+func (c *wsClient) sendEvent(typ string, data any) {
+	b, err := json.Marshal(wsEvent{Type: typ, Data: data})
+	if err == nil {
+		c.deliver(b)
+	}
+}
+
+// writeLoop 本客户端唯一的写协程（gorilla ws 写必须串行）：写失败即注销回收。
+func (c *wsClient) writeLoop(h *Hub) {
+	defer h.Unregister(c)
+	for {
+		select {
+		case <-c.done:
+			return
+		case b := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := c.conn.WriteMessage(websocket.TextMessage, b); err != nil {
+				slog.Debug("ws write failed, unregistering client", "err", err)
+				return
+			}
+		}
+	}
+}
+
 type Hub struct {
 	mu      sync.RWMutex
-	clients map[*websocket.Conn]*sync.Mutex
+	clients map[*wsClient]struct{}
 }
 
-func NewHub() *Hub { return &Hub{clients: map[*websocket.Conn]*sync.Mutex{}} }
+func NewHub() *Hub { return &Hub{clients: map[*wsClient]struct{}{}} }
 
-func (h *Hub) Register(c *websocket.Conn) {
+// Register 登记新连接并启动其写协程，返回句柄供定向投递/注销。
+func (h *Hub) Register(conn *websocket.Conn) *wsClient {
+	c := &wsClient{
+		conn: conn,
+		send: make(chan []byte, wsSendBuffer),
+		done: make(chan struct{}),
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.clients[c] = &sync.Mutex{}
-	slog.Debug("ws client connected", "clients", len(h.clients))
+	h.clients[c] = struct{}{}
+	n := len(h.clients)
+	h.mu.Unlock()
+	slog.Debug("ws client connected", "clients", n)
+	go c.writeLoop(h)
+	return c
 }
 
-func (h *Hub) Unregister(c *websocket.Conn) {
+// Unregister 注销并关闭连接（与写协程退出路径共用，幂等）。
+func (h *Hub) Unregister(c *wsClient) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	delete(h.clients, c)
-	_ = c.Close()
+	h.mu.Unlock()
+	c.close()
 }
 
+// Broadcast 向全部在线连接非阻塞分发同一帧字节（只序列化一次）。
 func (h *Hub) Broadcast(v any) {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -37,14 +101,8 @@ func (h *Hub) Broadcast(v any) {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	for c, wm := range h.clients {
-		wm.Lock()
-		_ = c.SetWriteDeadline(deadlineNowPlus())
-		if err := c.WriteMessage(websocket.TextMessage, b); err != nil {
-			// 写失败的连接在读循环中回收，这里只记录
-			slog.Debug("ws broadcast write failed", "err", err)
-		}
-		wm.Unlock()
+	for c := range h.clients {
+		c.deliver(b)
 	}
 }
 

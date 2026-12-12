@@ -3,6 +3,7 @@ module binance-trader
 go 1.24.0
 
 require (
+	github.com/expr-lang/expr v1.17.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/labstack/echo/v4 v4.13.4
 )

@@ -11,13 +11,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"binance-trader/internal/config"
 	"binance-trader/internal/model"
+	"binance-trader/internal/util"
 )
 
-// WeightTracker 解析币安响应头权重，接近上限时主动降频非核心请求。
+// WeightTracker 以响应头 X-MBX-USED-WEIGHT-1M 为准记录当前分钟窗口已用权重。
+// 无观测超过 60 秒视为窗口翻转并归零（近似值，仅用于主动降频判断）。
 type WeightTracker struct {
 	mu          sync.Mutex
 	used        int
@@ -32,6 +35,7 @@ func NewWeightTracker(limit int) *WeightTracker {
 	return &WeightTracker{limit: limit, windowStart: time.Now()}
 }
 
+// Observe 在每次 REST 响应后调用，以响应头权重更新已用值与窗口起点。
 func (w *WeightTracker) Observe(header string) {
 	if header == "" {
 		return
@@ -58,7 +62,8 @@ func (w *WeightTracker) Used() int {
 
 func (w *WeightTracker) Limit() int { return w.limit }
 
-// Allow 在预留安全边际内是否可发请求（核心 95%，非核心 75%）。
+// Allow 按预留边际判断是否可发请求：核心请求保留到 95%，非核心到 75% 即停发，
+// 给突发流量与重试留额度，避免触发 429/418。
 func (w *WeightTracker) Allow(est int, core bool) bool {
 	frac := 0.95
 	if !core {
@@ -67,7 +72,7 @@ func (w *WeightTracker) Allow(est int, core bool) bool {
 	return float64(w.Used()+est) < float64(w.limit)*frac
 }
 
-// BinanceFeed 真实行情：exchangeInfo 发现 + 全市场 miniTicker/bookTicker 双连接热备。
+// BinanceFeed 真实行情：exchangeInfo 发现 + 全市场完整 ticker/bookTicker 双连接热备。
 type BinanceFeed struct {
 	cfgMu  sync.RWMutex // 保护 cfg 热更新与并发读
 	cfg    config.Config
@@ -75,6 +80,9 @@ type BinanceFeed struct {
 	wt     *WeightTracker
 	mu     sync.Mutex
 	cumVol map[string]float64
+	// ws 压缩协商结果只打一次日志（进程级），避免重连风暴刷屏。
+	wsCompLogged atomic.Bool
+	wsCompWarned atomic.Bool
 }
 
 func NewBinanceFeed(cfg config.Config) *BinanceFeed {
@@ -106,34 +114,22 @@ func (f *BinanceFeed) restPath(p string) string {
 	return strings.TrimRight(f.getCfg().Binance.APIBase, "/") + p
 }
 
-func (f *BinanceFeed) exchangeInfoPath() string {
-	if f.getCfg().Market.Universe == "spot" {
-		return "/api/v3/exchangeInfo"
-	}
-	return "/fapi/v1/exchangeInfo"
-}
+func (f *BinanceFeed) exchangeInfoPath() string { return f.adapter().exchangeInfoPath }
 
-func (f *BinanceFeed) ticker24Path() string {
-	if f.getCfg().Market.Universe == "spot" {
-		return "/api/v3/ticker/24hr"
-	}
-	return "/fapi/v1/ticker/24hr"
-}
+func (f *BinanceFeed) ticker24Path() string { return f.adapter().tickerPath }
 
-func (f *BinanceFeed) tickerPricePath() string {
-	if f.getCfg().Market.Universe == "spot" {
-		return "/api/v3/ticker/price"
-	}
-	return "/fapi/v1/ticker/price"
-}
+func (f *BinanceFeed) tickerPricePath() string { return f.adapter().pricePath }
+
+func (f *BinanceFeed) klinesPath() string { return f.adapter().klinesPath }
 
 type exchangeInfoResp struct {
 	Symbols []struct {
-		Symbol     string `json:"symbol"`
-		BaseAsset  string `json:"baseAsset"`
-		QuoteAsset string `json:"quoteAsset"`
-		Status     string `json:"status"`
-		Filters    []struct {
+		Symbol      string   `json:"symbol"`
+		BaseAsset   string   `json:"baseAsset"`
+		QuoteAsset  string   `json:"quoteAsset"`
+		Status      string   `json:"status"`
+		Permissions []string `json:"permissions"`
+		Filters     []struct {
 			FilterType string `json:"filterType"`
 			TickSize   string `json:"tickSize"`
 			StepSize   string `json:"stepSize"`
@@ -149,8 +145,6 @@ type ticker24 struct {
 	QuoteVolume        string `json:"quoteVolume"`
 }
 
-func parseF(s string) float64 { v, _ := strconv.ParseFloat(s, 64); return v }
-
 func firstNonEmpty(a, b string) string {
 	if a != "" {
 		return a
@@ -158,22 +152,44 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
-func trunc(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+// parallel2 并发执行两个互不依赖的拉取并分别回收结果/错误（无 errgroup 依赖的轻量版）。
+func parallel2[A, B any](fa func() (A, error), fb func() (B, error)) (A, B, error, error) {
+	type resA struct {
+		v   A
+		err error
 	}
-	return s
+	type resB struct {
+		v   B
+		err error
+	}
+	chA := make(chan resA, 1)
+	chB := make(chan resB, 1)
+	go func() { v, err := fa(); chA <- resA{v, err} }()
+	go func() { v, err := fb(); chB <- resB{v, err} }()
+	ra, rb := <-chA, <-chB
+	return ra.v, rb.v, ra.err, rb.err
 }
 
-// Discover 拉取 exchangeInfo + 24h ticker 并按小盘规则过滤。
+// Discover 合并 exchangeInfo（状态与精度过滤器）与 24h ticker（成交额/涨跌幅），
+// 再经 FilterSmallCaps 得到监控池。两个端点无依赖，并发拉取省一半等待。
 func (f *BinanceFeed) Discover(ctx context.Context) ([]model.SymbolMeta, error) {
-	var ei exchangeInfoResp
-	if err := f.getJSON(ctx, f.exchangeInfoPath(), 10, false, &ei); err != nil {
-		return nil, fmt.Errorf("exchangeInfo: %w", err)
+	if f.getCfg().Market.Universe == "options" {
+		return f.discoverOptions(ctx)
 	}
-	var ticks []ticker24
-	if err := f.getJSON(ctx, f.ticker24Path(), 80, false, &ticks); err != nil {
-		return nil, fmt.Errorf("ticker24hr: %w", err)
+	ei, ticks, errEI, errTicker := parallel2(
+		func() (exchangeInfoResp, error) {
+			var v exchangeInfoResp
+			return v, f.getJSON(ctx, f.exchangeInfoPath(), 10, false, &v)
+		},
+		func() ([]ticker24, error) {
+			var v []ticker24
+			return v, f.getJSON(ctx, f.ticker24Path(), 80, false, &v)
+		})
+	if errEI != nil {
+		return nil, fmt.Errorf("exchangeInfo: %w", errEI)
+	}
+	if errTicker != nil {
+		return nil, fmt.Errorf("ticker24hr: %w", errTicker)
 	}
 	bySym := map[string]ticker24{}
 	for _, t := range ticks {
@@ -181,29 +197,47 @@ func (f *BinanceFeed) Discover(ctx context.Context) ([]model.SymbolMeta, error) 
 	}
 	metas := []model.SymbolMeta{}
 	for _, s := range ei.Symbols {
-		m := model.SymbolMeta{Symbol: s.Symbol, BaseAsset: s.BaseAsset, QuoteAsset: s.QuoteAsset, Status: s.Status}
+		m := model.SymbolMeta{Symbol: s.Symbol, BaseAsset: s.BaseAsset, QuoteAsset: s.QuoteAsset, Status: s.Status, Permissions: s.Permissions}
 		for _, fl := range s.Filters {
 			switch fl.FilterType {
 			case "PRICE_FILTER":
-				m.TickSize = parseF(fl.TickSize)
+				m.TickSize = util.ParseFloat(fl.TickSize)
 			case "LOT_SIZE":
-				m.StepSize = parseF(fl.StepSize)
+				m.StepSize = util.ParseFloat(fl.StepSize)
 			case "MIN_NOTIONAL":
-				m.MinNotional = parseF(fl.Notional)
+				m.MinNotional = util.ParseFloat(fl.Notional)
 			}
 		}
 		if t, ok := bySym[s.Symbol]; ok {
-			m.QuoteVolume24h = parseF(t.QuoteVolume)
-			m.PriceChange24h = parseF(t.PriceChangePercent)
-			m.LastPrice = parseF(t.LastPrice)
+			m.QuoteVolume24h = util.ParseFloat(t.QuoteVolume)
+			m.PriceChange24h = util.ParseFloat(t.PriceChangePercent)
+			m.LastPrice = util.ParseFloat(t.LastPrice)
 		}
 		metas = append(metas, m)
 	}
 	return FilterSmallCaps(metas, f.getCfg()), nil
 }
 
+// 权重拦截/限流日志节流（30s）：轮询类调用失败时避免刷爆日志缓冲与 stdout。
+var lastWeightBlockLog atomic.Int64
+var lastRateLimitLog atomic.Int64
+
+func logThrottled(last *atomic.Int64, window time.Duration) bool {
+	now := time.Now().UnixNano()
+	prev := last.Load()
+	if prev != 0 && now-prev < int64(window) {
+		return false
+	}
+	return last.CompareAndSwap(prev, now)
+}
+
+// getJSON 统一 REST GET：发送前检查权重预算，响应后回填权重观测；
+// 429/418 视为限流错误返回交易所原文，调用方各自退避或重试。
 func (f *BinanceFeed) getJSON(ctx context.Context, path string, estWeight int, core bool, out any) error {
 	if !f.wt.Allow(estWeight, core) {
+		if logThrottled(&lastWeightBlockLog, 30*time.Second) {
+			slog.Warn("weight budget exceeded, request blocked by local protection", "path", path, "estWeight", estWeight, "core", core, "used", f.wt.Used(), "limit", f.wt.Limit())
+		}
 		return fmt.Errorf("weight budget exceeded (used=%d limit=%d)", f.wt.Used(), f.wt.Limit())
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.restPath(path), nil)
@@ -216,19 +250,27 @@ func (f *BinanceFeed) getJSON(ctx context.Context, path string, estWeight int, c
 	}
 	defer resp.Body.Close()
 	f.wt.Observe(firstNonEmpty(resp.Header.Get("X-MBX-USED-WEIGHT-1M"), resp.Header.Get("X-MBX-USED-WEIGHT")))
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 418 {
-		return fmt.Errorf("binance rate limit %d retry-after=%s body=%s", resp.StatusCode, resp.Header.Get("Retry-After"), trunc(string(body), 200))
-	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("binance %s -> %d %s", path, resp.StatusCode, trunc(string(body), 300))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 418 {
+			if logThrottled(&lastRateLimitLog, 30*time.Second) {
+				slog.Warn("binance rate limited by exchange", "path", path, "status", resp.StatusCode, "retryAfter", resp.Header.Get("Retry-After"))
+			}
+			return fmt.Errorf("binance rate limit %d retry-after=%s body=%s", resp.StatusCode, resp.Header.Get("Retry-After"), util.Trunc(string(body), 200))
+		}
+		return fmt.Errorf("binance %s -> %d %s", path, resp.StatusCode, util.Trunc(string(body), 300))
 	}
-	return json.Unmarshal(body, out)
+	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// PollPricesOnce WS 断流时的一次低权重补数。
+// PollPricesOnce WS 断流兜底的一次性全量最新价补数（权重约 2）：
+// symbols 非空且不超过 20 个时只拉指定集；权重不足直接跳过本轮。
 func (f *BinanceFeed) PollPricesOnce(ctx context.Context, symbols []string, onTick func(model.Tick)) {
 	if !f.wt.Allow(2, true) {
+		return
+	}
+	if f.getCfg().Market.Universe == "options" {
+		f.pollOptionsOnce(ctx, onTick)
 		return
 	}
 	var rows []struct {
@@ -246,7 +288,7 @@ func (f *BinanceFeed) PollPricesOnce(ctx context.Context, symbols []string, onTi
 	}
 	now := time.Now()
 	for _, r := range rows {
-		if px := parseF(r.Price); px > 0 {
+		if px := util.ParseFloat(r.Price); px > 0 {
 			onTick(model.Tick{Symbol: r.Symbol, Price: px, TS: now})
 		}
 	}

@@ -12,17 +12,40 @@ import (
 	"github.com/gorilla/websocket"
 
 	"binance-trader/internal/model"
+	"binance-trader/internal/util"
 )
 
 func (f *BinanceFeed) streamURL(stream string) string {
-	return strings.TrimRight(f.getCfg().Binance.WSBase, "/") + "/ws/" + stream
+	return strings.TrimRight(f.getCfg().Binance.WSBase, "/") + f.adapter().wsPrefix + "/ws/" + stream
 }
 
-func dialWS(ctx context.Context, url string) (*websocket.Conn, error) {
-	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
-	c, _, err := d.DialContext(ctx, url, nil)
+// combinedURL 组合流订阅 URL（期货带 /market 前缀走新端点，其余市场 legacy 路径）。
+func (f *BinanceFeed) combinedURL(parts []string) string {
+	return strings.TrimRight(f.getCfg().Binance.WSBase, "/") + f.adapter().wsPrefix + "/stream?streams=" + strings.Join(parts, "/")
+}
+
+// dialWS 建立 WS 连接并开启 30 秒 Ping 保活；读超时 60 秒，由 Pong 回复续期。
+// 按配置（market.wsCompression，默认开）在握手时提议 permessage-deflate：协商成功则
+// 服务端下行帧压缩传输（gorilla 自动解压），省流量；服务端拒绝则自动回退明文，行为不变。
+func (f *BinanceFeed) dialWS(ctx context.Context, url string) (*websocket.Conn, error) {
+	compression := f.getCfg().Market.WsCompression
+	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, EnableCompression: compression}
+	c, resp, err := d.DialContext(ctx, url, nil)
 	if err != nil {
 		return nil, err
+	}
+	if compression {
+		ext := ""
+		if resp != nil {
+			ext = resp.Header.Get("Sec-WebSocket-Extensions")
+		}
+		if strings.Contains(ext, "permessage-deflate") {
+			if f.wsCompLogged.CompareAndSwap(false, true) {
+				slog.Info("ws permessage-deflate negotiated", "extensions", ext)
+			}
+		} else if f.wsCompWarned.CompareAndSwap(false, true) {
+			slog.Warn("ws permessage-deflate NOT negotiated by server, falling back to plain frames", "extensions", ext)
+		}
 	}
 	c.SetReadDeadline(time.Now().Add(60 * time.Second))
 	c.SetPongHandler(func(string) error {
@@ -31,20 +54,47 @@ func dialWS(ctx context.Context, url string) (*websocket.Conn, error) {
 	go func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
-		for range t.C {
-			_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.WriteMessage(websocket.PingMessage, []byte("ping")); err != nil {
+		for {
+			select {
+			case <-ctx.Done():
 				return
+			case <-t.C:
+				_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := c.WriteMessage(websocket.PingMessage, []byte("ping")); err != nil {
+					return
+				}
 			}
 		}
 	}()
 	return c, nil
 }
 
-type miniTickerMsg struct {
-	Symbol string `json:"s"`
-	Close  string `json:"c"`
-	Volume string `json:"v"`
+// tickerMsg 完整 24h Ticker（!ticker@arr）。必须声明全部大小写同名字段，
+// 否则 encoding/json 大小写不敏感匹配会让数量/时间字段覆盖价格字段。
+type tickerMsg struct {
+	Symbol         string `json:"s"`
+	LastPrice      string `json:"c"`
+	CloseTime      int64  `json:"C"`
+	Volume         string `json:"v"`
+	BidPrice       string `json:"b"`
+	BidQty         string `json:"B"`
+	AskPrice       string `json:"a"`
+	AskQty         string `json:"A"`
+	LastQty        string `json:"Q"`
+	PriceChange    string `json:"p"`
+	PriceChangePct string `json:"P"`
+	WeightedAvg    string `json:"w"`
+	PrevClose      string `json:"x"`
+	OpenPrice      string `json:"o"`
+	HighPrice      string `json:"h"`
+	LowPrice       string `json:"l"`
+	QuoteVolume    string `json:"q"`
+	OpenTime       int64  `json:"O"`
+	FirstID        int64  `json:"F"`
+	LastID         int64  `json:"L"`
+	Count          int64  `json:"n"`
+	EventName      string `json:"e"`
+	Event          int64  `json:"E"`
 }
 
 // 注意：必须同时声明大写 B/A 数量字段。encoding/json 大小写不敏感匹配时，
@@ -63,20 +113,110 @@ func closeQuiet(c *websocket.Conn) {
 	}
 }
 
-// RunWS 全市场精简 ticker 双连接热备：主断或 23h50m 轮换时切备用连接。
-// getSymbols 返回当前监控池币种，供 bookLoop 组合订阅盘口。
+// backoffStep 退避时长翻倍并封顶 30s（三处 WS 重连循环共用原地重复实现）。
+func backoffStep(cur time.Duration) time.Duration {
+	cur *= 2
+	if cur > 30*time.Second {
+		return 30 * time.Second
+	}
+	return cur
+}
+
+// waitBackoff 等待退避窗口（附 500ms 内随机抖动，避免多连接同时重试），
+// ctx 取消时提前返回 false。
+func waitBackoff(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d + time.Duration(rand.Int63n(500))*time.Millisecond):
+		return true
+	}
+}
+
+// watchPool 每 30 秒巡检监控池指纹：变化或连接年龄超过 maxAge（>0 时）即关连接，
+// 触发上层以新订阅重连。done 关闭表示读循环已结束，巡检随之退出。
+func watchPool(ctx context.Context, done <-chan struct{}, conn *websocket.Conn, anchor string, getSymbols func() []string, maxAge time.Duration) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	started := time.Now()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if getSymbols != nil && symHash(getSymbols()) != anchor {
+				closeQuiet(conn)
+				return
+			}
+			if maxAge > 0 && time.Since(started) > maxAge {
+				closeQuiet(conn)
+				return
+			}
+		}
+	}
+}
+
+// forEachCombinedMsg 组合流消息共用解包：data 对象优先，其次数组、单对象（兼容不同端点形态）。
+func forEachCombinedMsg[T any](data []byte, valid func(T) bool, emit func(T)) {
+	var combined struct {
+		Data T `json:"data"`
+	}
+	if json.Unmarshal(data, &combined) == nil && valid(combined.Data) {
+		emit(combined.Data)
+		return
+	}
+	var arr []T
+	if json.Unmarshal(data, &arr) == nil {
+		for _, m := range arr {
+			emit(m)
+		}
+		return
+	}
+	var one T
+	if json.Unmarshal(data, &one) == nil && valid(one) {
+		emit(one)
+	}
+}
+
+// RunWS 按市场适配器分流价格流：
+//   - arr 模式（币本位）：全市场完整 ticker 双连接热备，23h50m 主动轮换；
+//   - combined 模式（现货/杠杆 @ticker、U 本位期货 @miniTicker）：单连接组合订阅逐币种 ticker 流，池变更重连换订阅，失败指数退避；
+//   - bookmid 模式（期权）：无独立 ticker 连接，价格由组合根以盘口中间价派生 Tick 并注意 REST 补数兜底。
+//
+// 组合盘口流（bookLoop）仅在非期货市场启动（维护价差与派生 tick）；期货改走 @ticker 后
+// 不再订阅实时 bookTicker（省下无上限的逐跳推送流量），注意期货 @ticker 无买卖一字段，
+// 其价差列/盘口异动信号在该模式下无数据。
+//
+// getSymbols 返回当前监控池币种，供组合订阅使用。
 func (f *BinanceFeed) RunWS(ctx context.Context, onTick func(model.Tick), onBook func(symbol string, bid, ask float64), getSymbols func() []string, onStatus func(string)) {
-	url := f.streamURL("!miniTicker@arr")
+	if f.getCfg().Market.Universe != "futures" {
+		go f.bookLoop(ctx, onBook, getSymbols)
+	}
+	switch f.adapter().tickerMode {
+	case "arr":
+		f.runArrTicker(ctx, onTick, onStatus)
+	case "combined":
+		f.tickerCombinedLoop(ctx, onTick, getSymbols, onStatus)
+	default: // bookmid：等待取消，价格随盘口流派生
+		<-ctx.Done()
+	}
+}
+
+// runArrTicker 全市场完整 ticker 双连接热备：主断切备、备断只补备、已被替换旧连接的迟到错误忽略。
+func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick), onStatus func(string)) {
+	url := f.streamURL(f.adapter().tickerStream)
 	errCh := make(chan *websocket.Conn, 4) // 携带连接身份：区分主/备/已被替换的旧连接
 	rotate := time.NewTimer(23*time.Hour + 50*time.Minute)
 	defer rotate.Stop()
 
 	connect := func() (*websocket.Conn, error) {
-		c, err := dialWS(ctx, url)
+		c, err := f.dialWS(ctx, url)
 		if err != nil {
 			return nil, err
 		}
-		go f.readMiniLoop(ctx, c, onTick, errCh)
+		go f.readTickerLoop(c, onTick, errCh)
 		return c, nil
 	}
 	spawn := func() *websocket.Conn {
@@ -89,15 +229,10 @@ func (f *BinanceFeed) RunWS(ctx context.Context, onTick func(model.Tick), onBook
 			}
 			onStatus("reconnecting")
 			slog.Warn("binance ws dial failed, backing off", "err", err, "backoff", backoff)
-			select {
-			case <-ctx.Done():
+			if !waitBackoff(ctx, backoff) {
 				return nil
-			case <-time.After(backoff + time.Duration(rand.Int63n(500))*time.Millisecond):
 			}
-			backoff *= 2
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
+			backoff = backoffStep(backoff)
 		}
 		return nil
 	}
@@ -107,7 +242,6 @@ func (f *BinanceFeed) RunWS(ctx context.Context, onTick func(model.Tick), onBook
 		return
 	}
 	standby := spawn()
-	go f.bookLoop(ctx, onBook, getSymbols)
 
 	for {
 		select {
@@ -145,7 +279,9 @@ func (f *BinanceFeed) RunWS(ctx context.Context, onTick func(model.Tick), onBook
 	}
 }
 
-func (f *BinanceFeed) readMiniLoop(ctx context.Context, c *websocket.Conn, onTick func(model.Tick), errCh chan<- *websocket.Conn) {
+// readTickerLoop 逐条读取完整 ticker 数组消息并分发；读取失败按连接身份回报后退出。
+// 连接由 runArrTicker 在 ctx 取消/轮换时主动 Close，读循环随即可靠退出，故不再需要 ctx 参数。
+func (f *BinanceFeed) readTickerLoop(c *websocket.Conn, onTick func(model.Tick), errCh chan<- *websocket.Conn) {
 	for {
 		_, data, err := c.ReadMessage()
 		if err != nil {
@@ -156,26 +292,27 @@ func (f *BinanceFeed) readMiniLoop(ctx context.Context, c *websocket.Conn, onTic
 			return
 		}
 		now := time.Now()
-		var arr []miniTickerMsg
+		var arr []tickerMsg
 		if json.Unmarshal(data, &arr) == nil {
 			for _, m := range arr {
-				f.emitMini(m, now, onTick)
+				f.emitTicker(m, now, onTick)
 			}
 			continue
 		}
-		var one miniTickerMsg
+		var one tickerMsg
 		if json.Unmarshal(data, &one) == nil && one.Symbol != "" {
-			f.emitMini(one, now, onTick)
+			f.emitTicker(one, now, onTick)
 		}
 	}
 }
 
-func (f *BinanceFeed) emitMini(m miniTickerMsg, now time.Time, onTick func(model.Tick)) {
-	px := parseF(m.Close)
+// emitTicker 以累计成交量差分得到本采样间隔成交量（首条与回绕记 0），并带出买一卖一价。
+func (f *BinanceFeed) emitTicker(m tickerMsg, now time.Time, onTick func(model.Tick)) {
+	px := util.ParseFloat(m.LastPrice)
 	if px <= 0 || m.Symbol == "" {
 		return
 	}
-	cum := parseF(m.Volume)
+	cum := util.ParseFloat(m.Volume)
 	f.mu.Lock()
 	prev := f.cumVol[m.Symbol]
 	f.cumVol[m.Symbol] = cum
@@ -184,7 +321,7 @@ func (f *BinanceFeed) emitMini(m miniTickerMsg, now time.Time, onTick func(model
 	if delta < 0 || prev == 0 {
 		delta = 0
 	}
-	onTick(model.Tick{Symbol: m.Symbol, Price: px, VolDelta: delta, TS: now})
+	onTick(model.Tick{Symbol: m.Symbol, Price: px, Bid: util.ParseFloat(m.BidPrice), Ask: util.ParseFloat(m.AskPrice), VolDelta: delta, TS: now})
 }
 
 func symHash(syms []string) string {
@@ -193,9 +330,9 @@ func symHash(syms []string) string {
 	return strings.Join(cp, ",")
 }
 
-// bookLoop 用组合流订阅监控池内币种的 bookTicker（全市场 !bookTicker@arr
-// 在 spot 数据镜像上无推送，组合单币种流两端（vision/主站、现货/合约）均可用）。
-// 监控池变更时自动重连换订阅。
+// bookLoop 用组合流订阅全池币种的 bookTicker（全市场 !bookTicker@arr 在 spot
+// 数据镜像上无推送，组合单币种流在镜像/主站与现货/合约均可用）。每 30 秒巡检
+// 池指纹，变化即关闭当前连接并按新池重连换订阅；连接失败指数退避。
 func (f *BinanceFeed) bookLoop(ctx context.Context, onBook func(string, float64, float64), getSymbols func() []string) {
 	backoff := time.Second
 	for ctx.Err() == nil {
@@ -215,40 +352,20 @@ func (f *BinanceFeed) bookLoop(ctx context.Context, onBook func(string, float64,
 		for i, s := range syms {
 			parts[i] = strings.ToLower(s) + "@bookTicker"
 		}
-		url := strings.TrimRight(f.getCfg().Binance.WSBase, "/") + "/stream?streams=" + strings.Join(parts, "/")
-		c, err := dialWS(ctx, url)
+		url := f.combinedURL(parts)
+		c, err := f.dialWS(ctx, url)
 		if err != nil || c == nil {
-			select {
-			case <-ctx.Done():
+			slog.Warn("bookTicker combined dial failed, backing off", "err", err, "streams", len(syms))
+			if !waitBackoff(ctx, backoff) {
 				return
-			case <-time.After(backoff):
 			}
-			backoff *= 2
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
+			backoff = backoffStep(backoff)
 			continue
 		}
 		backoff = time.Second
 		anchor := symHash(syms)
 		done := make(chan struct{})
-		go func(conn *websocket.Conn, anchor string) {
-			t := time.NewTicker(30 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					if getSymbols != nil && symHash(getSymbols()) != anchor {
-						closeQuiet(conn)
-						return
-					}
-				}
-			}
-		}(c, anchor)
+		go watchPool(ctx, done, c, anchor, getSymbols, 0)
 		for ctx.Err() == nil {
 			_, data, err := c.ReadMessage()
 			if err != nil {
@@ -261,23 +378,9 @@ func (f *BinanceFeed) bookLoop(ctx context.Context, onBook func(string, float64,
 	}
 }
 
+// emitBook 解析组合流盘口消息（data 对象优先，其次数组/单对象，兼容不同端点形态）。
 func (f *BinanceFeed) emitBook(data []byte, onBook func(string, float64, float64)) {
-	var combined struct {
-		Data bookTickerMsg `json:"data"`
-	}
-	if json.Unmarshal(data, &combined) == nil && combined.Data.Symbol != "" {
-		onBook(combined.Data.Symbol, parseF(combined.Data.Bid), parseF(combined.Data.Ask))
-		return
-	}
-	var arr []bookTickerMsg
-	if json.Unmarshal(data, &arr) == nil {
-		for _, m := range arr {
-			onBook(m.Symbol, parseF(m.Bid), parseF(m.Ask))
-		}
-		return
-	}
-	var one bookTickerMsg
-	if json.Unmarshal(data, &one) == nil && one.Symbol != "" {
-		onBook(one.Symbol, parseF(one.Bid), parseF(one.Ask))
-	}
+	forEachCombinedMsg(data,
+		func(m bookTickerMsg) bool { return m.Symbol != "" },
+		func(m bookTickerMsg) { onBook(m.Symbol, util.ParseFloat(m.Bid), util.ParseFloat(m.Ask)) })
 }

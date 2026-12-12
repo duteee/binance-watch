@@ -3,6 +3,7 @@ package store
 import (
 	"bufio"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -26,7 +27,6 @@ type FileStore struct {
 	mu      sync.Mutex
 	dir     string
 	files   map[string]*os.File
-	writers map[string]*bufio.Writer
 	orders  []model.Order
 	signals []model.Signal
 }
@@ -35,14 +35,13 @@ func NewFileStore(dir string) (*FileStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	fs := &FileStore{dir: dir, files: map[string]*os.File{}, writers: map[string]*bufio.Writer{}}
+	fs := &FileStore{dir: dir, files: map[string]*os.File{}}
 	for _, name := range []string{"orders", "signals", "events"} {
 		f, err := os.OpenFile(filepath.Join(dir, name+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			return nil, err
 		}
 		fs.files[name] = f
-		fs.writers[name] = bufio.NewWriter(f)
 	}
 	fs.loadInitial()
 	return fs, nil
@@ -81,39 +80,51 @@ func (fs *FileStore) loadInitial() {
 	}
 }
 
+// appendLocked 编码后直写文件（O_APPEND）：已确认写入的流水在进程崩溃后可恢复读取。
+// 旧实现经 bufio.Writer 且每条 Flush，缓冲层纯属摆设，现直写省一层。
 func (fs *FileStore) appendLocked(kind string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	w := fs.writers[kind]
-	if w == nil {
+	f := fs.files[kind]
+	if f == nil {
 		return nil
 	}
-	if _, err := w.Write(append(b, '\n')); err != nil {
-		return err
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+// trimAppend 追加一条并保持最近 maxRecent 条（orders/signals 最新在内存尾部的共用逻辑）。
+func trimAppend[T any](s []T, v T) []T {
+	const maxRecent = 2000
+	s = append(s, v)
+	if len(s) > maxRecent {
+		s = s[len(s)-maxRecent:]
 	}
-	return w.Flush()
+	return s
 }
 
 func (fs *FileStore) AppendOrder(o model.Order) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	fs.orders = append(fs.orders, o)
-	if len(fs.orders) > 2000 {
-		fs.orders = fs.orders[len(fs.orders)-2000:]
+	fs.orders = trimAppend(fs.orders, o)
+	if err := fs.appendLocked("orders", o); err != nil {
+		slog.Error("store append order failed", "orderId", o.ID, "symbol", o.Symbol, "err", err)
+		return err
 	}
-	return fs.appendLocked("orders", o)
+	return nil
 }
 
 func (fs *FileStore) AppendSignal(s model.Signal) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	fs.signals = append(fs.signals, s)
-	if len(fs.signals) > 2000 {
-		fs.signals = fs.signals[len(fs.signals)-2000:]
+	fs.signals = trimAppend(fs.signals, s)
+	if err := fs.appendLocked("signals", s); err != nil {
+		slog.Error("store append signal failed", "signalId", s.ID, "symbol", s.Symbol, "err", err)
+		return err
 	}
-	return fs.appendLocked("signals", s)
+	return nil
 }
 
 type eventRec struct {
@@ -125,9 +136,14 @@ type eventRec struct {
 func (fs *FileStore) AppendEvent(kind, msg string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	return fs.appendLocked("events", eventRec{Kind: kind, Msg: msg, TS: time.Now()})
+	if err := fs.appendLocked("events", eventRec{Kind: kind, Msg: msg, TS: time.Now()}); err != nil {
+		slog.Error("store append event failed", "kind", kind, "err", err)
+		return err
+	}
+	return nil
 }
 
+// LoadRecentOrders 返回最近 limit 条订单，最新在前。
 func (fs *FileStore) LoadRecentOrders(limit int) []model.Order {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -159,9 +175,6 @@ func (fs *FileStore) LoadRecentSignals(limit int) []model.Signal {
 func (fs *FileStore) Close() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	for _, w := range fs.writers {
-		_ = w.Flush()
-	}
 	for _, f := range fs.files {
 		_ = f.Close()
 	}

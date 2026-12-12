@@ -1,6 +1,8 @@
 import { api } from "./api";
 import { useStore } from "./store";
-import type { Order, Position, Signal, Snapshot, Status, WsMessage } from "./types";
+import { useLogStore } from "./logStore";
+import { clientLog } from "./logger";
+import type { LogEntry, Order, Position, Signal, Snapshot, Status, WsMessage } from "./types";
 
 let socket: WebSocket | null = null;
 let retryTimer: number | undefined;
@@ -11,6 +13,7 @@ function scheduleReconnect() {
   if (stopped) return;
   attempts += 1;
   const delay = Math.min(15000, 1000 * Math.pow(1.6, attempts));
+  clientLog("WARN", "ws", "WebSocket 断开，已安排重连（期间 REST 兜底）", { attempt: attempts, delayMs: Math.round(delay) });
   retryTimer = window.setTimeout(connect, delay);
 }
 
@@ -28,6 +31,8 @@ export function disconnectWS() {
   }
 }
 
+// connect 建立 WebSocket 并在断开后指数退避重连（1s 起、上限 15s，成功连接后计数清零）；
+// 断线期间的快照与状态由 App 的 REST 兜底轮询覆盖。
 function connect() {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const url = proto + "//" + window.location.host + "/ws";
@@ -38,6 +43,7 @@ function connect() {
   ws.onopen = () => {
     attempts = 0;
     store.setWs(true);
+    clientLog("INFO", "ws", "WebSocket 已连接");
   };
   ws.onclose = () => {
     store.setWs(false);
@@ -66,6 +72,9 @@ function connect() {
       st.setPositions(msg.data as Position[]);
     } else if (msg.type === "status") {
       st.setStatus(msg.data as Status);
+    } else if (msg.type === "log") {
+      const e = msg.data as LogEntry;
+      if (e && e.source) useLogStore.getState().addBackend(e);
     } else if (msg.type === "statusPing") {
       api.status().then(st.setStatus).catch(() => undefined);
     }

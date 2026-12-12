@@ -12,22 +12,41 @@ import (
 )
 
 // Notifier 预留告警通道：通用/飞书 Webhook + Telegram。
-// 未配置时为空操作，绝不阻塞交易主链路（goroutine 异步发送）。
+// 未配置时为空操作，绝不阻塞交易主链路：单 worker goroutine 消费有界队列
+// （原实现每条消息无上限地 go Send，通知风暴时协程数不可控）。
 type Notifier struct {
 	webhook string
 	client  *http.Client
+	queue   chan notifyMsg
 }
+
+type notifyMsg struct{ title, text string }
+
+const notifyQueueSize = 128
 
 func New(webhookFromConfig string) *Notifier {
 	wh := webhookFromConfig
 	if v := os.Getenv("BT_WEBHOOK_URL"); v != "" {
 		wh = v
 	}
-	return &Notifier{webhook: wh, client: &http.Client{Timeout: 5 * time.Second}}
+	n := &Notifier{webhook: wh, client: &http.Client{Timeout: 5 * time.Second}, queue: make(chan notifyMsg, notifyQueueSize)}
+	go n.worker()
+	return n
 }
 
+func (n *Notifier) worker() {
+	for m := range n.queue {
+		n.Send(m.title, m.text)
+	}
+}
+
+// SendAsync 非阻塞投递：队列满则丢弃并记日志，绝不反压调用方（交易主链路）。
 func (n *Notifier) SendAsync(title, text string) {
-	go n.Send(title, text)
+	select {
+	case n.queue <- notifyMsg{title, text}:
+	default:
+		slog.Debug("notify queue full, dropping message", "title", title)
+	}
 }
 
 func (n *Notifier) Send(title, text string) {
@@ -55,6 +74,7 @@ func (n *Notifier) Send(title, text string) {
 	}
 }
 
+// postJSON 发送 JSON 并以 HTTP 状态判定成败；调用方均为异步路径，失败只记日志不向上抛。
 func (n *Notifier) postJSON(url string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {

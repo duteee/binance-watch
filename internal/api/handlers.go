@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"binance-trader/internal/config"
 )
 
+// 本文件均为 Echo 处理函数：只做参数绑定与响应组装，业务调用收敛到 MarketReader/TradeManager 接口。
 func (s *Server) handleHealth(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]any{"ok": true, "ts": time.Now()})
 }
@@ -23,7 +25,7 @@ func (s *Server) handleStatus(c echo.Context) error {
 
 func (s *Server) handleSymbols(c echo.Context) error {
 	cfg := s.cfg.Get()
-	snaps := s.engine.Snapshots(time.Now(), cfg.Strategy.VolumeSurgeWindowMin, s.mgr.HasPositionMap())
+	snaps := s.engine.Snapshots(time.Now(), cfg.Strategy.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.mgr.HasPositionMap())
 	return c.JSON(http.StatusOK, snaps)
 }
 
@@ -62,7 +64,8 @@ func (s *Server) handlePutConfig(c echo.Context) error {
 	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	s.hub.BroadcastEvent("config", updated)
 	if s.OnUniverseRefresh != nil {
-		go s.OnUniverseRefresh(c.Request().Context())
+		// 用独立后台上下文：绑定请求上下文会在响应返回瞬间被取消，刷新必然失败。
+		go s.OnUniverseRefresh(context.Background())
 	}
 	return c.JSON(http.StatusOK, updated)
 }
@@ -110,13 +113,16 @@ func (s *Server) handleClosePosition(c echo.Context) error {
 	}
 	order, realized, err := s.mgr.ClosePosition(c.Request().Context(), sym, reason)
 	if err != nil {
+		slog.Warn("manual close rejected", "symbol", sym, "reason", reason, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
+	slog.Info("manual close done", "symbol", sym, "reason", reason, "realizedPnlUsdt", realized)
 	return c.JSON(http.StatusOK, map[string]any{"order": order, "realizedPnlUsdt": realized})
 }
 
 func (s *Server) handleCloseAll(c echo.Context) error {
 	n := s.mgr.CloseAll(c.Request().Context(), "紧急全平")
+	slog.Warn("close all executed from UI", "closed", n)
 	return c.JSON(http.StatusOK, map[string]any{"closed": n})
 }
 
@@ -131,8 +137,10 @@ func (s *Server) handleManualOrder(c echo.Context) error {
 	}
 	order, err := s.mgr.OpenManual(c.Request().Context(), body.Symbol, body.Side, body.USDT)
 	if err != nil {
+		slog.Warn("manual order rejected", "symbol", body.Symbol, "side", body.Side, "usdt", body.USDT, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
+	slog.Info("manual order placed", "symbol", order.Symbol, "side", order.Side, "orderId", order.ID, "status", order.Status)
 	return c.JSON(http.StatusOK, order)
 }
 
@@ -158,6 +166,7 @@ var upgrader = websocket.Upgrader{
 	ReadBufferSize: 1024, WriteBufferSize: 4096,
 }
 
+// handleWS 单向推送连接：解包 ResponseWriter 后升级，存活期间只读客户端消息，断开即注销。
 func (s *Server) handleWS(c echo.Context) error {
 	// Echo 的 ResponseWriter 需解包到真实连接才能 Hijack 升级 WebSocket。
 	w := c.Response().Writer
@@ -169,11 +178,11 @@ func (s *Server) handleWS(c echo.Context) error {
 		slog.Warn("ws upgrade failed", "err", err)
 		return nil
 	}
-	s.hub.Register(wsConn)
-	defer s.hub.Unregister(wsConn)
-	// 立即下发一次全量快照
-	s.hub.BroadcastEvent("snapshot", map[string]any{
-		"symbols": s.engine.Snapshots(time.Now(), s.cfg.Get().Strategy.VolumeSurgeWindowMin, s.mgr.HasPositionMap()),
+	client := s.hub.Register(wsConn)
+	defer s.hub.Unregister(client)
+	// 立即向新连接下发一次全量快照（旧实现误用 BroadcastEvent 广播全场，每次新连接都扰动所有客户端）。
+	client.sendEvent("snapshot", map[string]any{
+		"symbols": s.engine.Snapshots(time.Now(), s.cfg.Get().Strategy.VolumeSurgeWindowMin, s.cfg.Get().ScannerWindows(), s.cfg.Get().VolatilityWindow(), s.mgr.HasPositionMap()),
 		"status":  s.Status(c.Request().Context()),
 	})
 	for {
@@ -181,4 +190,51 @@ func (s *Server) handleWS(c echo.Context) error {
 			return nil
 		}
 	}
+}
+
+func (s *Server) handleSwitchUniverse(c echo.Context) error {
+	var body struct {
+		Universe string `json:"universe"`
+	}
+	if err := c.Bind(&body); err != nil || body.Universe == "" {
+		return jsonErr(c, http.StatusBadRequest, "universe required")
+	}
+	if s.OnUniverseSwitch == nil {
+		return jsonErr(c, http.StatusInternalServerError, "universe switching not wired")
+	}
+	if err := s.OnUniverseSwitch(body.Universe); err != nil {
+		return jsonErr(c, http.StatusBadRequest, err.Error())
+	}
+	return c.JSON(http.StatusOK, s.Status(c.Request().Context()))
+}
+
+func (s *Server) handleKlines(c echo.Context) error {
+	if s.klines == nil {
+		return jsonErr(c, http.StatusServiceUnavailable, "行情源未就绪")
+	}
+	sym := c.Param("symbol")
+	interval := c.QueryParam("interval")
+	switch interval {
+	case "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w":
+	default:
+		interval = "15m"
+	}
+	limit := 96
+	if v := c.QueryParam("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	// endTime（毫秒）：前端向历史翻页时传「已加载最早一根开盘时间-1ms」；缺省/非法则拉最新一页。
+	var endTimeMs int64
+	if v := c.QueryParam("endTime"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			endTimeMs = n
+		}
+	}
+	candles, err := s.klines.Klines(c.Request().Context(), sym, interval, limit, endTimeMs)
+	if err != nil {
+		return jsonErr(c, http.StatusBadGateway, err.Error())
+	}
+	return c.JSON(http.StatusOK, candles)
 }

@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Wallet, X } from "lucide-react";
-import { api, fmtPct, fmtPrice, fmtUsdt } from "../lib/api";
+import { api, fmtBase, fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtUsdt } from "../lib/api";
+import type { Position } from "../lib/types";
 import { useStore } from "../lib/store";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card, CardHeader, CardTitle } from "./ui/card";
 import { cn } from "../lib/utils";
+import ConfirmDialog from "./ConfirmDialog";
 
 function useNow(stepMs = 1000): number {
   const [now, setNow] = useState(() => Date.now());
@@ -19,15 +21,26 @@ function useNow(stepMs = 1000): number {
 
 function holdText(entryTs: string, now: number): string {
   const sec = Math.max(0, Math.floor((now - new Date(entryTs).getTime()) / 1000));
-  const m = Math.floor(sec / 60);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
   return m > 0 ? m + "m" + s + "s" : s + "s";
 }
 
-export default function PositionsPanel() {
+// 到目标价还差的涨跌幅（带符号：正=需上涨到该价，负=需下跌到该价，多空通用）。
+function distTo(cur: number, target: number): number {
+  return cur > 0 ? ((target - cur) / cur) * 100 : 0;
+}
+
+export default function PositionsPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const positions = useStore((s) => s.positions);
+  const symbols = useStore((s) => s.symbols);
+  const tickOf = (sym: string) => symbols.find((x) => x.symbol === sym)?.tickSize;
+  const select = useStore((s) => s.select);
   const now = useNow();
   const [errMsg, setErrMsg] = useState("");
+  const [pendingClose, setPendingClose] = useState<Position | null>(null);
 
   const closeMut = useMutation({
     mutationFn: (symbol: string) => api.closePosition(symbol, "手动平仓"),
@@ -35,25 +48,24 @@ export default function PositionsPanel() {
   });
 
   return (
-    <Card className="flex flex-col min-h-0 flex-1">
+    <Card className={embedded ? "flex flex-col min-h-0 flex-1 border-0 bg-transparent" : "flex flex-col min-h-0 flex-1"}>
       <CardHeader>
         <div className="flex items-center gap-2">
-          <Wallet className="w-4 h-4 text-[#f0b90b]" />
-          <CardTitle>当前持仓</CardTitle>
+          {embedded ? null : (<><Wallet className="w-4 h-4 text-accent" /><CardTitle>当前持仓</CardTitle></>)}
           <Badge tone="muted">{positions.length} 个</Badge>
-          {errMsg ? <span className="text-xs text-[#f6465d]">{errMsg}</span> : null}
+          {errMsg ? <span className="text-xs text-danger">{errMsg}</span> : null}
         </div>
-        <span className="text-[11px] text-slate-500">TP/SL 与移动止损由后端实时监控</span>
+        {embedded ? null : <span className="text-[11px] text-faint">TP/SL 与移动止损由后端实时监控</span>}
       </CardHeader>
       <div className="overflow-auto flex-1 min-h-0">
         {positions.length === 0 ? (
-          <div className="px-3 py-6 text-center text-xs text-slate-500">
+          <div className={cn("px-3 text-center text-xs text-faint", embedded ? "py-2" : "py-6")}>
             空仓 — 等待异动信号触发（价格急涨 / 量价齐升 / 急跌）
           </div>
         ) : (
           <table className="w-full text-[11px]">
             <thead>
-              <tr className="text-slate-500 text-[11px] border-b border-[#21262e]">
+              <tr className="text-faint text-[11px] border-b border-line">
                 <th className="px-3 py-1.5 text-left font-medium">币种/方向</th>
                 <th className="px-3 py-1.5 text-right font-medium">数量</th>
                 <th className="px-3 py-1.5 text-right font-medium">入场→现价</th>
@@ -67,34 +79,44 @@ export default function PositionsPanel() {
               {positions.map((p) => {
                 const up = p.unrealizedPnlUsdt >= 0;
                 return (
-                  <tr key={p.symbol} className="border-b border-[#1c2129] hover:bg-[#1a1e24]">
+                  <tr
+                    key={p.symbol}
+                    onClick={() => select(p.symbol)}
+                    className="border-b border-line hover:bg-panel2 cursor-pointer"
+                  >
                     <td className="px-2 py-1.5">
-                      <span className="font-semibold">{p.symbol.replace("USDT", "")}</span>
+                      <span className="font-semibold">{fmtBase(p.symbol)}</span>
                       <Badge tone={p.side === "SHORT" ? "down" : "up"} className="ml-1.5">{p.side === "SHORT" ? "空" : "多"}</Badge>
-                      {p.signalType ? <span className="block text-[10px] text-slate-500">{p.signalType}</span> : null}
+                      {p.signalType ? <span className="block text-[10px] text-faint">{p.signalType}</span> : null}
                     </td>
                     <td className="px-2 py-1.5 text-right tabular-nums">{p.qty.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
                     <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap">
-                      {fmtPrice(p.entryPrice)} → {fmtPrice(p.currentPrice)}
+                      {fmtPriceTick(p.entryPrice, tickOf(p.symbol))} → {fmtPriceTick(p.currentPrice, tickOf(p.symbol))}
                     </td>
-                    <td className={cn("px-2 py-1.5 text-right tabular-nums font-medium", up ? "text-[#0ecb81]" : "text-[#f6465d]")}>
+                    <td className={cn("px-2 py-1.5 text-right tabular-nums font-medium", up ? "text-up" : "text-down")}>
                       {fmtPct(p.unrealizedPnlPct)}
                       <span className="block text-[10px]">{fmtUsdt(p.unrealizedPnlUsdt)}</span>
                     </td>
-                    <td className="px-2 py-1.5 text-right tabular-nums text-slate-400 whitespace-nowrap">
-                      <span className="text-[#0ecb81]/90">{fmtPrice(p.takeProfitPrice)}</span>
+                    <td className="px-2 py-1.5 text-right tabular-nums text-muted whitespace-nowrap">
+                      <span className="text-up/90">{fmtPriceTick(p.takeProfitPrice, tickOf(p.symbol))}</span>
                       {" / "}
-                      <span className="text-[#f6465d]/90">{fmtPrice(p.stopLossPrice)}</span>
+                      <span className="text-down/90">{fmtPriceTick(p.stopLossPrice, tickOf(p.symbol))}</span>
+                      <span className="block text-[10px]">
+                        <span className="text-up/80">需 {fmtPct(distTo(p.currentPrice, p.takeProfitPrice))}</span>
+                        {" · "}
+                        <span className="text-down/80">需 {fmtPct(distTo(p.currentPrice, p.stopLossPrice))}</span>
+                      </span>
                     </td>
-                    <td className="px-2 py-1.5 text-right tabular-nums text-slate-400">{holdText(p.entryTs, now)}</td>
+                    <td className="px-2 py-1.5 text-right tabular-nums text-muted">{holdText(p.entryTs, now)}</td>
                     <td className="px-2 py-1.5 text-right">
                       <Button
                         size="xs"
                         variant="destructive"
                         disabled={closeMut.isPending}
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setErrMsg("");
-                          closeMut.mutate(p.symbol);
+                          setPendingClose(p);
                         }}
                       >
                         <X className="w-3 h-3" /> 平仓
@@ -107,6 +129,28 @@ export default function PositionsPanel() {
           </table>
         )}
       </div>
+      <ConfirmDialog
+        open={pendingClose !== null}
+        title="平仓确认"
+        description={
+          pendingClose ? (
+            <>
+              平掉 <b className="text-primary">{fmtSymbol(pendingClose.symbol)}</b> 的{pendingClose.side === "SHORT" ? "空" : "多"}头持仓（数量{" "}
+              {pendingClose.qty.toLocaleString("en-US", { maximumFractionDigits: 4 })}，入场 {fmtPrice(pendingClose.entryPrice)} → 现价{" "}
+              {fmtPrice(pendingClose.currentPrice)}，当前浮盈 {fmtPct(pendingClose.unrealizedPnlPct)} / {fmtUsdt(pendingClose.unrealizedPnlUsdt)}）。
+              若实盘通道已启用，这会真实下平仓单。确认执行？
+            </>
+          ) : ""
+        }
+        confirmText="确认平仓"
+        danger
+        loading={closeMut.isPending}
+        onClose={() => setPendingClose(null)}
+        onConfirm={() => {
+          if (pendingClose) closeMut.mutate(pendingClose.symbol);
+          setPendingClose(null);
+        }}
+      />
     </Card>
   );
 }

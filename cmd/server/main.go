@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,11 +20,11 @@ import (
 	"binance-trader/internal/model"
 	"binance-trader/internal/notify"
 	"binance-trader/internal/store"
-	"binance-trader/internal/strategy"
+	"binance-trader/internal/strategyx"
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	api.InstallLogCapture() // JSON->stdout 照旧 + 旁路捕获进内存中枢（前端系统日志审查）
 	if err := run(); err != nil {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
@@ -54,17 +54,17 @@ func run() error {
 	hub := api.NewHub()
 	nt := notify.New(cfg.Notify.WebhookURL)
 
-	// 执行通道恒为实盘：仅当 liveTrading=true 且密钥齐备时接真实通道，
-	// 否则使用拒单通道（信号照常记录与展示，绝不下单、绝不模拟撮合）。
-	bb := execution.NewBinanceBroker(cfg)
-	var broker execution.Broker
-	if bb.Enabled() {
-		broker = bb
-		slog.Warn("LIVE TRADING ENABLED: real orders will be placed on Binance")
-	} else {
-		broker = &execution.DisabledBroker{}
-		slog.Error("实盘未启用（liveTrading 或密钥缺失）：信号只记录不下单")
+	// 执行通道装配：按当前市场与密钥状态构建；市场切换时以 buildBroker 重建。
+	buildBroker := func() execution.Broker {
+		bb := execution.NewBinanceBroker(cfgMgr.Get())
+		if bb.Enabled() {
+			slog.Warn("LIVE TRADING ENABLED: real orders will be placed on Binance")
+			return bb
+		}
+		slog.Error("实盘未启用（liveTrading 或密钥缺失/当前市场不支持下单）：信号只记录不下单")
+		return &execution.DisabledBroker{}
 	}
+	broker := buildBroker()
 
 	mgr := execution.NewManager(cfgMgr.Get, eng, broker, st, nt, func(kind string, v any) {
 		switch kind {
@@ -79,6 +79,21 @@ func run() error {
 
 	srv := api.NewServer(cfgMgr, eng, mgr, st, hub, broker)
 	cfgMgr.SetRuntime("binance")
+
+	// 策略定义存储（JSON 文件）；目录为空时播种内置兼容策略（现行全局规则等价迁移），
+	// 之后目录非空不再播种（用户删除内置策略即尊重其意愿）。
+	stratStore, err := strategyx.NewFileStore("configs/strategies")
+	if err != nil {
+		return err
+	}
+	if existing, _ := stratStore.List(); len(existing) == 0 {
+		if err := stratStore.Save(strategyx.DefaultStrategy(cfg)); err != nil {
+			slog.Warn("seed builtin strategy failed", "err", err)
+		} else {
+			slog.Info("builtin strategy seeded", "id", strategyx.DefaultStrategyID)
+		}
+	}
+	srv.SetStrategyStore(stratStore)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -105,27 +120,45 @@ func run() error {
 		eng.SetUniverse(metas)
 		feedMu.Unlock()
 		srv.SetFeed("binance", "connecting")
-		api.SetWeightFuncs(feed.Weight().Used, feed.Weight().Limit)
+		srv.SetKlinesFetcher(feed)
+		srv.SetWeightFuncs(feed.Weight().Used, feed.Weight().Limit)
 		slog.Info("binance feed starting", "symbols", len(metas), "universe", cfgMgr.Get().Market.Universe, "apiBase", cfgMgr.Get().Binance.APIBase, "wsBase", cfgMgr.Get().Binance.WSBase)
 		// 先回填 65 分钟真实 K 线历史，再接实时流：5m/15m 与量比开箱即有真实数据。
-		syms := make([]string, len(metas))
-		for i, m := range metas {
-			syms[i] = m.Symbol
-		}
-		seedCtx, seedCancel := context.WithTimeout(ctx, 40*time.Second)
+		syms := symbolsOf(metas)
+		seedCtx, seedCancel := context.WithTimeout(ctx, 90*time.Second)
 		feed.SeedHistory(seedCtx, eng, syms)
 		seedCancel()
 		bctx, bc := context.WithCancel(ctx)
 		feedMu.Lock()
 		bfCancel = bc
 		feedMu.Unlock()
-		go feed.RunWS(bctx, eng.OnTick, eng.OnBook, func() []string {
-			ms := eng.Metas()
-			out := make([]string, len(ms))
-			for i, m := range ms {
-				out[i] = m.Symbol
+		// 期权（bookmid）：无独立 ticker 流，以组合盘口中间价按 900ms 节流派生 Tick 保证价格序列连续；
+		// U 本位期货已改走组合 @miniTicker（累计量可差分、流量约为全量 ticker 一半，不再经盘口派生；无买卖一，价差无数据）；
+		// 现货/币本位同样有完整 ticker，不走此路（避免点位洪泛稀释成交量窗口）。
+		bookMidLast := map[string]time.Time{}
+		var bookMidMu sync.Mutex
+		onBookFeed := func(sym string, bid, ask float64) {
+			eng.OnBook(sym, bid, ask)
+			u := cfgMgr.Get().Market.Universe
+			if u != "options" {
+				return
 			}
-			return out
+			if bid <= 0 || ask <= 0 {
+				return
+			}
+			now := time.Now()
+			bookMidMu.Lock()
+			if last, ok := bookMidLast[sym]; ok && now.Sub(last) < 900*time.Millisecond {
+				bookMidMu.Unlock()
+				return
+			}
+			bookMidLast[sym] = now
+			bookMidMu.Unlock()
+			eng.OnTick(model.Tick{Symbol: sym, Price: (bid + ask) / 2, Bid: bid, Ask: ask, TS: now})
+		}
+
+		go feed.RunWS(bctx, eng.OnTick, onBookFeed, func() []string {
+			return symbolsOf(eng.Metas())
 		}, func(s string) { srv.SetFeed("binance", s) })
 	}
 
@@ -172,11 +205,8 @@ func run() error {
 		defer cancel2()
 		if metas, err := cur.Discover(dctx); err == nil {
 			eng.SetUniverse(metas)
-			syms := make([]string, len(metas))
-			for i, m := range metas {
-				syms[i] = m.Symbol
-			}
-			seedCtx, seedCancel := context.WithTimeout(rctx, 40*time.Second)
+			syms := symbolsOf(metas)
+			seedCtx, seedCancel := context.WithTimeout(rctx, 90*time.Second)
 			cur.SeedHistory(seedCtx, eng, syms)
 			seedCancel()
 			slog.Info("binance universe refreshed", "symbols", len(metas))
@@ -184,11 +214,36 @@ func run() error {
 			slog.Warn("universe refresh failed, keeping old pool", "err", err)
 		}
 	}
+	srv.OnUniverseSwitch = func(u string) error {
+		if !config.ValidUniverse(u) {
+			return fmt.Errorf("unsupported universe %q", u)
+		}
+		feedMu.Lock()
+		cancelOld := bfCancel
+		bf = nil
+		bfCancel = nil
+		feedMu.Unlock()
+		if cancelOld != nil {
+			cancelOld()
+		}
+		if err := cfgMgr.SetUniverseRuntime(u); err != nil {
+			return err
+		}
+		// 热更新过滤配置与权重上限（新 feed 在 startWithRetry 中按新配置构建，此处同步已存在 feed 以防竞态）。
+		slog.Info("universe switching", "universe", u)
+		nb := buildBroker()
+		mgr.SetBroker(nb)
+		srv.SetBroker(nb)
+		srv.SetFeed("binance", "connecting")
+		startWithRetry()
+		return nil
+	}
 	srv.OnUniverseRefresh = refreshUniverse
 
 	startWithRetry()
 
-	// 看门狗：WS 断流 >25s 用 REST 低频补数；>90s 仍无数据则重连并重新发现。
+	// 看门狗：WS 无 tick 超 25 秒用 REST 低频补数（全量最新价）；超 90 秒仍无数据判定连接假死，
+	// 取消并重新发现重连。阈值留足正常抖动缓冲（全市场流正常每秒到达）。
 	go func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
@@ -255,55 +310,16 @@ func run() error {
 					return
 				case <-t.C:
 					cur := cfgMgr.Get()
-					payload, _ := json.Marshal(eng.Snapshots(time.Now(), cur.Strategy.VolumeSurgeWindowMin, mgr.HasPositionMap()))
+					payload, _ := json.Marshal(eng.Snapshots(time.Now(), cur.Strategy.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), mgr.HasPositionMap()))
 					redisPub.Publish(ctx, payload)
 				}
 			}
 		}()
 	}
 
-	// 策略循环：扫描快照 → 规则判定 → 冷却 → 落库/广播/下单。
-	var sigSeq int64
-	go func() {
-		t := time.NewTicker(500 * time.Millisecond)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case now := <-t.C:
-				cur := cfgMgr.Get()
-				if !cur.Strategy.Enabled || mgr.Halted() {
-					continue
-				}
-				snaps := eng.Snapshots(now, cur.Strategy.VolumeSurgeWindowMin, mgr.HasPositionMap())
-				for _, snap := range snaps {
-					sig := strategy.Evaluate(snap, cur.Strategy)
-					if sig == nil {
-						continue
-					}
-					if cool, _ := eng.InCooldown(snap.Symbol, now); cool {
-						continue
-					}
-					sig.ID = atomic.AddInt64(&sigSeq, 1)
-					sig.TS = now
-					eng.MarkTriggered(sig.Symbol, string(sig.Type), now.Add(cur.Strategy.Cooldown()))
-					_ = st.AppendSignal(*sig)
-					hub.BroadcastEvent("signal", *sig)
-					slog.Info("signal triggered", "symbol", sig.Symbol, "type", sig.Type, "reason", sig.Reason)
-					if nt != nil {
-						nt.SendAsync("信号触发", sig.Symbol+" "+string(sig.Type)+" "+sig.Reason)
-					}
-					go func(s model.Signal) {
-						if _, err := mgr.OpenFromSignal(ctx, s); err != nil {
-							slog.Info("signal not executed", "symbol", s.Symbol, "err", err)
-							hub.BroadcastEvent("signalRejected", map[string]any{"symbol": s.Symbol, "error": err.Error()})
-						}
-					}(*sig)
-				}
-			}
-		}
-	}()
+	// 策略运行器：装载已启用策略在已收盘 bar 上评估（回测/实盘共用 strategyx 状态机），
+	// 取代旧内联规则循环；内置默认策略行为与改造前等价。
+	go newLiveRunner(eng, mgr, st, hub, nt, cfgMgr, stratStore).run(ctx)
 
 	go func() {
 		t := time.NewTicker(300 * time.Millisecond)
@@ -329,11 +345,21 @@ func run() error {
 	}()
 
 	<-ctx.Done()
+	// 优雅停机顺序：HTTP 服务先关（Echo Shutdown），store 由 defer 关闭并刷盘。
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = srv.Echo().Shutdown(shutdownCtx)
 	slog.Info("server stopped")
 	return nil
+}
+
+// symbolsOf 提取元数据列表的币种代码（启动/刷新/订阅指纹共用，原三处手写循环）。
+func symbolsOf(metas []model.SymbolMeta) []string {
+	out := make([]string, len(metas))
+	for i, m := range metas {
+		out[i] = m.Symbol
+	}
+	return out
 }
 
 func envOr(key, def string) string {

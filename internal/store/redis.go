@@ -40,6 +40,7 @@ func (p *RedisPublisher) dialLocked() error {
 	return nil
 }
 
+// callLocked 以 RESP 数组编码发送并读一行回复；任一步失败即置空连接，下次调用自动重连。
 func (p *RedisPublisher) callLocked(args ...string) error {
 	if p.conn == nil {
 		if err := p.dialLocked(); err != nil {

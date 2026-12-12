@@ -1,0 +1,175 @@
+{
+  "id": "default-momentum",
+  "name": "默认动量策略（内置）",
+  "version": 2,
+  "description": "由原全局策略配置自动迁移：急涨/量价齐升/急跌/价差异动，与改造前行为一致。",
+  "enabled": false,
+  "timeframe": "1m",
+  "scope": {
+    "type": "universe"
+  },
+  "entryRules": [
+    {
+      "id": "price-surge",
+      "name": "价格急涨",
+      "side": "LONG",
+      "priority": 40,
+      "when": {
+        "atom": {
+          "indicator": "changePct",
+          "params": {
+            "window": 1
+          },
+          "op": "ge",
+          "value": {
+            "const": 3
+          }
+        }
+      },
+      "cooldownMin": 10
+    },
+    {
+      "id": "volume-surge",
+      "name": "量价齐升",
+      "side": "LONG",
+      "priority": 30,
+      "when": {
+        "all": [
+          {
+            "atom": {
+              "indicator": "volumeRatio",
+              "params": {
+                "window": 60
+              },
+              "op": "ge",
+              "value": {
+                "const": 5
+              }
+            }
+          },
+          {
+            "atom": {
+              "indicator": "changePct",
+              "params": {
+                "window": 1
+              },
+              "op": "gt",
+              "value": {
+                "const": 0
+              }
+            }
+          }
+        ]
+      },
+      "cooldownMin": 10
+    },
+    {
+      "id": "price-crash",
+      "name": "价格急跌",
+      "side": "SHORT",
+      "priority": 20,
+      "when": {
+        "atom": {
+          "indicator": "changePct",
+          "params": {
+            "window": 5
+          },
+          "op": "le",
+          "value": {
+            "const": -4
+          }
+        }
+      },
+      "cooldownMin": 10
+    },
+    {
+      "id": "spread-blowout-long",
+      "name": "盘口异动（向上）",
+      "side": "LONG",
+      "priority": 10,
+      "when": {
+        "all": [
+          {
+            "atom": {
+              "indicator": "spreadPct",
+              "op": "ge",
+              "value": {
+                "const": 1.5
+              }
+            }
+          },
+          {
+            "atom": {
+              "indicator": "changePct",
+              "params": {
+                "window": 1
+              },
+              "op": "ge",
+              "value": {
+                "const": 0
+              }
+            }
+          }
+        ]
+      },
+      "cooldownMin": 10
+    },
+    {
+      "id": "spread-blowout-short",
+      "name": "盘口异动（向下）",
+      "side": "SHORT",
+      "priority": 9,
+      "when": {
+        "all": [
+          {
+            "atom": {
+              "indicator": "spreadPct",
+              "op": "ge",
+              "value": {
+                "const": 1.5
+              }
+            }
+          },
+          {
+            "atom": {
+              "indicator": "changePct",
+              "params": {
+                "window": 1
+              },
+              "op": "lt",
+              "value": {
+                "const": 0
+              }
+            }
+          }
+        ]
+      },
+      "cooldownMin": 10
+    }
+  ],
+  "exits": {
+    "takeProfit": {
+      "mode": "percent",
+      "value": 8
+    },
+    "stopLoss": {
+      "mode": "percent",
+      "value": 4
+    },
+    "trailing": {
+      "activationPct": 3,
+      "retracePct": 3
+    }
+  },
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 2000
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": false
+  },
+  "filters": {},
+  "createdAt": "2026-12-12T02:48:15.6442216+08:00",
+  "updatedAt": "2026-12-12T15:03:09.0203383+08:00"
+}

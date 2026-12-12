@@ -32,6 +32,22 @@ func TestLedgerShortRoundTrip(t *testing.T) {
 	approx(t, "cash after close == capital+realized", l.Cash(), 100000+realized)
 }
 
+func TestLedgerPartialClose(t *testing.T) {
+	l := NewLedger(100000)
+	l.OpenCharge("TESTUSDT", 10, 100, false) // fee 1
+	// 分批平一半 @110：毛盈 50，开仓费分摊 0.5，平仓费 5*110*0.001=0.55
+	r1 := l.SettlePartial("TESTUSDT", "LONG", 5, 100, 110)
+	approx(t, "partial realized", r1, 50-0.5-0.55)
+	rec := l.fees["TESTUSDT"]
+	approx(t, "remaining fee", rec.amount, 0.5)
+	approx(t, "remaining qty", rec.qty, 5)
+	// 余下一半全平 @110：与分两笔结果一致于一次性全平（100-1-1.1=97.9）
+	r2 := l.SettleClose("TESTUSDT", "LONG", 5, 100, 110)
+	approx(t, "rest realized", r2, 50-0.5-0.55)
+	approx(t, "total == full close", r1+r2, 100-1-1.1)
+	approx(t, "cash == capital+realized", l.Cash(), 100000+r1+r2)
+}
+
 func TestLedgerRollDayResets(t *testing.T) {
 	l := NewLedger(50000)
 	l.OpenCharge("AUSDT", 1, 100, false)

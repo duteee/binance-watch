@@ -1,18 +1,17 @@
 import type { HTMLAttributes } from "react";
 import { cn } from "../../lib/utils";
 
-type Tone = "default" | "up" | "down" | "warn" | "accent" | "muted";
+type Tone = "up" | "down" | "warn" | "info" | "muted";
 
 const tones: Record<Tone, string> = {
-  default: "bg-[#1e242c] text-slate-300 border-[#2b3139]",
-  up: "bg-[#0ecb81]/10 text-[#0ecb81] border-[#0ecb81]/30",
-  down: "bg-[#f6465d]/10 text-[#f6465d] border-[#f6465d]/30",
-  warn: "bg-[#f0b90b]/10 text-[#f0b90b] border-[#f0b90b]/35",
-  accent: "bg-[#4da3ff]/10 text-[#6cb3f5] border-[#4da3ff]/30",
-  muted: "bg-white/[0.04] text-[#848e9c] border-[#21262e]"
+  up: "bg-up/10 text-up border-up/30",
+  down: "bg-down/10 text-down border-down/30",
+  warn: "bg-warn/10 text-warn border-warn/35",
+  info: "bg-info/10 text-info-soft border-info/30",
+  muted: "bg-white/[0.04] text-muted border-line"
 };
 
-export function Badge({ tone = "default", className, ...props }: HTMLAttributes<HTMLSpanElement> & { tone?: Tone }) {
+export function Badge({ tone, className, ...props }: HTMLAttributes<HTMLSpanElement> & { tone: Tone }) {
   return (
     <span
       className={cn("inline-flex items-center gap-1 px-1.5 py-px text-[10px] font-semibold tracking-wide uppercase border leading-[14px]", tones[tone], className)}

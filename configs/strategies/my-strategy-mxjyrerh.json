@@ -1,0 +1,49 @@
+{
+  "id": "my-strategy-mxjyrerh",
+  "name": "新策略",
+  "version": 1,
+  "enabled": false,
+  "timeframe": "1m",
+  "scope": {
+    "type": "universe"
+  },
+  "entryRules": [
+    {
+      "id": "rule-1",
+      "name": "入场1",
+      "side": "LONG",
+      "priority": 10,
+      "when": {
+        "atom": {
+          "indicator": "close",
+          "op": "ge",
+          "value": {
+            "const": 0
+          }
+        }
+      },
+      "cooldownMin": 10
+    }
+  ],
+  "exits": {
+    "takeProfit": {
+      "mode": "percent",
+      "value": 5
+    },
+    "stopLoss": {
+      "mode": "percent",
+      "value": 2
+    }
+  },
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 2000
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": false
+  },
+  "filters": {},
+  "createdAt": "2026-12-12T13:17:53.0900453+08:00",
+  "updatedAt": "2026-12-12T13:17:53.0900453+08:00"
+}

@@ -5,11 +5,11 @@ type Variant = "default" | "destructive" | "outline" | "ghost" | "secondary";
 type Size = "default" | "sm" | "xs" | "icon";
 
 const variants: Record<Variant, string> = {
-  default: "bg-[#f0b90b] text-black font-bold hover:bg-[#f8d33a] disabled:bg-[#3a3421] disabled:text-[#8a7a3c]",
-  destructive: "bg-[#f6465d] text-white font-semibold hover:bg-[#ff5c74] disabled:bg-[#3d1a22] disabled:text-[#8a4a56]",
-  outline: "border border-[#2b3139] bg-transparent hover:bg-[#1a1e24] text-slate-200",
-  ghost: "hover:bg-[#1a1e24] text-slate-300",
-  secondary: "bg-[#1e242c] text-slate-200 hover:bg-[#262c35] border border-[#2b3139]"
+  default: "bg-accent text-black font-bold hover:bg-accent-hover disabled:bg-raised disabled:text-faint",
+  destructive: "bg-danger text-white font-semibold hover:bg-danger-hover disabled:bg-raised disabled:text-faint",
+  outline: "border border-line2 bg-transparent hover:bg-panel2 text-body",
+  ghost: "hover:bg-panel2 text-body",
+  secondary: "bg-raised text-body hover:bg-active border border-line2"
 };
 
 const sizes: Record<Size, string> = {
@@ -19,7 +19,7 @@ const sizes: Record<Size, string> = {
   icon: "h-7 w-7"
 };
 
-export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: Variant;
   size?: Size;
 }

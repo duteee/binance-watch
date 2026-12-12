@@ -4,16 +4,17 @@ import "time"
 
 // SymbolMeta 交易对元数据（来自 exchangeInfo + 24h ticker）。
 type SymbolMeta struct {
-	Symbol         string  `json:"symbol"`
-	BaseAsset      string  `json:"baseAsset"`
-	QuoteAsset     string  `json:"quoteAsset"`
-	Status         string  `json:"status"`
-	TickSize       float64 `json:"tickSize"`
-	StepSize       float64 `json:"stepSize"`
-	MinNotional    float64 `json:"minNotional"`
-	QuoteVolume24h float64 `json:"quoteVolume24h"`
-	PriceChange24h float64 `json:"priceChange24hPct"`
-	LastPrice      float64 `json:"lastPrice"`
+	Symbol         string   `json:"symbol"`
+	BaseAsset      string   `json:"baseAsset"`
+	QuoteAsset     string   `json:"quoteAsset"`
+	Permissions    []string `json:"permissions,omitempty"`
+	Status         string   `json:"status"`
+	TickSize       float64  `json:"tickSize"`
+	StepSize       float64  `json:"stepSize"`
+	MinNotional    float64  `json:"minNotional"`
+	QuoteVolume24h float64  `json:"quoteVolume24h"`
+	PriceChange24h float64  `json:"priceChange24hPct"`
+	LastPrice      float64  `json:"lastPrice"`
 }
 
 // Point 滑动窗口采样点。
@@ -33,24 +34,33 @@ type Tick struct {
 	TS       time.Time
 }
 
+// WindowChange 一个可配置窗口的涨跌幅（窗口由 config.scanner.changeWindowsSec 定义）。
+type WindowChange struct {
+	WindowSec int     `json:"windowSec"`
+	Pct       float64 `json:"pct"`
+}
+
 // Snapshot 扫描器一行。
 type Snapshot struct {
-	Symbol         string    `json:"symbol"`
-	Price          float64   `json:"price"`
-	Change1mPct    float64   `json:"change1mPct"`
-	Change5mPct    float64   `json:"change5mPct"`
-	Change15mPct   float64   `json:"change15mPct"`
-	Change24hPct   float64   `json:"change24hPct"`
-	Volume1m       float64   `json:"volume1m"`
-	VolumeRatio    float64   `json:"volumeRatio"`
-	SpreadPct      float64   `json:"spreadPct"`
-	QuoteVolume24h float64   `json:"quoteVolume24h"`
-	VolatilityPct  float64   `json:"volatilityPct"`
-	InCooldown     bool      `json:"inCooldown"`
-	CooldownRemain int64     `json:"cooldownRemainSec"`
-	HasPosition    bool      `json:"hasPosition"`
-	SignalType     string    `json:"signalType,omitempty"`
-	TS             time.Time `json:"ts"`
+	Symbol              string         `json:"symbol"`
+	Price               float64        `json:"price"`
+	Changes             []WindowChange `json:"changes,omitempty"` // 可配置窗口涨跌幅（新口径，前端动态列）
+	Change1mPct         float64        `json:"change1mPct"`       // 旧固定字段：窗口含 60s 时镜像同步，兼容旧消费方
+	Change5mPct         float64        `json:"change5mPct"`
+	Change15mPct        float64        `json:"change15mPct"`
+	Change24hPct        float64        `json:"change24hPct"`
+	Volume1m            float64        `json:"volume1m"`
+	VolumeRatio         float64        `json:"volumeRatio"`
+	SpreadPct           float64        `json:"spreadPct"`
+	QuoteVolume24h      float64        `json:"quoteVolume24h"`
+	VolatilityPct       float64        `json:"volatilityPct"`
+	VolatilityWindowSec int            `json:"volatilityWindowSec,omitempty"` // 本快照实际使用的波动率窗口（秒）
+	InCooldown          bool           `json:"inCooldown"`
+	CooldownRemain      int64          `json:"cooldownRemainSec"`
+	TickSize            float64        `json:"tickSize"` // 交易所最小价格变动（前端按其精度展示价格）
+	HasPosition         bool           `json:"hasPosition"`
+	SignalType          string         `json:"signalType,omitempty"`
+	TS                  time.Time      `json:"ts"`
 }
 
 type Candle struct {
@@ -73,17 +83,20 @@ const (
 )
 
 type Signal struct {
-	ID        int64      `json:"id"`
-	Symbol    string     `json:"symbol"`
-	Type      SignalType `json:"type"`
-	Side      string     `json:"side"`
-	Price     float64    `json:"price"`
-	Reason    string     `json:"reason"`
-	Change1m  float64    `json:"change1mPct"`
-	Change5m  float64    `json:"change5mPct"`
-	VolRatio  float64    `json:"volumeRatio"`
-	SpreadPct float64    `json:"spreadPct"`
-	TS        time.Time  `json:"ts"`
+	ID              int64      `json:"id"`
+	Symbol          string     `json:"symbol"`
+	Type            SignalType `json:"type"`
+	Side            string     `json:"side"`
+	StrategyID      string     `json:"strategyId,omitempty"`
+	StrategyVersion int        `json:"strategyVersion,omitempty"`
+	RuleID          string     `json:"ruleId,omitempty"`
+	Price           float64    `json:"price"`
+	Reason          string     `json:"reason"`
+	Change1m        float64    `json:"change1mPct"`
+	Change5m        float64    `json:"change5mPct"`
+	VolRatio        float64    `json:"volumeRatio"`
+	SpreadPct       float64    `json:"spreadPct"`
+	TS              time.Time  `json:"ts"`
 }
 
 type Order struct {
@@ -104,19 +117,22 @@ type Order struct {
 }
 
 type Position struct {
-	Symbol        string    `json:"symbol"`
-	Side          string    `json:"side"`
-	Qty           float64   `json:"qty"`
-	EntryPrice    float64   `json:"entryPrice"`
-	CurrentPrice  float64   `json:"currentPrice"`
-	HighestPrice  float64   `json:"highestPrice"`
-	LowestPrice   float64   `json:"lowestPrice"`
-	TPPrice       float64   `json:"takeProfitPrice"`
-	SLPrice       float64   `json:"stopLossPrice"`
-	UnrealizedPct float64   `json:"unrealizedPnlPct"`
-	UnrealizedPnL float64   `json:"unrealizedPnlUsdt"`
-	SignalType    string    `json:"signalType,omitempty"`
-	EntryTS       time.Time `json:"entryTs"`
+	Symbol          string    `json:"symbol"`
+	Side            string    `json:"side"`
+	StrategyID      string    `json:"strategyId,omitempty"`
+	StrategyVersion int       `json:"strategyVersion,omitempty"`
+	RuleID          string    `json:"ruleId,omitempty"`
+	Qty             float64   `json:"qty"`
+	EntryPrice      float64   `json:"entryPrice"`
+	CurrentPrice    float64   `json:"currentPrice"`
+	HighestPrice    float64   `json:"highestPrice"`
+	LowestPrice     float64   `json:"lowestPrice"`
+	TPPrice         float64   `json:"takeProfitPrice"`
+	SLPrice         float64   `json:"stopLossPrice"`
+	UnrealizedPct   float64   `json:"unrealizedPnlPct"`
+	UnrealizedPnL   float64   `json:"unrealizedPnlUsdt"`
+	SignalType      string    `json:"signalType,omitempty"`
+	EntryTS         time.Time `json:"entryTs"`
 }
 
 type Status struct {

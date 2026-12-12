@@ -4,12 +4,13 @@
   },
   "market": {
     "feed": "binance",
-    "universe": "spot",
-    "maxQuoteVolume24h": 5000000,
-    "minQuoteVolume24h": 200000,
-    "maxSymbols": 300,
+    "universe": "futures",
+    "maxQuoteVolume24h": 0,
+    "minQuoteVolume24h": 0,
+    "maxSymbols": 0,
     "excludeStable": true,
-    "refreshIntervalSec": 300
+    "refreshIntervalSec": 300,
+    "wsCompression": true
   },
   "strategy": {
     "enabled": true,
@@ -38,12 +39,22 @@
     "apiKeyEnv": "BINANCE_API_KEY",
     "apiSecretEnv": "BINANCE_API_SECRET",
     "weightLimitPerMin": 1200,
-    "apiBase": "https://data-api.binance.vision",
-    "wsBase": "wss://data-stream.binance.vision"
+    "apiBase": "https://fapi.binance.com",
+    "wsBase": "wss://fstream.binance.com"
   },
   "notify": {
     "webhookUrl": ""
   },
+  "scanner": {
+    "changeWindowsSec": [
+      60,
+      300,
+      900,
+      86400
+    ],
+    "volatilityWindowSec": 3600,
+    "showChange24h": false
+  },
   "feedModeEffective": "binance",
-  "universeType": "spot"
+  "universeType": "futures"
 }
