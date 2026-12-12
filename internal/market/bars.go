@@ -125,3 +125,18 @@ func (r *barRing) volatility(now time.Time, w time.Duration) (float64, bool) {
 	}
 	return (hi - lo) / first * 100, true
 }
+
+func (r *barRing) snapshot(limit int) []model.Candle {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.candles) == 0 {
+		return nil
+	}
+	start := 0
+	if limit > 0 && len(r.candles) > limit {
+		start = len(r.candles) - limit
+	}
+	out := make([]model.Candle, len(r.candles)-start)
+	copy(out, r.candles[start:])
+	return out
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,19 +33,21 @@ type liveRunner struct {
 	cfgMgr     *config.Manager
 	stratStore strategyx.StrategyStore
 
-	mu          sync.Mutex
-	sessions    map[string]*liveSession
-	sigSeq      atomic.Int64
+	mu           sync.Mutex
+	sessions     map[string]*liveSession
+	sigSeq       atomic.Int64
 	reloadLogKey string // 上次 reload 日志指纹（会话集合未变时不重复打日志，5s 对账太频繁）
+	activeLogKey string // 上次推送活跃目标池的指纹（无变化时不重复推送 WS）
 }
 
 type liveSession struct {
-	mu         sync.Mutex // 保护 state 与 candles 的并发确认（执行 goroutine 回写成交）
-	def        *strategyx.Strategy
-	engine     *strategyx.Engine
-	state      *strategyx.State
-	candles    []model.Candle // 已收盘 bar（策略周期），追加式缓冲
-	lastEvalTS int64
+	mu            sync.Mutex // 保护 state 与 candles 的并发确认（执行 goroutine 回写成交）
+	def           *strategyx.Strategy
+	engine        *strategyx.Engine
+	state         *strategyx.State
+	candles       []model.Candle // 已收盘 bar（策略周期），追加式缓冲
+	lastEvalTS    int64
+	inFlightEntry bool // 避免异步开仓在途时跨分钟 bar 重复触发信号
 }
 
 func newLiveRunner(eng *market.Engine, mgr *execution.Manager, st store.Store, hub *api.Hub, nt *notify.Notifier, cfgMgr *config.Manager, stratStore strategyx.StrategyStore) *liveRunner {
@@ -87,47 +90,43 @@ func (r *liveRunner) run(ctx context.Context) {
 	}
 }
 
-// reload 依存储装载已启用策略并对账会话集（新增建会话、消失的销毁、定义变更换引擎保留状态）。
+// reload 依存储装载已启用策略并对账会话集（新增建会话、消失或缩容的销毁、定义变更换引擎保留状态）。
 func (r *liveRunner) reload() {
 	list, err := r.stratStore.List()
 	if err != nil {
 		slog.Warn("strategy list failed", "err", err)
 	}
 	desired := map[string]*strategyx.Strategy{}
+	compiled := map[string]*strategyx.Engine{}
 	order := []string{}
 	for _, def := range list {
-		// 内置策略的实盘启停与页头旧开关（config.strategy.enabled）联动，迁移期保持一致。
-		if def.ID == strategyx.DefaultStrategyID {
-			def.Enabled = r.cfgMgr.Get().Strategy.Enabled
-		}
 		if !def.Enabled {
 			continue
 		}
-		if _, err := strategyx.Compile(def); err != nil {
+		cs, err := strategyx.Compile(def)
+		if err != nil {
 			slog.Warn("strategy compile failed, skipped", "id", def.ID, "err", err)
 			continue
 		}
 		desired[def.ID] = def
+		compiled[def.ID] = strategyx.NewEngine(cs)
 		order = append(order, def.ID)
+	}
+
+	posBySym := map[string]model.Position{}
+	for _, p := range r.mgr.Positions() {
+		posBySym[p.Symbol] = p
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// 销毁不再期望的会话。
-	for key, sess := range r.sessions {
-		if _, ok := desired[sess.def.ID]; !ok {
-			delete(r.sessions, key)
-		}
-	}
+	desiredKeys := map[string]bool{}
 	for _, id := range order {
 		def := desired[id]
-		cs, err := strategyx.Compile(def)
-		if err != nil {
-			continue
-		}
-		engine := strategyx.NewEngine(cs)
+		engine := compiled[id]
 		for _, sym := range r.scopeSymbols(def) {
 			key := id + "|" + sym
+			desiredKeys[key] = true
 			if sess, ok := r.sessions[key]; ok {
 				sess.mu.Lock()
 				sess.def = def
@@ -135,9 +134,26 @@ func (r *liveRunner) reload() {
 				sess.mu.Unlock()
 				continue
 			}
-			r.sessions[key] = &liveSession{
-				def: def, engine: engine, state: strategyx.NewState(sym),
+			st := strategyx.NewState(sym)
+			// 重启恢复：若账本中已有归属本策略的在途持仓，回填至策略状态机，保证退出规则与时间止损接管
+			if pos, ok := posBySym[sym]; ok && pos.StrategyID == id {
+				st.ConfirmEntry(pos.Side, pos.RuleID, -1, pos.EntryTS.Unix(), pos.EntryPrice)
+				if pos.HighestPrice > st.Position.Peak {
+					st.Position.Peak = pos.HighestPrice
+				}
+				if pos.LowestPrice > 0 && (st.Position.Trough == 0 || pos.LowestPrice < st.Position.Trough) {
+					st.Position.Trough = pos.LowestPrice
+				}
 			}
+			r.sessions[key] = &liveSession{
+				def: def, engine: engine, state: st,
+			}
+		}
+	}
+	// 销毁已停用、已删除或不再属于策略作用域的旧会话。
+	for key := range r.sessions {
+		if !desiredKeys[key] {
+			delete(r.sessions, key)
 		}
 	}
 	reloadKey := strings.Join(order, ",") + "|sessions=" + fmt.Sprint(len(r.sessions))
@@ -145,6 +161,170 @@ func (r *liveRunner) reload() {
 		r.reloadLogKey = reloadKey
 		slog.Info("live runner sessions reconciled", "sessions", len(r.sessions), "strategies", len(order))
 	}
+}
+
+// ActiveTargets 返回当前所有处于 ACTIVE（异动激活期）/ ARMED（观察确认期）/ IN_POSITION（持仓中）的策略标的。
+func (r *liveRunner) ActiveTargets() []model.ActiveTarget {
+	posMap := map[string]model.Position{}
+	if r.mgr != nil {
+		for _, p := range r.mgr.Positions() {
+			posMap[p.Symbol] = p
+		}
+	}
+	r.mu.Lock()
+	sessions := make([]*liveSession, 0, len(r.sessions))
+	for _, s := range r.sessions {
+		sessions = append(sessions, s)
+	}
+	r.mu.Unlock()
+
+	out := make([]model.ActiveTarget, 0)
+	for _, sess := range sessions {
+		sess.mu.Lock()
+		def := sess.def
+		st := sess.state
+		phase := st.Phase()
+		if phase == "IDLE" {
+			sess.mu.Unlock()
+			continue
+		}
+		if phase == "ACTIVE" && def.Activation == nil {
+			sess.mu.Unlock()
+			continue
+		}
+		sym := st.Symbol
+		remainBars := 0
+		if def.Activation != nil && st.ActiveUntilIdx >= 0 && st.LastEvalIdx >= 0 {
+			remainBars = st.ActiveUntilIdx - st.LastEvalIdx
+			if remainBars < 0 {
+				remainBars = 0
+			}
+		}
+		actAt := st.ActivatedAt
+		trigPx := st.ActivatedPrice
+		var posSide string
+		var posPnLPct float64
+		if st.Position != nil {
+			posSide = st.Position.Side
+			if actAt == 0 {
+				actAt = st.Position.EntryTime
+			}
+			if trigPx == 0 {
+				trigPx = st.Position.EntryPrice
+			}
+		}
+		sess.mu.Unlock()
+
+		curPx, _ := r.eng.Price(sym)
+		if p, ok := posMap[sym]; ok && (p.StrategyID == def.ID || (phase == "IN_POSITION" && p.StrategyID == "")) {
+			if p.CurrentPrice > 0 {
+				curPx = p.CurrentPrice
+			}
+			posSide = p.Side
+			posPnLPct = p.UnrealizedPct
+		}
+		chgPct := 0.0
+		if trigPx > 0 && curPx > 0 {
+			chgPct = (curPx - trigPx) / trigPx * 100
+		}
+		mins := strategyx.IntervalMinutes(def.Timeframe)
+		if mins <= 0 {
+			mins = 1
+		}
+		var activatedTime, expiresTime time.Time
+		if actAt > 0 {
+			activatedTime = time.Unix(actAt, 0)
+			if remainBars > 0 {
+				expiresTime = time.Now().Add(time.Duration(remainBars*mins) * time.Minute)
+			}
+		}
+		reason := "策略监控中"
+		switch phase {
+		case "IN_POSITION":
+			reason = fmt.Sprintf("持仓中 (%s)", posSide)
+		case "ARMED":
+			reason = "前置触发 · 等待二次确认"
+		case "ACTIVE":
+			reason = fmt.Sprintf("异动激活 · 剩余 %d 根 (%s)", remainBars, def.Timeframe)
+		}
+		out = append(out, model.ActiveTarget{
+			StrategyID:       def.ID,
+			StrategyName:     def.Name,
+			Timeframe:        def.Timeframe,
+			Symbol:           sym,
+			Phase:            phase,
+			ActivatedAt:      activatedTime,
+			ExpiresAt:        expiresTime,
+			RemainBars:       remainBars,
+			TriggerPrice:     trigPx,
+			CurrentPrice:     curPx,
+			ChangeFromActPct: chgPct,
+			PositionSide:     posSide,
+			PositionPnLPct:   posPnLPct,
+			Reason:           reason,
+		})
+	}
+	phaseRank := func(ph string) int {
+		switch ph {
+		case "IN_POSITION":
+			return 0
+		case "ARMED":
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := phaseRank(out[i].Phase), phaseRank(out[j].Phase)
+		if ri != rj {
+			return ri < rj
+		}
+		if out[i].RemainBars != out[j].RemainBars {
+			return out[i].RemainBars > out[j].RemainBars
+		}
+		return out[i].Symbol < out[j].Symbol
+	})
+	return out
+}
+
+func (r *liveRunner) broadcastActiveIfChanged() {
+	if r.hub == nil {
+		return
+	}
+	targets := r.ActiveTargets()
+	var b strings.Builder
+	for _, t := range targets {
+		fmt.Fprintf(&b, "%s|%s|%s|%d|%.4f;", t.StrategyID, t.Symbol, t.Phase, t.RemainBars, t.PositionPnLPct)
+	}
+	key := b.String()
+	r.mu.Lock()
+	changed := key != r.activeLogKey
+	if changed {
+		r.activeLogKey = key
+	}
+	r.mu.Unlock()
+	if changed {
+		r.hub.BroadcastEvent("activeTargets", targets)
+	}
+}
+
+// OnPositionClosed 当某币种持仓被外部路径（手动平仓、紧急全平、全局止盈止损）平掉时，
+// 同步清理所有策略会话的本地持仓状态，防止出现幽灵反手或后续无法入场。
+func (r *liveRunner) OnPositionClosed(symbol string) {
+	r.mu.Lock()
+	var matched []*liveSession
+	for _, sess := range r.sessions {
+		if sess.state.Symbol == symbol {
+			matched = append(matched, sess)
+		}
+	}
+	r.mu.Unlock()
+	for _, sess := range matched {
+		sess.mu.Lock()
+		sess.state.ConfirmExit()
+		sess.mu.Unlock()
+	}
+	r.broadcastActiveIfChanged()
 }
 
 func (r *liveRunner) scopeSymbols(def *strategyx.Strategy) []string {
@@ -164,6 +344,7 @@ func (r *liveRunner) tickAll(ctx context.Context) {
 	for _, sess := range sessions {
 		r.tickSession(ctx, sess)
 	}
+	r.broadcastActiveIfChanged()
 }
 
 const liveBufferMax = 1500
@@ -173,13 +354,19 @@ func (r *liveRunner) pollNewBars(sess *liveSession, symbol string) {
 	sess.mu.Lock()
 	tf := sess.def.Timeframe
 	sess.mu.Unlock()
-	src := r.eng.Candles(symbol, 500)
+	src := r.eng.Candles(symbol, liveBufferMax)
 	if len(src) == 0 {
 		return
 	}
-	// Engine.Candles1m 末桶为当前进行中分钟，未收盘不可判定，丢弃。
-	closed1m := src[:len(src)-1]
-	bars := strategyx.Resample(closed1m, tf)
+	nowMin := time.Now().Unix() / 60 * 60
+	closed1m := src
+	if closed1m[len(closed1m)-1].TS >= nowMin {
+		closed1m = closed1m[:len(closed1m)-1]
+	}
+	if len(closed1m) == 0 {
+		return
+	}
+	bars := strategyx.ResampleClosedBefore(closed1m, tf, nowMin)
 	if len(bars) == 0 {
 		return
 	}
@@ -200,6 +387,20 @@ func (r *liveRunner) pollNewBars(sess *liveSession, symbol string) {
 		sess.candles = sess.candles[dropped:]
 		adjustStateIndices(sess.state, dropped)
 	}
+	// 重启恢复的持仓（EntryIdx == -1）：按入场时间戳对齐至 K 线缓冲下标，使时间止损准确生效
+	if sess.state.Position != nil && sess.state.Position.EntryIdx < 0 && len(sess.candles) > 0 {
+		entryTS := sess.state.Position.EntryTime
+		aligned := 0
+		for i, c := range sess.candles {
+			if c.TS <= entryTS {
+				aligned = i
+			} else {
+				break
+			}
+		}
+		sess.state.Position.EntryIdx = aligned
+		sess.state.LastEntryIdx = aligned
+	}
 }
 
 // adjustStateIndices 缓冲裁剪后同步修正状态内 bar 下标（保持相对位置不变）。
@@ -209,6 +410,19 @@ func adjustStateIndices(st *strategyx.State, dropped int) {
 		if st.Position.EntryIdx < 0 {
 			st.Position.EntryIdx = 0
 		}
+	}
+	if st.Armed != nil {
+		st.Armed.ArmedIdx -= dropped
+		st.Armed.ExpireIdx -= dropped
+	}
+	if st.ActivatedIdx >= 0 {
+		st.ActivatedIdx -= dropped
+	}
+	if st.ActiveUntilIdx >= 0 {
+		st.ActiveUntilIdx -= dropped
+	}
+	if st.LastEvalIdx >= 0 {
+		st.LastEvalIdx -= dropped
 	}
 	for k, v := range st.RuleLastIdx {
 		st.RuleLastIdx[k] = v - dropped
@@ -240,7 +454,7 @@ func (r *liveRunner) tickSession(ctx context.Context, sess *liveSession) {
 
 	now := time.Now()
 	cfgNow := r.cfgMgr.Get()
-	snap, hasSnap := r.eng.Snapshot(sym, now, cfgNow.Strategy.VolumeSurgeWindowMin, cfgNow.ScannerWindows(), cfgNow.VolatilityWindow(), nil)
+	snap, hasSnap := r.eng.Snapshot(sym, now, cfgNow.Scanner.VolumeSurgeWindowMin, cfgNow.ScannerWindows(), cfgNow.VolatilityWindow(), nil)
 
 	// 前置过滤：黑名单/成交额不满足则本根跳过（状态不变）。
 	for _, ex := range def.Filters.ExcludeSymbols {
@@ -260,9 +474,56 @@ func (r *liveRunner) tickSession(ctx context.Context, sess *liveSession) {
 	}
 	ev := strategyx.NewEvaluator(candles, extra)
 
+	metrics := ev.SnapshotMetrics(idx)
+	if hasSnap {
+		metrics["change1mPct"] = snap.Change1mPct
+		metrics["change5mPct"] = snap.Change5mPct
+		metrics["volatilityPct"] = snap.VolatilityPct
+		metrics["volumeRatio"] = snap.VolumeRatio
+		metrics["spreadPct"] = snap.SpreadPct
+	}
+
 	sess.mu.Lock()
+	prevRuleLast := map[string]int{}
+	for k, v := range state.RuleLastIdx {
+		prevRuleLast[k] = v
+	}
+	prevLastEntry := state.LastEntryIdx
+	prevActIdx := state.ActivatedIdx
+	prevArmed := state.Armed != nil
 	events := engine.Step(state, ev, idx)
+	newlyActivated := def.Activation != nil && state.ActivatedIdx == idx && state.ActivatedIdx != prevActIdx
+	newlyArmed := !prevArmed && state.Armed != nil
+	armedSide, armedRule := "", ""
+	if state.Armed != nil {
+		armedSide, armedRule = state.Armed.Side, state.Armed.RuleID
+	}
+	inFlight := sess.inFlightEntry
 	sess.mu.Unlock()
+
+	if newlyActivated {
+		r.mgr.RecordAudit(model.AuditEvent{
+			Kind:       "ACTIVATED",
+			Symbol:     sym,
+			StrategyID: def.ID,
+			Price:      candles[idx].Close,
+			Reason:     fmt.Sprintf("策略%s触发异动激活（保持%d根%s）", def.Name, def.Activation.HoldBars, def.Timeframe),
+			Metrics:    metrics,
+		})
+	}
+	if newlyArmed {
+		r.mgr.RecordAudit(model.AuditEvent{
+			Kind:       "ARMED",
+			Symbol:     sym,
+			Side:       armedSide,
+			StrategyID: def.ID,
+			RuleID:     armedRule,
+			Price:      candles[idx].Close,
+			Reason:     fmt.Sprintf("策略%s前置触发，进入观察确认期", def.Name),
+			Metrics:    metrics,
+		})
+	}
+
 	if len(events) == 0 {
 		return
 	}
@@ -276,7 +537,13 @@ func (r *liveRunner) tickSession(ctx context.Context, sess *liveSession) {
 				slog.Info("strategy entry suppressed while halted", "strategy", def.ID, "symbol", sym)
 				continue
 			}
-			sig := r.buildSignal(def, sess, e, snap, hasSnap)
+			if inFlight {
+				continue
+			}
+			sess.mu.Lock()
+			sess.inFlightEntry = true
+			sess.mu.Unlock()
+			sig := r.buildSignal(def, sess, e, snap, hasSnap, metrics)
 			r.st.AppendSignal(sig)
 			r.hub.BroadcastEvent("signal", sig)
 			r.eng.MarkTriggered(sym, string(sig.Type), now.Add(time.Duration(cooldownOf(def, e.RuleID))*time.Minute))
@@ -284,47 +551,96 @@ func (r *liveRunner) tickSession(ctx context.Context, sess *liveSession) {
 			if r.nt != nil {
 				r.nt.SendAsync("策略信号", fmt.Sprintf("%s %s %s · %s", sym, e.Side, def.Name, sig.Reason))
 			}
-			go r.executeEntry(ctx, sess, def, e, sig)
+			usdt := strategyx.SizingNotional(def, ev, e.Index, r.mgr.Equity(), e.Price)
+			go r.executeEntry(ctx, sess, def, e, sig, usdt)
 		case "exit":
 			// 反手为 [exit, entry] 组合：必须先平后开，串行同 goroutine 执行。
 			if i+1 < len(events) && events[i+1].Kind == "entry" {
 				entryEv := events[i+1]
 				i++
 				if halted {
-					go r.executeExit(ctx, sess, def, e)
+					go r.executeExit(ctx, sess, def, e, metrics)
 					continue
 				}
-				sig := r.buildSignal(def, sess, entryEv, snap, hasSnap)
+				sig := r.buildSignal(def, sess, entryEv, snap, hasSnap, metrics)
 				r.st.AppendSignal(sig)
 				r.hub.BroadcastEvent("signal", sig)
-				go func() {
-					if r.executeExitSync(ctx, sess, def, e) {
-						r.executeEntry(ctx, sess, def, entryEv, sig)
+				r.eng.MarkTriggered(sym, string(sig.Type), now.Add(time.Duration(cooldownOf(def, entryEv.RuleID))*time.Minute))
+				revReason := fmt.Sprintf("反手触发：%s平仓 → 转%s (%s)", e.Side, entryEv.Side, sig.Reason)
+				if e.Detail != "" {
+					revReason = fmt.Sprintf("反手触发：%s (%s)", e.Detail, sig.Reason)
+				}
+				r.mgr.RecordAudit(model.AuditEvent{
+					Kind:       "REVERSE",
+					Symbol:     sym,
+					Side:       entryEv.Side,
+					StrategyID: def.ID,
+					RuleID:     entryEv.RuleID,
+					Price:      entryEv.Price,
+					Reason:     revReason,
+					Metrics:    metrics,
+				})
+				slog.Info("strategy reverse signal", "strategy", def.ID+"@"+itoa(def.Version), "symbol", sym, "side", entryEv.Side, "rule", entryEv.RuleID, "reason", sig.Reason)
+				if r.nt != nil {
+					r.nt.SendAsync("策略反手信号", fmt.Sprintf("%s %s %s · %s", sym, entryEv.Side, def.Name, sig.Reason))
+				}
+				sess.mu.Lock()
+				sess.inFlightEntry = true
+				sess.mu.Unlock()
+				usdt := strategyx.SizingNotional(def, ev, entryEv.Index, r.mgr.Equity(), entryEv.Price)
+				go func(prevLast int, prevRule map[string]int, reqUsdt float64, m map[string]float64) {
+					if r.executeExitSync(ctx, sess, def, e, m) {
+						r.executeEntry(ctx, sess, def, entryEv, sig, reqUsdt)
+					} else {
+						sess.mu.Lock()
+						sess.inFlightEntry = false
+						// 平仓失败未完成反手：恢复反向规则冷却下标以便下次重试
+						if v, ok := prevRule[entryEv.RuleID]; ok {
+							sess.state.RuleLastIdx[entryEv.RuleID] = v
+						} else {
+							delete(sess.state.RuleLastIdx, entryEv.RuleID)
+						}
+						sess.state.LastEntryIdx = prevLast
+						sess.mu.Unlock()
 					}
-				}()
+				}(prevLastEntry, prevRuleLast, usdt, metrics)
 				continue
 			}
-			go r.executeExit(ctx, sess, def, e)
+			go r.executeExit(ctx, sess, def, e, metrics)
 		case "scaleOut":
-			go r.executeScaleOut(ctx, sess, def, e)
+			go r.executeScaleOut(ctx, sess, def, e, metrics)
 		}
 	}
 }
 
 func cooldownOf(def *strategyx.Strategy, ruleID string) int {
+	if ruleID == strategyx.ActivationRuleID {
+		return 0
+	}
 	for _, r := range def.EntryRules {
 		if r.ID == ruleID {
 			return r.CooldownMin
 		}
 	}
-	return def.EntryRules[0].CooldownMin
+	if len(def.EntryRules) > 0 {
+		return def.EntryRules[0].CooldownMin
+	}
+	return 0
 }
 
-func (r *liveRunner) buildSignal(def *strategyx.Strategy, sess *liveSession, e strategyx.Event, snap model.Snapshot, hasSnap bool) model.Signal {
+func (r *liveRunner) buildSignal(def *strategyx.Strategy, sess *liveSession, e strategyx.Event, snap model.Snapshot, hasSnap bool, metrics map[string]float64) model.Signal {
 	ruleName := e.RuleID
-	for _, er := range def.EntryRules {
-		if er.ID == e.RuleID {
-			ruleName = er.Name
+	if e.RuleID == strategyx.ActivationRuleID {
+		if e.Side == strategyx.SideShort {
+			ruleName = "入池当场开空"
+		} else {
+			ruleName = "入池当场开多"
+		}
+	} else {
+		for _, er := range def.EntryRules {
+			if er.ID == e.RuleID {
+				ruleName = er.Name
+			}
 		}
 	}
 	tfSec := int64(strategyx.IntervalMinutes(def.Timeframe)) * 60
@@ -335,8 +651,9 @@ func (r *liveRunner) buildSignal(def *strategyx.Strategy, sess *liveSession, e s
 		ID: r.sigSeq.Add(1), Symbol: sess.state.Symbol,
 		Type: model.SignalType(ruleName), Side: e.Side, Price: e.Price,
 		Reason:     fmt.Sprintf("策略%s@%d·%s", def.Name, def.Version, ruleName),
-		StrategyID: def.ID, StrategyVersion: def.Version, RuleID: e.RuleID,
-		TS: time.Unix(e.Time+tfSec, 0),
+		StrategyID: def.ID, StrategyName: def.Name, StrategyVersion: def.Version, RuleID: e.RuleID,
+		Metrics: metrics,
+		TS:      time.Unix(e.Time+tfSec, 0),
 	}
 	if hasSnap {
 		sig.Change1m, sig.Change5m = snap.Change1mPct, snap.Change5mPct
@@ -345,8 +662,12 @@ func (r *liveRunner) buildSignal(def *strategyx.Strategy, sess *liveSession, e s
 	return sig
 }
 
-func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event, sig model.Signal) {
-	usdt := sizingUsdt(def, r.mgr.Equity())
+func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event, sig model.Signal, usdt float64) {
+	defer func() {
+		sess.mu.Lock()
+		sess.inFlightEntry = false
+		sess.mu.Unlock()
+	}()
 	order, err := r.mgr.OpenFromSignalWithSize(ctx, sig, usdt)
 	if err != nil {
 		slog.Info("strategy signal not executed", "strategy", def.ID, "symbol", sig.Symbol, "err", err)
@@ -354,25 +675,27 @@ func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *s
 		return
 	}
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	if sess.state.Position == nil {
 		sess.state.ConfirmEntry(e.Side, e.RuleID, e.Index, e.Time, order.FilledPx)
 	}
+	sess.mu.Unlock()
+	r.broadcastActiveIfChanged()
 }
 
-func (r *liveRunner) executeExit(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event) {
-	r.executeExitSync(ctx, sess, def, e)
+func (r *liveRunner) executeExit(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event, metrics map[string]float64) {
+	r.executeExitSync(ctx, sess, def, e, metrics)
 }
 
 // executeExitSync 执行离场并报告是否已回到空仓状态（反手串行编排用）。
 // 仅当持仓归属本策略（或无归属旧单）时平仓；持仓已被其他路径平掉则同步清理状态。
-func (r *liveRunner) executeExitSync(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event) bool {
+func (r *liveRunner) executeExitSync(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event, metrics map[string]float64) bool {
 	sym := sess.state.Symbol
 	pos, found := findPosition(r.mgr.Positions(), sym)
 	clear := func() bool {
 		sess.mu.Lock()
 		sess.state.ConfirmExit()
 		sess.mu.Unlock()
+		r.broadcastActiveIfChanged()
 		return true
 	}
 	if found && pos.StrategyID != "" && pos.StrategyID != def.ID {
@@ -382,26 +705,51 @@ func (r *liveRunner) executeExitSync(ctx context.Context, sess *liveSession, def
 	if !found {
 		return clear()
 	}
-	reason := fmt.Sprintf("策略退出:%s(%s)", def.Name, e.Reason)
-	if _, _, err := r.mgr.ClosePosition(ctx, sym, reason); err != nil {
+	detail := e.Detail
+	if detail == "" {
+		detail = strategyx.ExitReasonLabel(e.Reason, pos.Side)
+	}
+	reason := fmt.Sprintf("策略退出:%s·%s", def.Name, detail)
+	if _, _, err := r.mgr.ClosePositionWithMetrics(ctx, sym, reason, metrics); err != nil {
 		if strings.Contains(err.Error(), "no open position") {
 			return clear()
 		}
+		r.mgr.RecordAudit(model.AuditEvent{
+			Kind:       "EXIT_FAILED",
+			Symbol:     sym,
+			Side:       pos.Side,
+			StrategyID: def.ID,
+			RuleID:     e.RuleID,
+			Price:      e.Price,
+			Reason:     reason,
+			Detail:     err.Error(),
+			Metrics:    metrics,
+		})
 		slog.Warn("strategy exit failed, will retry on next bar", "strategy", def.ID, "symbol", sym, "err", err)
 		return false
 	}
 	return clear()
 }
 
-func (r *liveRunner) executeScaleOut(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event) {
+func (r *liveRunner) executeScaleOut(ctx context.Context, sess *liveSession, def *strategyx.Strategy, e strategyx.Event, metrics map[string]float64) {
 	sym := sess.state.Symbol
 	pos, found := findPosition(r.mgr.Positions(), sym)
 	if !found || (pos.StrategyID != "" && pos.StrategyID != def.ID) {
 		return
 	}
 	reason := fmt.Sprintf("策略分批止盈:%s@%.2f%%", def.Name, e.AtPct)
-	if _, _, err := r.mgr.ClosePositionFraction(ctx, sym, reason, e.Fraction); err != nil {
+	if e.Detail != "" {
+		reason = fmt.Sprintf("策略分批止盈:%s·%s", def.Name, e.Detail)
+	}
+	if _, _, err := r.mgr.ClosePositionFractionWithMetrics(ctx, sym, reason, e.Fraction, metrics); err != nil {
 		slog.Warn("strategy scale-out failed", "strategy", def.ID, "symbol", sym, "err", err)
+		if !strings.Contains(err.Error(), "no open position") {
+			sess.mu.Lock()
+			if sess.state.Position != nil {
+				delete(sess.state.Position.ScaleOutDone, e.ScaleOutIdx)
+			}
+			sess.mu.Unlock()
+		}
 		return
 	}
 	if _, still := findPosition(r.mgr.Positions(), sym); !still {
@@ -418,15 +766,6 @@ func findPosition(list []model.Position, symbol string) (model.Position, bool) {
 		}
 	}
 	return model.Position{}, false
-}
-
-func sizingUsdt(def *strategyx.Strategy, equity float64) float64 {
-	switch def.Position.Sizing.Mode {
-	case "pctEquity":
-		return equity * def.Position.Sizing.Value / 100
-	default:
-		return def.Position.Sizing.Value
-	}
 }
 
 func itoa(v int) string { return fmt.Sprintf("%d", v) }

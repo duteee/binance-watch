@@ -101,3 +101,75 @@ func TestSetUniverseRuntime(t *testing.T) {
 		t.Fatal("invalid universe must be rejected")
 	}
 }
+
+func TestValidateExecutionAndRiskGuards(t *testing.T) {
+	c := Default()
+	c.Execution.Mode = "paper"
+	if err := c.Validate(); err == nil {
+		t.Fatal("unsupported execution.mode must be rejected")
+	}
+	c = Default()
+	c.Execution.OrderType = "LIMIT"
+	if err := c.Validate(); err == nil {
+		t.Fatal("unsupported execution.orderType must be rejected")
+	}
+	c = Default()
+	c.Execution.OrderType = "LIMIT_IOC"
+	c.Execution.MaxSlippageBps = 50
+	if err := c.Validate(); err != nil {
+		t.Fatalf("LIMIT_IOC with valid slippage should pass: %v", err)
+	}
+	c.Execution.MaxSlippageBps = 2000
+	if err := c.Validate(); err == nil {
+		t.Fatal("maxSlippageBps > 1000 must be rejected")
+	}
+	c = Default()
+	c.Risk.DailyLossLimitPct = 105
+	if err := c.Validate(); err == nil {
+		t.Fatal("dailyLossLimitPct > 100 must be rejected")
+	}
+	c = Default()
+	c.Risk.CapitalUSDT = 0
+	if err := c.Validate(); err == nil {
+		t.Fatal("zero capitalUsdt must be rejected")
+	}
+}
+
+func TestLoadMigratesLegacyStrategyToScanner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	legacy := `{
+		"strategy": {
+			"volumeSurgeWindowMin": 20,
+			"priceChange1mPct": 5.5,
+			"priceDrop5mPct": 6.2,
+			"volumeSurgeRatio": 4.8,
+			"spreadExpandPct": 1.1
+		}
+	}`
+	if err := os.WriteFile(p, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := m.Get().Scanner
+	if sc.VolumeSurgeWindowMin != 20 || sc.AlertChange1mPct != 5.5 || sc.AlertDrop5mPct != 6.2 ||
+		sc.AlertVolumeRatio != 4.8 || sc.AlertSpreadPct != 1.1 {
+		t.Fatalf("expected legacy strategy thresholds migrated to scanner, got %+v", sc)
+	}
+	// Update() 只保存 scanner 展示阈值，不回退
+	patch := m.Get()
+	patch.Scanner.AlertChange1mPct = 3.3
+	patch.Scanner.VolumeSurgeWindowMin = 15
+	if _, err := m.Update(patch); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.Get().Scanner.AlertChange1mPct != 3.3 || m2.Get().Scanner.VolumeSurgeWindowMin != 15 {
+		t.Fatalf("expected scanner thresholds persisted across reload, got %+v", m2.Get().Scanner)
+	}
+}

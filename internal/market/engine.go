@@ -335,11 +335,15 @@ func (e *Engine) SetUniverse(metas []model.SymbolMeta) {
 		}
 	}
 	e.metas = newMetas
-	// 清理已下架币种的序列
+	// 清理已下架币种的序列与伴随状态
 	for s := range e.series {
 		if _, ok := newMetas[s]; !ok {
 			delete(e.series, s)
 			delete(e.bars, s)
+			delete(e.bids, s)
+			delete(e.asks, s)
+			delete(e.cooldownUntil, s)
+			delete(e.lastSignal, s)
 		}
 	}
 }
@@ -673,6 +677,11 @@ func absf(v float64) float64 {
 }
 
 func (e *Engine) Candles(symbol string, limit int) []model.Candle {
+	if ring := e.barRingOf(symbol); ring != nil {
+		if bars := ring.snapshot(limit); len(bars) > 0 {
+			return bars
+		}
+	}
 	s := e.seriesOf(symbol)
 	if s == nil {
 		return nil

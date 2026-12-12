@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Crosshair, Layers, Palette, ShieldAlert, SlidersHorizontal, X } from "lucide-react";
+import { Crosshair, Palette, ShieldAlert, SlidersHorizontal, X } from "lucide-react";
 import { api } from "../lib/api";
 import { clientLog } from "../lib/logger";
 import type { AppConfig } from "../lib/types";
@@ -31,22 +31,23 @@ function num(v: string): number {
 // 保存前校验：必填阈值必须为正、计数为整数下限、区间下限<上限；空输入在草稿中为 0，会在此被拦下而非静默保存。
 function validateConfig(d: AppConfig): string[] {
   const errs: string[] = [];
-  const s = d.strategy;
   const r = d.risk;
   const m = d.market;
-  if (!(s.priceChange1mPct > 0)) errs.push("1分钟涨幅触发必须 > 0");
-  if (!(s.priceDrop5mPct > 0)) errs.push("5分钟跌幅触发必须 > 0");
-  if (!(s.volumeSurgeRatio > 0)) errs.push("量比触发倍数必须 > 0");
-  if (!(s.volumeSurgeWindowMin >= 1)) errs.push("量比统计窗口必须 ≥ 1 分钟");
-  if (!(s.spreadExpandPct >= 0)) errs.push("价差异动触发不能为负");
-  if (!(s.cooldownMin >= 0)) errs.push("同币种冷却不能为负");
+  const sc = d.scanner;
   if (!(r.maxOrderUsdt > 0)) errs.push("单笔下单金额必须 > 0（清空输入视为未填）");
   if (!(r.maxOpenPositions >= 1)) errs.push("最大同时持仓必须 ≥ 1");
-  if (!(r.dailyLossLimitUsdt > 0)) errs.push("当日亏损熔断必须 > 0");
-  if (!(r.takeProfitPct > 0)) errs.push("止盈必须 > 0");
-  if (!(r.stopLossPct > 0)) errs.push("止损必须 > 0");
+  if (!(r.dailyLossLimitUsdt >= 0)) errs.push("当日亏损熔断不能为负");
+  if ((r.dailyLossLimitPct ?? 0) < 0 || (r.dailyLossLimitPct ?? 0) > 100) errs.push("当日回撤比例熔断须在 0~100% 之间");
+  if ((r.maxSpreadPct ?? 0) < 0) errs.push("异常价差上限不能为负");
+  if ((d.execution.maxSlippageBps ?? 0) < 0 || (d.execution.maxSlippageBps ?? 0) > 1000) errs.push("滑点上限须在 0~1000 bps");
+  if (!(r.takeProfitPct >= 0)) errs.push("止盈不能为负（0 = 关闭）");
+  if (!(r.stopLossPct >= 0)) errs.push("止损不能为负（0 = 关闭）");
   if (!(r.trailingStopPct >= 0)) errs.push("移动止损不能为负（0 = 关闭）");
   if (!(r.capitalUsdt > 0)) errs.push("初始资金必须 > 0");
+  if (sc && (sc.volumeSurgeWindowMin ?? 60) < 1) errs.push("量比统计窗口必须 ≥ 1 分钟");
+  if (sc && ((sc.alertChange1mPct ?? 0) < 0 || (sc.alertDrop5mPct ?? 0) < 0 || (sc.alertVolumeRatio ?? 0) < 0 || (sc.alertSpreadPct ?? 0) < 0)) {
+    errs.push("雷达高亮阈值不能为负");
+  }
   if (!(m.minQuoteVolume24h >= 0) || !(m.maxQuoteVolume24h >= 0)) errs.push("24h 成交额上下限不能为负");
   if (m.minQuoteVolume24h > 0 && m.maxQuoteVolume24h > 0 && m.minQuoteVolume24h >= m.maxQuoteVolume24h) {
     errs.push("24h 成交额下限必须小于上限");
@@ -55,24 +56,21 @@ function validateConfig(d: AppConfig): string[] {
   return errs;
 }
 
-// 设置中心：单一居中窗口，左侧分类导航——策略 / 风控与执行 / 行情池 / 显示与扫描 / 界面外观。
-// 配置类分类共用一份草稿与保存按钮（热更新）；界面外观为本地即时生效项，无保存动作。
-type Cat = "strategy" | "risk" | "market" | "display" | "appearance";
+// 设置中心：单一居中窗口，左侧分类导航——风控与执行 / 行情池 / 显示与扫描 / 界面外观（实盘策略统一归策略库管理）。
+type Cat = "risk" | "market" | "display" | "appearance";
 
 const CATS: { key: Cat; label: string; desc: string; icon: React.ReactNode }[] = [
-  { key: "strategy", label: "策略", desc: "策略库与内置策略", icon: <Layers className="w-4 h-4" /> },
   { key: "risk", label: "风控与执行", desc: "资金与止盈止损", icon: <ShieldAlert className="w-4 h-4" /> },
   { key: "market", label: "行情池", desc: "监控币种过滤", icon: <Crosshair className="w-4 h-4" /> },
-  { key: "display", label: "显示与扫描", desc: "指标窗口与列", icon: <SlidersHorizontal className="w-4 h-4" /> },
+  { key: "display", label: "显示与扫描", desc: "窗口与雷达高亮", icon: <SlidersHorizontal className="w-4 h-4" /> },
   { key: "appearance", label: "界面外观", desc: "主题与缩放", icon: <Palette className="w-4 h-4" /> },
 ];
 
 export default function StrategyDrawer({
-  open, onClose, onOpenStrategies,
+  open, onClose,
 }: {
   open: boolean;
   onClose: () => void;
-  onOpenStrategies: () => void;
 }) {
   const qc = useQueryClient();
   const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config, enabled: open });
@@ -81,7 +79,7 @@ export default function StrategyDrawer({
   const [exText, setExText] = useState("");
   const [inText, setInText] = useState("");
   const [winText, setWinText] = useState("");
-  const [cat, setCat] = useState<Cat>("strategy");
+  const [cat, setCat] = useState<Cat>("risk");
 
   // 只在抽屉打开瞬间初始化草稿一次：共享的 ["config"] 查询由页头每 5s 轮询刷新，
   // 若随 data 变化反复初始化，用户刚输入的窗口/阈值会被重置回服务器值（改了没生效的元凶）。
@@ -134,10 +132,10 @@ export default function StrategyDrawer({
   const rrRatio = d && d.risk.stopLossPct > 0 ? d.risk.takeProfitPct / d.risk.stopLossPct : 0;
   const backendTooOld = !!cfgQ.data && !cfgQ.data.scanner;
 
-  const setS = (patch: Partial<AppConfig["strategy"]>) =>
-    setDraft((cur) => (cur ? { ...cur, strategy: { ...cur.strategy, ...patch } } : cur));
   const setR = (patch: Partial<AppConfig["risk"]>) =>
     setDraft((cur) => (cur ? { ...cur, risk: { ...cur.risk, ...patch } } : cur));
+  const setE = (patch: Partial<AppConfig["execution"]>) =>
+    setDraft((cur) => (cur ? { ...cur, execution: { ...cur.execution, ...patch } } : cur));
   const setM = (patch: Partial<AppConfig["market"]>) =>
     setDraft((cur) => (cur ? { ...cur, market: { ...cur.market, ...patch } } : cur));
   const setScanner = (patch: Partial<NonNullable<AppConfig["scanner"]>>) =>
@@ -148,7 +146,11 @@ export default function StrategyDrawer({
             scanner: {
               changeWindowsSec: cur.scanner?.changeWindowsSec ?? [60, 300, 900],
               volatilityWindowSec: cur.scanner?.volatilityWindowSec ?? 900,
-              showChange24h: cur.scanner?.showChange24h ?? true,
+              volumeSurgeWindowMin: cur.scanner?.volumeSurgeWindowMin ?? 60,
+              alertChange1mPct: cur.scanner?.alertChange1mPct ?? 3,
+              alertDrop5mPct: cur.scanner?.alertDrop5mPct ?? 4,
+              alertVolumeRatio: cur.scanner?.alertVolumeRatio ?? 5,
+              alertSpreadPct: cur.scanner?.alertSpreadPct ?? 1.5,
               ...patch,
             },
           }
@@ -209,42 +211,13 @@ export default function StrategyDrawer({
           ) : (
             <>
               <div className="flex-1 overflow-auto min-h-0 px-5 py-4 space-y-5">
-                {cat === "strategy" ? (
-                  <>
-                    <div className="border border-line bg-panel2/60 px-3.5 py-3 flex items-center gap-3">
-                      <Layers className="w-5 h-5 text-accent shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="text-[12px] font-semibold text-body">策略库</div>
-                        <div className="text-[10px] text-faint leading-relaxed">
-                          策略定义（入场/退出条件、参数、脚本）保存在策略库中，可新建、复制、启停与导入导出；
-                          启用的策略参与实盘信号扫描。
-                        </div>
-                      </div>
-                      <Button size="sm" onClick={onOpenStrategies}>打开策略库</Button>
-                    </div>
-                    <Section title="内置默认策略（标量阈值）">
-                      <p className="text-[10px] leading-relaxed text-faint">
-                        下方标量规则在首次启动时被迁移为策略库中的「内置默认策略」，其启停与此页「启用策略」开关联动；
-                        日常调策略请使用策略库，此处修改仅影响内置策略的阈值基线。
-                      </p>
-                      <Row label="启用策略">
-                        <Switch checked={d.strategy.enabled} onChange={(v) => setS({ enabled: v })} />
-                      </Row>
-                      <NumRow label="1分钟涨幅触发 (%)" value={d.strategy.priceChange1mPct} onChange={(v) => setS({ priceChange1mPct: v })} step="0.1" />
-                      <NumRow label="5分钟跌幅触发 (%)" value={d.strategy.priceDrop5mPct} onChange={(v) => setS({ priceDrop5mPct: v })} step="0.1" />
-                      <NumRow label="量比触发倍数" value={d.strategy.volumeSurgeRatio} onChange={(v) => setS({ volumeSurgeRatio: v })} step="0.5" hint="当前1分钟量 / 过去窗口分钟均量" />
-                      <NumRow label="量比统计窗口 (分钟)" value={d.strategy.volumeSurgeWindowMin} onChange={(v) => setS({ volumeSurgeWindowMin: Math.round(v) })} step="1" />
-                      <NumRow label="价差异动触发 (%)" value={d.strategy.spreadExpandPct} onChange={(v) => setS({ spreadExpandPct: v })} step="0.1" />
-                      <NumRow label="同币种冷却 (分钟)" value={d.strategy.cooldownMin} onChange={(v) => setS({ cooldownMin: Math.round(v) })} step="1" />
-                    </Section>
-                  </>
-                ) : null}
-
                 {cat === "risk" ? (
                   <Section title="风控与执行">
                     <NumRow label="单笔下单金额 (USDT)" value={d.risk.maxOrderUsdt} onChange={(v) => setR({ maxOrderUsdt: v })} step="100" />
                     <NumRow label="最大同时持仓 (个)" value={d.risk.maxOpenPositions} onChange={(v) => setR({ maxOpenPositions: Math.round(v) })} step="1" />
-                    <NumRow label="当日亏损熔断 (USDT)" value={d.risk.dailyLossLimitUsdt} onChange={(v) => setR({ dailyLossLimitUsdt: v })} step="100" />
+                    <NumRow label="当日亏损熔断 (USDT)" value={d.risk.dailyLossLimitUsdt} onChange={(v) => setR({ dailyLossLimitUsdt: v })} step="100" hint="0 = 关闭固定金额熔断" />
+                    <NumRow label="当日权益回撤熔断 (%)" value={d.risk.dailyLossLimitPct ?? 0} onChange={(v) => setR({ dailyLossLimitPct: v })} step="0.5" hint="0 = 关闭；如 5 表示单日亏超总权益 5% 自动熔断" />
+                    <NumRow label="异常插针价差上限 (%)" value={d.risk.maxSpreadPct ?? 0} onChange={(v) => setR({ maxSpreadPct: v })} step="0.2" hint="0 = 关闭；盘口买卖价差超限则一票否决开仓" />
                     <NumRow label="止盈 (%)" value={d.risk.takeProfitPct} onChange={(v) => setR({ takeProfitPct: v })} step="0.5" hint="对无策略退出规则的仓位（手动单等）生效" />
                     <NumRow label="止损 (%)" value={d.risk.stopLossPct} onChange={(v) => setR({ stopLossPct: v })} step="0.5" hint="对无策略退出规则的仓位（手动单等）生效" />
                     <NumRow label="移动止损 (%)" value={d.risk.trailingStopPct} onChange={(v) => setR({ trailingStopPct: v })} step="0.5" hint="0 = 关闭；峰值浮盈达阈值后回撤同幅度即离场" />
@@ -255,6 +228,19 @@ export default function StrategyDrawer({
                       </p>
                     ) : null}
                     <NumRow label="初始资金 (USDT)" value={d.risk.capitalUsdt} onChange={(v) => setR({ capitalUsdt: v })} step="1000" hint="权益影子基线，重启后生效" />
+                    <Row label="订单执行方式" hint="LIMIT_IOC 按参考价±滑点上限挂 IOC 限价单防小盘滑点">
+                      <select
+                        className="w-[128px] h-7 bg-input border border-line text-xs px-1.5 text-body cursor-pointer"
+                        value={d.execution.orderType || "MARKET"}
+                        onChange={(e) => setE({ orderType: e.target.value })}
+                      >
+                        <option value="MARKET">市价单 MARKET</option>
+                        <option value="LIMIT_IOC">滑点限价 IOC</option>
+                      </select>
+                    </Row>
+                    {d.execution.orderType === "LIMIT_IOC" ? (
+                      <NumRow label="最大滑点保护 (bps)" value={d.execution.maxSlippageBps ?? 50} onChange={(v) => setE({ maxSlippageBps: Math.round(v) })} step="10" hint="100 bps = 1%；如 50 表示最多承受 0.5% 滑点" />
+                    ) : null}
                     <div>
                       <Label>执行通道</Label>
                       <div className="flex gap-2 text-[11px] leading-relaxed text-warn bg-warn/10 border border-warn/30 px-2.5 py-2">
@@ -285,24 +271,36 @@ export default function StrategyDrawer({
                 ) : null}
 
                 {cat === "display" ? (
-                  <Section title="扫描器指标窗口">
-                    {backendTooOld ? (
-                      <div className="border border-warn/40 bg-warn/10 px-2.5 py-2 text-[11px] leading-relaxed text-warn">
-                        后端未返回扫描器配置（疑似仍在运行旧版本后端）：窗口修改将不生效。
-                        请先构建并重启后端（make kill 后重新启动），重启后生效。
-                      </div>
-                    ) : null}
-                    <ListRow label="涨跌幅窗口（秒）"
-                      hint="扫描器按这些窗口逐列显示涨跌幅，如 60, 300, 86400 = 1m% / 5m% / 24h%；每项 10~86400（最长 24h），最多 12 个，保存后自动升序去重"
-                      placeholder="如 60, 300, 900, 86400" value={winText} onChange={setWinText} />
-                    <NumRow label="波动率窗口 (秒)"
-                      value={d.scanner?.volatilityWindowSec ?? 900}
-                      onChange={(v) => setScanner({ volatilityWindowSec: Math.round(v) })}
-                      step="60" hint="波动% 列的统计窗口，默认 900（15m 振幅）；范围 10~86400（最长 24h）" />
-                    <p className="pt-1 text-[10px] leading-relaxed text-faint">
-                      24h 窗口（86400）取交易所 24h 成交数据；超过实时序列跨度（约 70 分钟）的其他窗口由 1m K 线缓冲计算。
-                    </p>
-                  </Section>
+                  <>
+                    <Section title="扫描器指标窗口">
+                      {backendTooOld ? (
+                        <div className="border border-warn/40 bg-warn/10 px-2.5 py-2 text-[11px] leading-relaxed text-warn">
+                          后端未返回扫描器配置（疑似仍在运行旧版本后端）：窗口修改将不生效。
+                          请先构建并重启后端（make kill 后重新启动），重启后生效。
+                        </div>
+                      ) : null}
+                      <ListRow label="涨跌幅窗口（秒）"
+                        hint="扫描器按这些窗口逐列显示涨跌幅，如 60, 300, 86400 = 1m% / 5m% / 24h%；每项 10~86400（最长 24h），最多 12 个，保存后自动升序去重"
+                        placeholder="如 60, 300, 900, 86400" value={winText} onChange={setWinText} />
+                      <NumRow label="波动率窗口 (秒)"
+                        value={d.scanner?.volatilityWindowSec ?? 900}
+                        onChange={(v) => setScanner({ volatilityWindowSec: Math.round(v) })}
+                        step="60" hint="波动% 列的统计窗口，默认 900（15m 振幅）；范围 10~86400（最长 24h）" />
+                      <NumRow label="量比统计窗口 (分钟)"
+                        value={d.scanner?.volumeSurgeWindowMin ?? 60}
+                        onChange={(v) => setScanner({ volumeSurgeWindowMin: Math.round(v) })}
+                        step="1" hint="当前1分钟量 / 过去窗口分钟均量" />
+                    </Section>
+                    <Section title="雷达视觉高亮阈值（不影响实盘策略下单）">
+                      <p className="text-[10px] leading-relaxed text-faint">
+                        以下阈值仅用于「币种监控表」与「活跃目标池 → 实时异动」的视觉高亮提醒；实盘自动交易策略请统一前往页头「策略库」配置。
+                      </p>
+                      <NumRow label="1分钟急涨高亮 (%)" value={d.scanner?.alertChange1mPct ?? 3} onChange={(v) => setScanner({ alertChange1mPct: v })} step="0.1" />
+                      <NumRow label="5分钟急跌高亮 (%)" value={d.scanner?.alertDrop5mPct ?? 4} onChange={(v) => setScanner({ alertDrop5mPct: v })} step="0.1" />
+                      <NumRow label="量比高亮倍数" value={d.scanner?.alertVolumeRatio ?? 5} onChange={(v) => setScanner({ alertVolumeRatio: v })} step="0.5" />
+                      <NumRow label="价差异动高亮 (%)" value={d.scanner?.alertSpreadPct ?? 1.5} onChange={(v) => setScanner({ alertSpreadPct: v })} step="0.1" />
+                    </Section>
+                  </>
                 ) : null}
 
                 {validationErrors.length > 0 ? (
@@ -335,7 +333,11 @@ export default function StrategyDrawer({
                       scanner: {
                         changeWindowsSec: parsedWindows,
                         volatilityWindowSec: d.scanner?.volatilityWindowSec ?? 900,
-                        // 不再发送 showChange24h：24h 只认窗口列表中的 86400（后端归一化见 config.NormalizeScanner）。
+                        volumeSurgeWindowMin: d.scanner?.volumeSurgeWindowMin ?? 60,
+                        alertChange1mPct: d.scanner?.alertChange1mPct ?? 3,
+                        alertDrop5mPct: d.scanner?.alertDrop5mPct ?? 4,
+                        alertVolumeRatio: d.scanner?.alertVolumeRatio ?? 5,
+                        alertSpreadPct: d.scanner?.alertSpreadPct ?? 1.5,
                       },
                     });
                   }}

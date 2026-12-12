@@ -215,7 +215,19 @@ func (f *BinanceFeed) Discover(ctx context.Context) ([]model.SymbolMeta, error) 
 		}
 		metas = append(metas, m)
 	}
-	return FilterSmallCaps(metas, f.getCfg()), nil
+	filtered := FilterSmallCaps(metas, f.getCfg())
+	keep := make(map[string]bool, len(filtered))
+	for _, m := range filtered {
+		keep[m.Symbol] = true
+	}
+	f.mu.Lock()
+	for s := range f.cumVol {
+		if !keep[s] {
+			delete(f.cumVol, s)
+		}
+	}
+	f.mu.Unlock()
+	return filtered, nil
 }
 
 // 权重拦截/限流日志节流（30s）：轮询类调用失败时避免刷爆日志缓冲与 stdout。

@@ -49,13 +49,23 @@ func (s *Server) Status(ctx context.Context) model.Status {
 	if b := s.CurrentBroker(); b != nil {
 		execMode = b.Mode()
 	}
+	activeStrategies := 0
+	if s.stratStore != nil {
+		if list, err := s.stratStore.List(); err == nil {
+			for _, def := range list {
+				if def.Enabled {
+					activeStrategies++
+				}
+			}
+		}
+	}
 	return model.Status{
 		Running: true, Halted: s.mgr.Halted(),
 		FeedMode: s.feedMode.Load().(string), FeedStatus: s.feedStatus.Load().(string),
 		LastTickAgeMs: s.engine.LastTickAge().Milliseconds(), WeightPerMin: weightUsed, WeightLimit: weightLimit,
 		BalanceUSDT: s.bal.balance(ctx, s.CurrentBroker(), s.mgr.Cash), EquityUSDT: s.mgr.Equity(),
 		DailyPnL: s.mgr.DailyPnL(), DailyLossLimit: cfg.Risk.DailyLossLimitUSDT,
-		OpenPositions: len(s.mgr.Positions()), Monitored: len(s.engine.Metas()),
+		OpenPositions: len(s.mgr.Positions()), ActiveStrategies: activeStrategies, Monitored: len(s.engine.Metas()),
 		Universe: cfg.Market.Universe, ExecMode: execMode,
 		ConfigVersion: s.cfg.Version(), TS: time.Now(),
 	}

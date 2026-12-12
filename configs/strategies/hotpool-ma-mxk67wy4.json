@@ -1,0 +1,141 @@
+{
+  "id": "hotpool-ma-mxk67wy4",
+  "name": "小盘异动双均线反手",
+  "version": 16,
+  "description": "日常横盘票休眠过滤；仅突然拉升/暴跌或高振幅才激活进入活跃目标池，期内按 MA5/MA10 金叉做多、死叉平多反手做空循环。",
+  "enabled": false,
+  "timeframe": "1m",
+  "scope": {
+    "type": "universe"
+  },
+  "activation": {
+    "longWhen": {
+      "all": [
+        {
+          "atom": {
+            "indicator": "ma",
+            "params": {
+              "period": 25
+            },
+            "op": "gt",
+            "value": {
+              "indicator": {
+                "indicator": "ma",
+                "params": {
+                  "period": 50
+                }
+              }
+            }
+          }
+        },
+        {
+          "atom": {
+            "indicator": "volatility",
+            "params": {
+              "window": 60
+            },
+            "op": "gt",
+            "value": {
+              "const": 10
+            }
+          }
+        }
+      ]
+    },
+    "shortWhen": {
+      "all": [
+        {
+          "atom": {
+            "indicator": "ma",
+            "params": {
+              "period": 25
+            },
+            "op": "lt",
+            "value": {
+              "indicator": {
+                "indicator": "ma",
+                "params": {
+                  "period": 50
+                }
+              }
+            }
+          }
+        },
+        {
+          "atom": {
+            "indicator": "volatility",
+            "params": {
+              "window": 60
+            },
+            "op": "ge",
+            "value": {
+              "const": 10
+            }
+          }
+        }
+      ]
+    },
+    "holdBars": 48,
+    "entrySide": "AUTO"
+  },
+  "entryRules": [
+    {
+      "id": "ma-golden-cross",
+      "name": "MA5上穿MA10做多",
+      "side": "LONG",
+      "priority": 10,
+      "when": {
+        "atom": {
+          "indicator": "ma",
+          "params": {
+            "period": 25
+          },
+          "op": "crossUp",
+          "value": {
+            "indicator": {
+              "indicator": "ma",
+              "params": {
+                "period": 50
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ma-death-cross",
+      "name": "MA5下穿MA10做空",
+      "side": "SHORT",
+      "priority": 10,
+      "when": {
+        "atom": {
+          "indicator": "ma",
+          "params": {
+            "period": 25
+          },
+          "op": "crossDown",
+          "value": {
+            "indicator": {
+              "indicator": "ma",
+              "params": {
+                "period": 50
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "exits": {},
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 100
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": true
+  },
+  "filters": {},
+  "createdAt": "2026-12-12T16:47:10.8365289+08:00",
+  "updatedAt": "2026-12-12T18:07:37.3110945+08:00"
+}

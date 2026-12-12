@@ -10,7 +10,7 @@ import { create } from "zustand";
  * 旧版布局的 bt-left-frac / bt-logs-h / bt-chart-h 键不再读取（一次性迁移到大屏预设）。
  */
 
-export type PanelId = "watchlist" | "chart" | "positions" | "logs";
+export type PanelId = "watchlist" | "active" | "chart" | "positions" | "logs";
 export type DropZone = "center" | "left" | "right" | "top" | "bottom";
 export type WatchlistMode = "compact" | "full";
 
@@ -73,6 +73,7 @@ export const split = (dir: "row" | "col", sizes: number[], children: DockNode[],
 });
 
 const WB = "watchlist";
+const AC = "active";
 const CH = "chart";
 const PO = "positions";
 const LO = "logs";
@@ -82,28 +83,28 @@ export const BUILTIN_PRESETS: PresetDef[] = [
   {
     id: "bigscreen",
     name: "大屏走势",
-    desc: "左侧紧凑币种条 + 主图占满中央，持仓/日志退到右下小窗",
+    desc: "左侧活跃目标池 + 紧凑币种条，主图占满中央，持仓/复盘留痕在右下",
     watchlistMode: "compact",
     maximizedLeaf: null,
     floats: [],
-    tree: split("row", [0.17, 0.83], [
-      leaf([WB], "p-big-watch"),
-      split("col", [0.66, 0.34], [
+    tree: split("row", [0.19, 0.81], [
+      split("col", [0.44, 0.56], [leaf([AC], "p-big-active"), leaf([WB], "p-big-watch")], "p-big-left"),
+      split("col", [0.64, 0.36], [
         leaf([CH], "p-big-chart"),
-        split("row", [0.52, 0.48], [leaf([PO], "p-big-pos"), leaf([LO], "p-big-logs")], "p-big-bottomrow")
+        split("row", [0.46, 0.54], [leaf([PO], "p-big-pos"), leaf([LO], "p-big-logs")], "p-big-bottomrow")
       ], "p-big-main")
     ], "p-big-root")
   },
   {
     id: "classic",
     name: "经典终端",
-    desc: "全字段雷达表在左，右列图表+持仓，底部日志（即旧布局的可停靠复刻）",
+    desc: "全字段雷达表与活跃目标池在左，右列图表+持仓，底部复盘留痕",
     watchlistMode: "full",
     maximizedLeaf: null,
     floats: [],
     tree: split("col", [0.72, 0.28], [
       split("row", [0.6, 0.4], [
-        leaf([WB], "p-cls-watch"),
+        split("col", [0.38, 0.62], [leaf([AC], "p-cls-active"), leaf([WB], "p-cls-watch")], "p-cls-left"),
         split("col", [0.55, 0.45], [leaf([CH], "p-cls-chart"), leaf([PO], "p-cls-pos")], "p-cls-right")
       ], "p-cls-top"),
       leaf([LO], "p-cls-logs")
@@ -112,7 +113,7 @@ export const BUILTIN_PRESETS: PresetDef[] = [
   {
     id: "focus",
     name: "纯图表",
-    desc: "只留走势图全屏看回测，其余窗口全部关闭（左侧币种条可随时从面板开关唤回）",
+    desc: "只留走势图全屏看回测，其余窗口全部关闭（面板可随时从工具栏唤回）",
     watchlistMode: "compact",
     maximizedLeaf: null,
     floats: [],
@@ -120,16 +121,16 @@ export const BUILTIN_PRESETS: PresetDef[] = [
   },
   {
     id: "trading",
-    name: "交易执行",
-    desc: "紧凑币种条 + 图表在上、持仓与日志在下并排，盯盘执行一屏完成",
+    name: "异动盯盘",
+    desc: "活跃目标池独立左栏 + 图表在上、持仓与复盘留痕在下并排",
     watchlistMode: "compact",
     maximizedLeaf: null,
     floats: [],
-    tree: split("row", [0.16, 0.84], [
-      leaf([WB], "p-trd-watch"),
+    tree: split("row", [0.22, 0.78], [
+      split("col", [0.6, 0.4], [leaf([AC], "p-trd-active"), leaf([WB], "p-trd-watch")], "p-trd-left"),
       split("col", [0.62, 0.38], [
         leaf([CH], "p-trd-chart"),
-        split("row", [0.5, 0.5], [leaf([PO], "p-trd-pos"), leaf([LO], "p-trd-logs")], "p-trd-bottom")
+        split("row", [0.46, 0.54], [leaf([PO], "p-trd-pos"), leaf([LO], "p-trd-logs")], "p-trd-bottom")
       ], "p-trd-main")
     ], "p-trd-root")
   }
@@ -290,7 +291,7 @@ interface LayoutState {
   focusFloat: (p: PanelId) => void;
 }
 
-const LS_KEY = "bt-dock-v1";
+const LS_KEY = "bt-dock-v2";
 
 function validTree(t: unknown): t is DockNode {
   if (!t || typeof t !== "object") return false;

@@ -52,7 +52,7 @@ type Server struct {
 	mgr        TradeManager
 	store      store.Store
 	hub        *Hub
-	klines     KlinesFetcher           // 按需 K 线拉取（组合根注入当前行情源）
+	klinesVal  atomic.Value            // klinesBox，按需 K 线拉取（组合根注入当前行情源，原子替换防并发数据竞争）
 	stratStore strategyx.StrategyStore // 策略定义存储（组合根注入；nil 时策略接口 503）
 	bal        *balanceCache
 	brokerVal  atomic.Value // execution.Broker，SetBroker 运行时可换（市场切换）
@@ -69,6 +69,12 @@ type Server struct {
 
 	// OnUniverseSwitch 市场切换回调（组合根负责停旧流、重建通道与发现）。
 	OnUniverseSwitch func(universe string) error
+
+	// OnExecutionSwitch 执行模式变更回调（组合根负责按新配置重建 Broker）。
+	OnExecutionSwitch func()
+
+	// ActiveTargetsFn 返回策略活跃目标池（组合根从 liveRunner 注入）。
+	activeTargetsVal atomic.Value // func() []model.ActiveTarget
 }
 
 func NewServer(cfg *config.Manager, eng MarketReader, mgr TradeManager, st store.Store, hub *Hub, broker execution.Broker) *Server {
@@ -84,11 +90,36 @@ func NewServer(cfg *config.Manager, eng MarketReader, mgr TradeManager, st store
 // Echo 返回已装配路由与中间件的 Echo 实例（组合根负责 Start/Shutdown）。
 func (s *Server) Echo() *echo.Echo { return s.e }
 
+type klinesBox struct {
+	f KlinesFetcher
+}
+
 // SetKlinesFetcher 注入当前行情源的 K 线拉取器（市场切换重建行情源时组合根同步更新）。
-func (s *Server) SetKlinesFetcher(f KlinesFetcher) { s.klines = f }
+func (s *Server) SetKlinesFetcher(f KlinesFetcher) { s.klinesVal.Store(klinesBox{f: f}) }
+
+func (s *Server) currentKlines() KlinesFetcher {
+	if v := s.klinesVal.Load(); v != nil {
+		return v.(klinesBox).f
+	}
+	return nil
+}
 
 // SetStrategyStore 注入策略存储（组合根在装配时调用）。
 func (s *Server) SetStrategyStore(st strategyx.StrategyStore) { s.stratStore = st }
+
+// SetActiveTargetsFunc 注入活跃目标池查询函数（组合根从 liveRunner 注入）。
+func (s *Server) SetActiveTargetsFunc(fn func() []model.ActiveTarget) {
+	if fn != nil {
+		s.activeTargetsVal.Store(fn)
+	}
+}
+
+func (s *Server) currentActiveTargets() []model.ActiveTarget {
+	if v := s.activeTargetsVal.Load(); v != nil {
+		return v.(func() []model.ActiveTarget)()
+	}
+	return []model.ActiveTarget{}
+}
 
 // Echo 返回已装配路由与中间件的 Echo 实例（组合根负责 Start/Shutdown）。
 //（系统日志 WS 订阅在 NewServer 内完成，见 logcapture.go）
@@ -137,7 +168,6 @@ func (s *Server) buildEcho() *echo.Echo {
 	e.GET("/api/symbols/:symbol/candles", s.handleCandles)
 	e.GET("/api/config", s.handleGetConfig)
 	e.PUT("/api/config", s.handlePutConfig)
-	e.POST("/api/strategy/toggle", s.handleStrategyToggle)
 	e.POST("/api/universe", s.handleSwitchUniverse)
 	e.POST("/api/killswitch", s.handleKillswitch)
 	e.GET("/api/positions", s.handlePositions)
@@ -146,8 +176,11 @@ func (s *Server) buildEcho() *echo.Echo {
 	e.POST("/api/orders/manual", s.handleManualOrder)
 	e.GET("/api/orders", s.handleOrders)
 	e.GET("/api/signals", s.handleSignals)
+	e.GET("/api/trades", s.handleTrades)
+	e.GET("/api/audit", s.handleAudit)
 	e.GET("/api/symbols/:symbol/klines", s.handleKlines)
 	e.GET("/api/strategies", s.handleListStrategies)
+	e.GET("/api/strategies/active", s.handleActiveTargets)
 	e.GET("/api/strategies/:id", s.handleGetStrategy)
 	e.POST("/api/strategies", s.handleCreateStrategy)
 	e.PUT("/api/strategies/:id", s.handleUpdateStrategy)
@@ -175,7 +208,7 @@ func (s *Server) StartSnapshotLoop(ctx context.Context) {
 			st := s.Status(ctx2)
 			cancel()
 			s.hub.BroadcastEvent("snapshot", map[string]any{
-				"symbols": s.engine.Snapshots(time.Now(), cfg.Strategy.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.mgr.HasPositionMap()),
+				"symbols": s.engine.Snapshots(time.Now(), cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.mgr.HasPositionMap()),
 				"status":  st,
 			})
 		}

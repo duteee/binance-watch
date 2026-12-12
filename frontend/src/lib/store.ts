@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { Order, Position, Signal, Snapshot, Status } from "./types";
+import type { ActiveTarget, AuditEvent, Order, Position, Signal, Snapshot, Status, TradeRecord } from "./types";
 
 interface State {
   symbols: Snapshot[];
@@ -9,6 +9,9 @@ interface State {
   signals: Signal[];
   orders: Order[];
   positions: Position[];
+  activeTargets: ActiveTarget[];
+  trades: TradeRecord[];
+  audits: AuditEvent[];
   wsConnected: boolean;
   selected: string;
   pushSnapshot: (symbols: Snapshot[], status: Status) => void;
@@ -18,6 +21,11 @@ interface State {
   setPositions: (p: Position[]) => void;
   setOrders: (o: Order[]) => void;
   setSignals: (s: Signal[]) => void;
+  setActiveTargets: (a: ActiveTarget[]) => void;
+  setTrades: (t: TradeRecord[]) => void;
+  pushTrade: (t: TradeRecord) => void;
+  setAudits: (a: AuditEvent[]) => void;
+  pushAudit: (a: AuditEvent) => void;
   setWs: (v: boolean) => void;
   select: (sym: string) => void;
 }
@@ -31,6 +39,9 @@ export const useStore = create<State>((set, get) => ({
   signals: [],
   orders: [],
   positions: [],
+  activeTargets: [],
+  trades: [],
+  audits: [],
   wsConnected: false,
   selected: "",
   // 合并一轮全量快照：价格走势序列每轮重建（离开池的币种不残留）；
@@ -55,6 +66,13 @@ export const useStore = create<State>((set, get) => ({
   setPositions: (positions) => set({ positions }),
   setOrders: (orders) => set({ orders }),
   setSignals: (signals) => set({ signals }),
+  setActiveTargets: (activeTargets) => set({ activeTargets }),
+  setTrades: (trades) => set({ trades }),
+  pushTrade: (t) =>
+    set((st) => ({ trades: [t, ...st.trades.filter((x) => x.id !== t.id)].slice(0, 300) })),
+  setAudits: (audits) => set({ audits }),
+  pushAudit: (a) =>
+    set((st) => ({ audits: [a, ...st.audits.filter((x) => x.id !== a.id)].slice(0, 500) })),
   setWs: (wsConnected) => set({ wsConnected }),
   select: (selected) => set({ selected })
 }));

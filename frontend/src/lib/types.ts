@@ -96,6 +96,7 @@ export interface Status {
   dailyPnlUsdt: number;
   dailyLossLimitUsdt: number;
   openPositions: number;
+  activeStrategies?: number;
   monitoredSymbols: number;
   universe: string;
   execMode: string;
@@ -131,6 +132,8 @@ export interface RiskConfig {
   maxOrderUsdt: number;
   maxOpenPositions: number;
   dailyLossLimitUsdt: number;
+  dailyLossLimitPct?: number;
+  maxSpreadPct?: number;
   takeProfitPct: number;
   stopLossPct: number;
   trailingStopPct: number;
@@ -139,6 +142,11 @@ export interface RiskConfig {
 export interface ScannerConfig {
   changeWindowsSec: number[];
   volatilityWindowSec: number;
+  volumeSurgeWindowMin?: number;
+  alertChange1mPct?: number;
+  alertDrop5mPct?: number;
+  alertVolumeRatio?: number;
+  alertSpreadPct?: number;
   showChange24h?: boolean;
 }
 
@@ -148,7 +156,7 @@ export interface AppConfig {
   scanner?: ScannerConfig;
   strategy: StrategyConfig;
   risk: RiskConfig;
-  execution: { mode: string; orderType: string };
+  execution: { mode: string; orderType: string; maxSlippageBps?: number };
   binance: {
     liveTrading: boolean;
     apiKeyEnv: string;
@@ -224,8 +232,22 @@ export interface EntryRule {
   priority: number;
   when?: Condition;
   whenExpr?: string;
+  confirm?: Condition;
+  confirmExpr?: string;
+  confirmWithinBars?: number;
   cooldownMin?: number;
   note?: string;
+}
+
+export interface ActivationConfig {
+  when?: Condition;
+  whenExpr?: string;
+  longWhen?: Condition;
+  longWhenExpr?: string;
+  shortWhen?: Condition;
+  shortWhenExpr?: string;
+  holdBars: number;
+  entrySide?: "NONE" | "LONG" | "SHORT" | "AUTO" | string;
 }
 
 export interface PriceRule {
@@ -241,6 +263,7 @@ export interface StrategyDef {
   enabled: boolean;
   timeframe: string;
   scope: { type: string; symbols?: string[] };
+  activation?: ActivationConfig;
   params?: Record<string, number>;
   entryRules: EntryRule[];
   exits: {
@@ -282,6 +305,7 @@ export interface IndicatorMeta {
 export interface BtTrade {
   side: string;
   ruleId?: string;
+  ruleName?: string;
   entryTime: number;
   entryIndex: number;
   entryPrice: number;
@@ -289,8 +313,11 @@ export interface BtTrade {
   exitIndex: number;
   exitPrice: number;
   qty: number;
+  entryNotionalUsdt?: number;
   entryReason: string;
+  entryDetail?: string;
   exitReason: string;
+  exitDetail?: string;
   pnlUsdt: number;
   pnlPct: number;
   feesUsdt: number;
@@ -300,10 +327,22 @@ export interface BtTrade {
 export interface BtMarker {
   time: number;
   index: number;
-  kind: string; // entryLong|entryShort|exitLong|exitShort|scaleOut
+  kind: string; // entryLong|entryShort|exitLong|exitShort|reverseLong|reverseShort|scaleOut|activated|armed
+  side?: string;
   price: number;
   reason: string;
   pnlPct?: number;
+}
+
+export interface BtActivation {
+  time: number;
+  index: number;
+  price: number;
+  endTime?: number;
+  endIndex?: number;
+  holdBars: number;
+  tradesDuring: number;
+  reason: string;
 }
 
 export interface BtMetrics {
@@ -335,6 +374,68 @@ export interface BacktestResult {
   openAtEnd: boolean;
   trades: BtTrade[];
   markers: BtMarker[];
+  activations?: BtActivation[];
+  candles?: Candle[];
   equityCurve: { time: number; equity: number }[];
   metrics: BtMetrics;
+}
+
+export interface ActiveTarget {
+  strategyId: string;
+  strategyName: string;
+  timeframe: string;
+  symbol: string;
+  phase: "ACTIVE" | "ARMED" | "IN_POSITION" | string;
+  activatedAt: string;
+  expiresAt?: string;
+  remainBars: number;
+  triggerPrice: number;
+  currentPrice: number;
+  changeFromActPct: number;
+  positionSide?: string;
+  positionPnlPct?: number;
+  reason?: string;
+}
+
+export interface TradeRecord {
+  id: number;
+  symbol: string;
+  side: string;
+  strategyId?: string;
+  strategyName?: string;
+  strategyVersion?: number;
+  ruleId?: string;
+  qty: number;
+  entryPrice: number;
+  exitPrice: number;
+  entryTs: string;
+  exitTs: string;
+  holdSec: number;
+  grossPnlUsdt: number;
+  feesUsdt: number;
+  netPnlUsdt: number;
+  pnlPct: number;
+  mfePct: number;
+  maePct: number;
+  entryReason?: string;
+  exitReason?: string;
+  mode: string;
+  entryMetrics?: Record<string, number>;
+  exitMetrics?: Record<string, number>;
+}
+
+export interface AuditEvent {
+  id: number;
+  ts: string;
+  kind: string;
+  symbol: string;
+  side?: string;
+  strategyId?: string;
+  ruleId?: string;
+  price?: number;
+  qty?: number;
+  pnlUsdt?: number;
+  reason: string;
+  detail?: string;
+  metrics?: Record<string, number>;
 }

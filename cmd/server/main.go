@@ -66,12 +66,23 @@ func run() error {
 	}
 	broker := buildBroker()
 
+	var runnerRef *liveRunner
 	mgr := execution.NewManager(cfgMgr.Get, eng, broker, st, nt, func(kind string, v any) {
 		switch kind {
 		case "order":
 			hub.BroadcastEvent("order", v)
 		case "position":
 			hub.BroadcastEvent("positions", v)
+		case "trade":
+			hub.BroadcastEvent("trade", v)
+		case "audit":
+			hub.BroadcastEvent("audit", v)
+		case "positionClosed":
+			if runnerRef != nil {
+				if sym, ok := v.(string); ok {
+					runnerRef.OnPositionClosed(sym)
+				}
+			}
 		case "status":
 			hub.BroadcastEvent("statusPing", nil)
 		}
@@ -94,6 +105,8 @@ func run() error {
 		}
 	}
 	srv.SetStrategyStore(stratStore)
+	runnerRef = newLiveRunner(eng, mgr, st, hub, nt, cfgMgr, stratStore)
+	srv.SetActiveTargetsFunc(runnerRef.ActiveTargets)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -239,6 +252,12 @@ func run() error {
 		return nil
 	}
 	srv.OnUniverseRefresh = refreshUniverse
+	srv.OnExecutionSwitch = func() {
+		nb := buildBroker()
+		mgr.SetBroker(nb)
+		srv.SetBroker(nb)
+		slog.Info("execution broker rebuilt after config change", "mode", nb.Mode())
+	}
 
 	startWithRetry()
 
@@ -310,7 +329,7 @@ func run() error {
 					return
 				case <-t.C:
 					cur := cfgMgr.Get()
-					payload, _ := json.Marshal(eng.Snapshots(time.Now(), cur.Strategy.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), mgr.HasPositionMap()))
+					payload, _ := json.Marshal(eng.Snapshots(time.Now(), cur.Scanner.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), mgr.HasPositionMap()))
 					redisPub.Publish(ctx, payload)
 				}
 			}
@@ -319,7 +338,7 @@ func run() error {
 
 	// 策略运行器：装载已启用策略在已收盘 bar 上评估（回测/实盘共用 strategyx 状态机），
 	// 取代旧内联规则循环；内置默认策略行为与改造前等价。
-	go newLiveRunner(eng, mgr, st, hub, nt, cfgMgr, stratStore).run(ctx)
+	go runnerRef.run(ctx)
 
 	go func() {
 		t := time.NewTicker(300 * time.Millisecond)
@@ -330,6 +349,22 @@ func run() error {
 				return
 			case <-t.C:
 				mgr.MonitorTick(ctx)
+			}
+		}
+	}()
+
+	// 实盘交易所持仓对账（每 30 秒）：清理已在交易所侧成交但本地未感知的幽灵持仓
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+				mgr.Reconcile(rctx)
+				rcancel()
 			}
 		}
 	}()

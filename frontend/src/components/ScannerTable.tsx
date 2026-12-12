@@ -71,9 +71,18 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
   const searchRef = useRef<HTMLInputElement>(null);
   const setWatchlistMode = useLayoutStore((s) => s.setWatchlistMode);
 
-  // 高亮阈值取真实策略配置（与页头共用 [config] 查询），保证表上标记与引擎触发口径一致。
+  // 雷达高亮阈值取 scanner 配置（兼容旧后端回退 strategy 字段）
   const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: 5000 });
-  const thr = cfgQ.data?.strategy;
+  const sc = cfgQ.data?.scanner;
+  const legacyThr = cfgQ.data?.strategy;
+  const thr = sc?.alertChange1mPct != null
+    ? {
+        priceChange1mPct: sc.alertChange1mPct,
+        priceDrop5mPct: sc.alertDrop5mPct ?? 4,
+        volumeSurgeRatio: sc.alertVolumeRatio ?? 5,
+        spreadExpandPct: sc.alertSpreadPct ?? 1.5,
+      }
+    : legacyThr;
   const scheme = useThemeStore((s) => s.scheme);
   const sparkUp = scheme === "red-up" ? "#f6465d" : "#0ecb81";
   const sparkDown = scheme === "red-up" ? "#0ecb81" : "#f6465d";

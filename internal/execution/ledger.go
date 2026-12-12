@@ -1,6 +1,10 @@
 package execution
 
-import "time"
+import (
+	"time"
+
+	"binance-trader/internal/model"
+)
 
 const feeRate = 0.001 // 0.1% 单边手续费影子估算（真实下单以交易所返回为准）
 
@@ -38,6 +42,31 @@ func (l *Ledger) RollDayIfNeeded() bool {
 func (l *Ledger) Cash() float64 { return l.cash }
 
 func (l *Ledger) RealizedToday() float64 { return l.realizedToday }
+
+// OpenFee 返回某币种尚未结算的开仓手续费（用于空头未实现净值扣减，保持与平仓后一致）。
+func (l *Ledger) OpenFee(symbol string) float64 { return l.fees[symbol].amount }
+
+// Snapshot 导出账本当前持久化快照（须持 Manager.mu 调用）。
+func (l *Ledger) Snapshot() (cash, realizedToday float64, realizedDay string, fees map[string]model.FeeRecord) {
+	fees = make(map[string]model.FeeRecord, len(l.fees))
+	for k, v := range l.fees {
+		fees[k] = model.FeeRecord{Amount: v.amount, Qty: v.qty}
+	}
+	return l.cash, l.realizedToday, l.realizedDay, fees
+}
+
+// Restore 从持久化快照恢复账本状态（启动期调用）。
+func (l *Ledger) Restore(cash, realizedToday float64, realizedDay string, fees map[string]model.FeeRecord) {
+	l.cash = cash
+	l.realizedToday = realizedToday
+	if realizedDay != "" {
+		l.realizedDay = realizedDay
+	}
+	l.fees = make(map[string]feeRec, len(fees))
+	for k, v := range fees {
+		l.fees[k] = feeRec{amount: v.Amount, qty: v.Qty}
+	}
+}
 
 // OpenCharge 开仓扣款并记录开仓费：多头扣名义价值+费，空头仅占用保证金（名义价值）。
 func (l *Ledger) OpenCharge(symbol string, qty, fillPx float64, isShort bool) float64 {

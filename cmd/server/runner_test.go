@@ -1,0 +1,447 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"binance-trader/internal/api"
+	"binance-trader/internal/config"
+	"binance-trader/internal/execution"
+	"binance-trader/internal/market"
+	"binance-trader/internal/model"
+	"binance-trader/internal/store"
+	"binance-trader/internal/strategyx"
+)
+
+type mockRunnerBroker struct {
+	mu          sync.Mutex
+	mode        string
+	rejectClose bool
+	orders      []string
+}
+
+func (b *mockRunnerBroker) Mode() string { return b.mode }
+func (b *mockRunnerBroker) MarketOrder(_ context.Context, _, side string, qty, ref float64) (float64, float64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.orders = append(b.orders, side)
+	if b.rejectClose && side == "SELL" {
+		return 0, 0, fmt.Errorf("mock sell rejected")
+	}
+	return ref, qty, nil
+}
+func (b *mockRunnerBroker) getOrders() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]string, len(b.orders))
+	copy(out, b.orders)
+	return out
+}
+func (b *mockRunnerBroker) PlaceTPSL(_ context.Context, _ model.Position) error { return nil }
+func (b *mockRunnerBroker) CancelOpenOrders(_ context.Context, _ string) error { return nil }
+func (b *mockRunnerBroker) FetchPositions(_ context.Context) ([]model.ExchangePosition, error) {
+	return nil, nil
+}
+func (b *mockRunnerBroker) BalanceUSDT(_ context.Context) (float64, error)     { return 100000, nil }
+
+func setupTestRunner(t *testing.T, br execution.Broker) (*liveRunner, *market.Engine, *execution.Manager, strategyx.StrategyStore) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgMgr, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := cfgMgr.Get()
+	cfg.Market.Universe = "futures"
+	_, _ = cfgMgr.Update(cfg)
+
+	st, err := store.NewFileStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	stratStore, err := strategyx.NewFileStore(filepath.Join(dir, "strategies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := market.NewEngine()
+	hub := api.NewHub()
+	var runner *liveRunner
+	mgr := execution.NewManager(cfgMgr.Get, eng, br, st, nil, func(kind string, v any) {
+		if kind == "positionClosed" && runner != nil {
+			if sym, ok := v.(string); ok {
+				runner.OnPositionClosed(sym)
+			}
+		}
+	})
+	runner = newLiveRunner(eng, mgr, st, hub, nil, cfgMgr, stratStore)
+	return runner, eng, mgr, stratStore
+}
+
+func TestLiveRunnerOnPositionClosedPreventsGhostReverse(t *testing.T) {
+	br := &mockRunnerBroker{mode: "live"}
+	runner, eng, mgr, stratStore := setupTestRunner(t, br)
+
+	def := &strategyx.Strategy{
+		ID: "rev-test", Name: "反手测试", Enabled: true, Timeframe: "1m",
+		Scope: strategyx.Scope{Type: "symbol", Symbols: []string{"BTCUSDT"}},
+		EntryRules: []strategyx.EntryRule{
+			{
+				ID: "go-long", Name: "开多", Side: strategyx.SideLong, Priority: 10,
+				When: &strategyx.Condition{Atom: &strategyx.Atom{
+					Indicator: "changePct", Params: map[string]strategyx.ParamValue{"window": {Num: 1}},
+					Op: "ge", Value: strategyx.ValueRef{Const: func() *float64 { v := 2.0; return &v }()},
+				}},
+			},
+			{
+				ID: "go-short", Name: "开空", Side: strategyx.SideShort, Priority: 5,
+				When: &strategyx.Condition{Atom: &strategyx.Atom{
+					Indicator: "changePct", Params: map[string]strategyx.ParamValue{"window": {Num: 1}},
+					Op: "le", Value: strategyx.ValueRef{Const: func() *float64 { v := -2.0; return &v }()},
+				}},
+			},
+		},
+		Position: strategyx.PositionConfig{
+			Sizing:            strategyx.Sizing{Mode: "fixedUsdt", Value: 1000},
+			ReverseOnOpposite: true,
+		},
+	}
+	if err := stratStore.Save(def); err != nil {
+		t.Fatal(err)
+	}
+	eng.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", TickSize: 0.01, StepSize: 0.001}})
+
+	nowMin := time.Now().Unix() / 60 * 60
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 120, Open: 100, High: 100, Low: 100, Close: 100, Vol: 10})
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 60, Open: 100, High: 103, Low: 100, Close: 103, Vol: 10})
+	eng.OnTick(model.Tick{Symbol: "BTCUSDT", Price: 103, TS: time.Unix(nowMin, 0)})
+
+	runner.reload()
+	sess := runner.sessions["rev-test|BTCUSDT"]
+	if sess == nil {
+		t.Fatal("session not created")
+	}
+	runner.tickSession(context.Background(), sess)
+
+	// 等待异步开仓完成
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(mgr.Positions()) == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(mgr.Positions()) != 1 {
+		t.Fatal("expected initial LONG position opened")
+	}
+	// 手动平仓 -> OnPositionClosed 同步清掉 sess.state.Position
+	if _, _, err := mgr.ClosePosition(context.Background(), "BTCUSDT", "手动平仓"); err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	posAfterManual := sess.state.Position
+	sess.mu.Unlock()
+	if posAfterManual != nil {
+		t.Fatalf("expected sess.state.Position cleared after manual close, got %+v", posAfterManual)
+	}
+}
+
+func TestLiveRunnerReloadRemovesShrunkScopeSessions(t *testing.T) {
+	br := &mockRunnerBroker{mode: "live"}
+	runner, eng, _, stratStore := setupTestRunner(t, br)
+	eng.SetUniverse([]model.SymbolMeta{
+		{Symbol: "BTCUSDT", Status: "TRADING"},
+		{Symbol: "ETHUSDT", Status: "TRADING"},
+	})
+	def := strategyx.DefaultStrategy(config.Default())
+	def.ID = "scope-test"
+	def.Enabled = true
+	def.Scope = strategyx.Scope{Type: "universe"}
+	if err := stratStore.Save(def); err != nil {
+		t.Fatal(err)
+	}
+	runner.reload()
+	if len(runner.sessions) != 2 {
+		t.Fatalf("want 2 sessions for universe, got %d", len(runner.sessions))
+	}
+	// 缩小作用域为仅 BTCUSDT
+	def.Scope = strategyx.Scope{Type: "symbol", Symbols: []string{"BTCUSDT"}}
+	if err := stratStore.Save(def); err != nil {
+		t.Fatal(err)
+	}
+	runner.reload()
+	if len(runner.sessions) != 1 || runner.sessions["scope-test|BTCUSDT"] == nil {
+		t.Fatalf("expected stale ETHUSDT session removed, got %v", runner.sessions)
+	}
+}
+
+func TestLiveRunnerScaleOutFailureRollsBackDone(t *testing.T) {
+	br := &mockRunnerBroker{mode: "live", rejectClose: true}
+	runner, eng, mgr, stratStore := setupTestRunner(t, br)
+	eng.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", TickSize: 0.01, StepSize: 0.01}})
+	eng.OnTick(model.Tick{Symbol: "BTCUSDT", Price: 100, TS: time.Now()})
+
+	def := strategyx.DefaultStrategy(config.Default())
+	def.ID = "so-test"
+	def.Enabled = true
+	def.Exits.ScaleOut = []strategyx.ScaleOut{{AtPct: 5, Fraction: 0.5}}
+	if err := stratStore.Save(def); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.OpenFromSignalWithSize(context.Background(), model.Signal{
+		Symbol: "BTCUSDT", Side: "LONG", Price: 100, StrategyID: "so-test",
+	}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	runner.reload()
+	sess := runner.sessions["so-test|BTCUSDT"]
+	sess.state.ConfirmEntry(strategyx.SideLong, "rule-1", 0, time.Now().Unix(), 100)
+	sess.state.Position.ScaleOutDone[0] = true
+
+	runner.executeScaleOut(context.Background(), sess, def, strategyx.Event{
+		Kind: "scaleOut", AtPct: 5, Fraction: 0.5, ScaleOutIdx: 0,
+	}, nil)
+	sess.mu.Lock()
+	done := sess.state.Position.ScaleOutDone[0]
+	sess.mu.Unlock()
+	if done {
+		t.Fatal("failed scaleOut must clear ScaleOutDone so next bar can retry")
+	}
+}
+
+func TestLiveRunnerRestoresPositionOnRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1, err := store.NewFileStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stratStore, err := strategyx.NewFileStore(filepath.Join(dir, "strategies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := strategyx.DefaultStrategy(cfgMgr.Get())
+	def.ID = "restart-strat"
+	def.Enabled = true
+	def.Scope = strategyx.Scope{Type: "symbol", Symbols: []string{"BTCUSDT"}}
+	if err := stratStore.Save(def); err != nil {
+		t.Fatal(err)
+	}
+
+	eng1 := market.NewEngine()
+	eng1.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", TickSize: 0.01, StepSize: 0.01}})
+	eng1.OnTick(model.Tick{Symbol: "BTCUSDT", Price: 100, TS: time.Now()})
+	br := &mockRunnerBroker{mode: "live"}
+	mgr1 := execution.NewManager(cfgMgr.Get, eng1, br, st1, nil, nil)
+	if _, err := mgr1.OpenFromSignalWithSize(context.Background(), model.Signal{
+		Symbol: "BTCUSDT", Side: "LONG", Price: 100, StrategyID: "restart-strat", RuleID: "price-surge",
+	}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	_ = st1.Close()
+
+	// 模拟重启：新 FileStore + 新 Manager + 新 liveRunner
+	st2, err := store.NewFileStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	eng2 := market.NewEngine()
+	eng2.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", TickSize: 0.01, StepSize: 0.01}})
+	nowMin := time.Now().Unix() / 60 * 60
+	for i := 5; i >= 1; i-- {
+		eng2.SeedCandle("BTCUSDT", model.Candle{
+			TS: nowMin - int64(i*60), Open: 100, High: 100, Low: 100, Close: 100, Vol: 10,
+		})
+	}
+	mgr2 := execution.NewManager(cfgMgr.Get, eng2, br, st2, nil, nil)
+	runner2 := newLiveRunner(eng2, mgr2, st2, api.NewHub(), nil, cfgMgr, stratStore)
+	runner2.reload()
+	sess := runner2.sessions["restart-strat|BTCUSDT"]
+	if sess == nil || sess.state.Position == nil {
+		t.Fatalf("expected restored strategy position in liveSession, got sess=%v", sess)
+	}
+	runner2.pollNewBars(sess, "BTCUSDT")
+	sess.mu.Lock()
+	entryIdx := sess.state.Position.EntryIdx
+	sess.mu.Unlock()
+	if entryIdx < 0 {
+		t.Fatalf("expected EntryIdx aligned >= 0 after pollNewBars, got %d", entryIdx)
+	}
+}
+
+func TestLiveRunnerActivationPoolAndActiveTargets(t *testing.T) {
+	br := &mockRunnerBroker{mode: "live"}
+	runner, eng, _, stratStore := setupTestRunner(t, br)
+	eng.SetUniverse([]model.SymbolMeta{
+		{Symbol: "BTCUSDT", TickSize: 0.01, StepSize: 0.001},
+		{Symbol: "FLATUSDT", TickSize: 0.01, StepSize: 0.001},
+	})
+
+	constVal := func(v float64) *float64 { return &v }
+	def := &strategyx.Strategy{
+		ID: "act-pool", Name: "活跃池测试", Enabled: true, Timeframe: "1m",
+		Scope: strategyx.Scope{Type: "universe"},
+		Activation: &strategyx.ActivationConfig{
+			HoldBars: 10,
+			When: &strategyx.Condition{Atom: &strategyx.Atom{
+				Indicator: "changePct", Params: map[string]strategyx.ParamValue{"window": {Num: 1}},
+				Op: "ge", Value: strategyx.ValueRef{Const: constVal(3)},
+			}},
+		},
+		EntryRules: []strategyx.EntryRule{{
+			ID: "r1", Name: "金叉", Side: strategyx.SideLong, Priority: 10,
+			When: &strategyx.Condition{Atom: &strategyx.Atom{
+				Indicator: "ma", Params: map[string]strategyx.ParamValue{"period": {Num: 20}},
+				Op: "lt", Value: strategyx.ValueRef{Const: constVal(1)}, // 故意不触发入场，仅测试进入 ACTIVE 池
+			}},
+		}},
+		Position: strategyx.PositionConfig{Sizing: strategyx.Sizing{Mode: "fixedUsdt", Value: 1000}},
+	}
+	if err := stratStore.Save(def); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMin := time.Now().Unix() / 60 * 60
+	// BTCUSDT 暴拉 +5%，FLATUSDT 横盘 0%
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 120, Open: 100, High: 100, Low: 100, Close: 100, Vol: 10})
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 60, Open: 100, High: 105, Low: 100, Close: 105, Vol: 10})
+	eng.OnTick(model.Tick{Symbol: "BTCUSDT", Price: 105, TS: time.Unix(nowMin, 0)})
+
+	eng.SeedCandle("FLATUSDT", model.Candle{TS: nowMin - 120, Open: 100, High: 100, Low: 100, Close: 100, Vol: 10})
+	eng.SeedCandle("FLATUSDT", model.Candle{TS: nowMin - 60, Open: 100, High: 100, Low: 100, Close: 100, Vol: 10})
+	eng.OnTick(model.Tick{Symbol: "FLATUSDT", Price: 100, TS: time.Unix(nowMin, 0)})
+
+	runner.reload()
+	runner.tickAll(context.Background())
+
+	targets := runner.ActiveTargets()
+	if len(targets) != 1 || targets[0].Symbol != "BTCUSDT" || targets[0].Phase != "ACTIVE" || targets[0].RemainBars != 10 {
+		t.Fatalf("expected only BTCUSDT ACTIVE(remain=10), got %+v", targets)
+	}
+	if as, ok := runner.st.(store.AuditStore); ok {
+		audits := as.LoadRecentAudits(10)
+		if len(audits) == 0 || audits[0].Kind != "ACTIVATED" || audits[0].Symbol != "BTCUSDT" {
+			t.Fatalf("expected ACTIVATED audit event for BTCUSDT, got %+v", audits)
+		}
+	}
+}
+
+func TestLiveRunnerActivationImmediateShortEntry(t *testing.T) {
+	br := &mockRunnerBroker{mode: "live"}
+	runner, eng, _, stratStore := setupTestRunner(t, br)
+	if err := runner.cfgMgr.SetUniverseRuntime("futures"); err != nil {
+		t.Fatal(err)
+	}
+	eng.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", TickSize: 0.01, StepSize: 0.001}})
+
+	constVal := func(v float64) *float64 { return &v }
+	def := &strategyx.Strategy{
+		ID: "act-imm-short", Name: "入池直接做空", Enabled: true, Timeframe: "1m",
+		Scope: strategyx.Scope{Type: "universe"},
+		Activation: &strategyx.ActivationConfig{
+			HoldBars:  8,
+			EntrySide: strategyx.ActivationEntryShort,
+			When: &strategyx.Condition{Atom: &strategyx.Atom{
+				Indicator: "changePct", Params: map[string]strategyx.ParamValue{"window": {Num: 1}},
+				Op: "ge", Value: strategyx.ValueRef{Const: constVal(3)},
+			}},
+		},
+		Exits:    strategyx.ExitRules{StopLoss: &strategyx.PriceRule{Mode: "percent", Value: 3}},
+		Position: strategyx.PositionConfig{Sizing: strategyx.Sizing{Mode: "fixedUsdt", Value: 1000}},
+	}
+	if err := stratStore.Save(def); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMin := time.Now().Unix() / 60 * 60
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 120, Open: 100, High: 100, Low: 100, Close: 100, Vol: 10})
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 60, Open: 100, High: 105, Low: 100, Close: 105, Vol: 10})
+	eng.OnTick(model.Tick{Symbol: "BTCUSDT", Price: 105, TS: time.Unix(nowMin, 0)})
+
+	runner.reload()
+	runner.tickAll(context.Background())
+
+	// executeEntry 在 goroutine 中落单：轮询等待信号与持仓确认落定
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(br.getOrders()) > 0 && len(runner.mgr.Positions()) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	orders := br.getOrders()
+	if len(orders) != 1 || orders[0] != "SELL" {
+		t.Fatalf("expected immediate SELL market order on pool activation, got %+v", orders)
+	}
+	sigs := runner.st.LoadRecentSignals(10)
+	if len(sigs) == 0 || sigs[0].Side != "SHORT" || !strings.Contains(sigs[0].Reason, "入池当场开空") {
+		t.Fatalf("expected signal with 入池当场开空 reason, got %+v", sigs)
+	}
+	targets := runner.ActiveTargets()
+	if len(targets) != 1 || targets[0].Phase != "IN_POSITION" || targets[0].PositionSide != "SHORT" {
+		t.Fatalf("expected ActiveTargets IN_POSITION SHORT after immediate entry, got %+v", targets)
+	}
+}
+
+func TestActiveTargetsDoesNotLeakOtherStrategyPosition(t *testing.T) {
+	br := &mockRunnerBroker{mode: "paper"}
+	runner, eng, _, stratStore := setupTestRunner(t, br)
+	eng.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", TickSize: 0.01, StepSize: 0.001}})
+
+	constVal := func(v float64) *float64 { return &v }
+	stratA := &strategyx.Strategy{
+		ID: "strat-a", Name: "策略A", Enabled: true, Timeframe: "1m",
+		Scope: strategyx.Scope{Type: "universe"},
+		Activation: &strategyx.ActivationConfig{
+			HoldBars: 5,
+			When: &strategyx.Condition{Atom: &strategyx.Atom{
+				Indicator: "changePct", Params: map[string]strategyx.ParamValue{"window": {Num: 1}},
+				Op: "ge", Value: strategyx.ValueRef{Const: constVal(3)},
+			}},
+		},
+		EntryRules: []strategyx.EntryRule{{
+			ID: "r1", Name: "多", Side: strategyx.SideLong, Priority: 1,
+			When: &strategyx.Condition{Atom: &strategyx.Atom{
+				Indicator: "close", Op: "lt", Value: strategyx.ValueRef{Const: constVal(1)},
+			}},
+		}},
+		Position: strategyx.PositionConfig{Sizing: strategyx.Sizing{Mode: "fixedUsdt", Value: 500}},
+	}
+	if err := stratStore.Save(stratA); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMin := time.Now().Unix() / 60 * 60
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 120, Open: 100, High: 100, Low: 100, Close: 100, Vol: 10})
+	eng.SeedCandle("BTCUSDT", model.Candle{TS: nowMin - 60, Open: 100, High: 105, Low: 100, Close: 105, Vol: 10})
+	eng.OnTick(model.Tick{Symbol: "BTCUSDT", Price: 105, TS: time.Unix(nowMin, 0)})
+
+	// 另一策略 B 持有 BTCUSDT 持仓，不得串扰到策略 A 的 ACTIVE 行。
+	if _, err := runner.mgr.OpenFromSignalWithSize(context.Background(), model.Signal{
+		Symbol: "BTCUSDT", Side: "SHORT", Price: 105,
+		StrategyID: "strat-b", StrategyName: "策略B", Reason: "B开空",
+	}, 500); err != nil {
+		t.Fatal(err)
+	}
+
+	runner.reload()
+	runner.tickAll(context.Background())
+
+	targets := runner.ActiveTargets()
+	if len(targets) != 1 || targets[0].StrategyID != "strat-a" || targets[0].Phase != "ACTIVE" {
+		t.Fatalf("expected 1 ACTIVE target for strat-a, got %+v", targets)
+	}
+	if targets[0].PositionSide != "" || targets[0].PositionPnLPct != 0 {
+		t.Fatalf("expected strat-a ACTIVE target not to inherit strat-b position, got %+v", targets[0])
+	}
+}

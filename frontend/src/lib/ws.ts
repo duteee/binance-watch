@@ -2,7 +2,7 @@ import { api } from "./api";
 import { useStore } from "./store";
 import { useLogStore } from "./logStore";
 import { clientLog } from "./logger";
-import type { LogEntry, Order, Position, Signal, Snapshot, Status, WsMessage } from "./types";
+import type { ActiveTarget, AuditEvent, LogEntry, Order, Position, Signal, Snapshot, Status, TradeRecord, WsMessage } from "./types";
 
 let socket: WebSocket | null = null;
 let retryTimer: number | undefined;
@@ -70,6 +70,12 @@ function connect() {
       st.pushOrder(msg.data as Order);
     } else if (msg.type === "positions") {
       st.setPositions(msg.data as Position[]);
+    } else if (msg.type === "activeTargets") {
+      st.setActiveTargets((msg.data as ActiveTarget[]) ?? []);
+    } else if (msg.type === "trade") {
+      st.pushTrade(msg.data as TradeRecord);
+    } else if (msg.type === "audit") {
+      st.pushAudit(msg.data as AuditEvent);
     } else if (msg.type === "status") {
       st.setStatus(msg.data as Status);
     } else if (msg.type === "log") {

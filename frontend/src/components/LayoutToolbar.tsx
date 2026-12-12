@@ -96,7 +96,7 @@ export default function LayoutToolbar() {
 
       <span className="h-4 w-px shrink-0 bg-line2" />
       <div className="relative shrink-0" ref={panelMenuRef}>
-        <Tooltip placement="bottom" label="显示/隐藏窗口面板（币种监控、走势图、持仓、日志）">
+        <Tooltip placement="bottom" label="显示/隐藏窗口面板（活跃目标池、币种监控、走势图、持仓、复盘留痕）">
           <button
             type="button"
             aria-haspopup="menu"

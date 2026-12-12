@@ -241,7 +241,24 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 	if active == nil {
 		return
 	}
-	standby := spawn()
+	standbyCh := make(chan *websocket.Conn, 1)
+	var standby *websocket.Conn
+	dialingStandby := false
+	triggerStandby := func() {
+		if dialingStandby || standby != nil {
+			return
+		}
+		dialingStandby = true
+		go func() {
+			c := spawn()
+			select {
+			case standbyCh <- c:
+			case <-ctx.Done():
+				closeQuiet(c)
+			}
+		}()
+	}
+	triggerStandby()
 
 	for {
 		select {
@@ -249,17 +266,29 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 			closeQuiet(active)
 			closeQuiet(standby)
 			return
+		case c := <-standbyCh:
+			dialingStandby = false
+			if active == nil {
+				active = c
+				triggerStandby()
+			} else {
+				standby = c
+			}
 		case <-rotate.C:
 			slog.Info("binance ws 24h rotation: promoting standby")
-			old := active
-			active = standby
-			standby = spawn()
-			closeQuiet(old)
+			if standby != nil {
+				old := active
+				active = standby
+				standby = nil
+				closeQuiet(old)
+			}
+			triggerStandby()
 			rotate.Reset(23*time.Hour + 50*time.Minute)
 		case dead := <-errCh:
 			if dead == standby {
 				slog.Warn("binance ws standby connection lost, redialing standby")
-				standby = spawn()
+				standby = nil
+				triggerStandby()
 				continue
 			}
 			if dead != active {
@@ -269,11 +298,13 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 			onStatus("reconnecting")
 			old := active
 			active = standby
+			standby = nil
+			closeQuiet(old)
 			if active == nil {
+				// 备连接尚未就绪：同步回退拨号确保尽快恢复主连接
 				active = spawn()
 			}
-			standby = spawn()
-			closeQuiet(old)
+			triggerStandby()
 			rotate.Reset(23*time.Hour + 50*time.Minute)
 		}
 	}

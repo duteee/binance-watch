@@ -1,5 +1,5 @@
 import { Fragment, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { Activity, ArrowDownToLine, Crosshair, GripVertical, Minus, Maximize2, Minimize2, PictureInPicture2, ScrollText, Wallet, X } from "lucide-react";
+import { Activity, ArrowDownToLine, Crosshair, Flame, GripVertical, Minus, Maximize2, Minimize2, PictureInPicture2, ScrollText, Wallet, X } from "lucide-react";
 import {
   BUILTIN_PRESETS,
   findLeaf,
@@ -10,6 +10,7 @@ import {
   type PanelId,
   type SplitNode
 } from "../lib/layoutStore";
+import ActivePoolPanel from "./ActivePoolPanel";
 import ScannerTable from "./ScannerTable";
 import WatchlistPanel from "./WatchlistPanel";
 import PositionsPanel from "./PositionsPanel";
@@ -19,15 +20,17 @@ import { cn } from "../lib/utils";
 const ChartPanel = lazy(() => import("./ChartPanel"));
 
 export const PANEL_META: Record<PanelId, { title: string; icon: typeof Activity }> = {
+  active: { title: "活跃目标池", icon: Flame },
   watchlist: { title: "币种监控", icon: Crosshair },
   chart: { title: "走势图 / 回测", icon: Activity },
   positions: { title: "当前持仓", icon: Wallet },
-  logs: { title: "信号与日志", icon: ScrollText }
+  logs: { title: "复盘与日志", icon: ScrollText }
 };
 export const PANEL_IDS = Object.keys(PANEL_META) as PanelId[];
 
 function PanelBody({ panel }: { panel: PanelId }) {
   const watchMode = useLayoutStore((s) => s.watchlistMode);
+  if (panel === "active") return <ActivePoolPanel />;
   if (panel === "watchlist") return watchMode === "compact" ? <WatchlistPanel /> : <ScannerTable embedded />;
   if (panel === "chart") {
     return (

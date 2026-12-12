@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { OctagonX, Settings2, Trash2 } from "lucide-react";
+import { Layers, OctagonX, Settings2, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { useStore } from "../lib/store";
 import { Badge } from "./ui/badge";
@@ -23,13 +23,13 @@ type ConfirmKind =
   | { kind: "closeAll" }
   | { kind: "market"; universe: string; label: string };
 
-export default function Header({ onOpenConfig }: { onOpenConfig: () => void }) {
+export default function Header({ onOpenConfig, onOpenStrategies }: { onOpenConfig: () => void; onOpenStrategies: () => void }) {
   const status = useStore((s) => s.status);
   const wsConnected = useStore((s) => s.wsConnected);
   const qc = useQueryClient();
 
   const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: 5000 });
-  const strategyOn = cfgQ.data?.strategy.enabled ?? false;
+  const activeStrategies = status?.activeStrategies ?? 0;
 
   const killMut = useMutation({
     mutationFn: (halted: boolean) => api.killswitch(halted),
@@ -135,9 +135,16 @@ export default function Header({ onOpenConfig }: { onOpenConfig: () => void }) {
       </div>
 
       <div className="flex items-center gap-2">
-        <Tooltip label={`内置策略${strategyOn ? "运行中" : "已停止"}（在设置中启停，策略库中另有独立策略开关）`} placement="bottom">
-          <Badge tone={strategyOn ? "up" : "muted"}>策略{strategyOn ? "运行中" : "已停止"}</Badge>
+        <Tooltip label="点击打开策略库管理实盘策略（唯一策略入口）" placement="bottom">
+          <button type="button" onClick={onOpenStrategies} className="cursor-pointer">
+            <Badge tone={activeStrategies > 0 ? "up" : "muted"}>
+              {activeStrategies > 0 ? `策略运行 (${activeStrategies})` : "策略未启用"}
+            </Badge>
+          </button>
         </Tooltip>
+        <Button variant="outline" size="sm" onClick={onOpenStrategies}>
+          <Layers className="w-3.5 h-3.5" /> 策略库
+        </Button>
         <Button variant="outline" size="sm" onClick={onOpenConfig}>
           <Settings2 className="w-3.5 h-3.5" /> 设置
         </Button>

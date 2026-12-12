@@ -26,13 +26,18 @@ type Config struct {
 	UniverseType string          `json:"universeType,omitempty"`
 }
 
-// ScannerConfig 扫描器指标窗口（可配置复用）：涨跌幅窗口列表（秒）与波动率窗口（秒）。
-// 窗口受 tick 序列 70 分钟跨度限制，上限钳至 3600s；列表归一化为升序去重。
-// ShowChange24h：是否显示交易所 24h ticker 涨跌幅列（24h 不在 tick 窗口内，单独开关）。
+// ScannerConfig 扫描器指标窗口与雷达高亮阈值：
+// - ChangeWindowsSec/VolatilityWindowSec/VolumeSurgeWindowMin 控制市场快照与量比列计算；
+// - Alert* 仅用于前端行情表与异动雷达视觉高亮（实盘策略全部归策略库管理）。
 type ScannerConfig struct {
-	ChangeWindowsSec    []int `json:"changeWindowsSec"`
-	VolatilityWindowSec int   `json:"volatilityWindowSec"`
-	ShowChange24h       bool  `json:"showChange24h"`
+	ChangeWindowsSec     []int   `json:"changeWindowsSec"`
+	VolatilityWindowSec  int     `json:"volatilityWindowSec"`
+	VolumeSurgeWindowMin int     `json:"volumeSurgeWindowMin"`
+	AlertChange1mPct     float64 `json:"alertChange1mPct"`
+	AlertDrop5mPct       float64 `json:"alertDrop5mPct"`
+	AlertVolumeRatio     float64 `json:"alertVolumeRatio"`
+	AlertSpreadPct       float64 `json:"alertSpreadPct"`
+	ShowChange24h        bool    `json:"showChange24h"`
 }
 
 const (
@@ -40,7 +45,7 @@ const (
 	scannerWindowMaxSec = 86400 // 最长 24h（24h 窗口走交易所 ticker 数据，见 market 引擎）
 )
 
-// NormalizeScanner 归一化扫描器窗口：空回退默认 [60,300,900]/900，逐项钳位、升序去重。
+// NormalizeScanner 归一化扫描器窗口与雷达参数：空回退默认 [60,300,900]/900/60，逐项钳位、升序去重。
 func NormalizeScanner(s ScannerConfig) ScannerConfig {
 	clamp := func(v, def int) int {
 		if v <= 0 {
@@ -73,7 +78,20 @@ func NormalizeScanner(s ScannerConfig) ScannerConfig {
 		seen[86400] = true
 	}
 	slices.Sort(windows)
-	return ScannerConfig{ChangeWindowsSec: windows, VolatilityWindowSec: clamp(s.VolatilityWindowSec, 900), ShowChange24h: s.ShowChange24h}
+	volMin := s.VolumeSurgeWindowMin
+	if volMin <= 0 {
+		volMin = 60
+	}
+	return ScannerConfig{
+		ChangeWindowsSec:     windows,
+		VolatilityWindowSec:  clamp(s.VolatilityWindowSec, 900),
+		VolumeSurgeWindowMin: volMin,
+		AlertChange1mPct:     s.AlertChange1mPct,
+		AlertDrop5mPct:       s.AlertDrop5mPct,
+		AlertVolumeRatio:     s.AlertVolumeRatio,
+		AlertSpreadPct:       s.AlertSpreadPct,
+		ShowChange24h:        s.ShowChange24h,
+	}
 }
 
 // ScannerWindows 返回涨跌幅窗口（time.Duration 列表，归一化后）。
@@ -119,14 +137,17 @@ type RiskConfig struct {
 	MaxOrderUSDT       float64 `json:"maxOrderUsdt"`
 	MaxOpenPositions   int     `json:"maxOpenPositions"`
 	DailyLossLimitUSDT float64 `json:"dailyLossLimitUsdt"`
+	DailyLossLimitPct  float64 `json:"dailyLossLimitPct,omitempty"` // 日内最大回撤比例%（0 = 关闭）
+	MaxSpreadPct       float64 `json:"maxSpreadPct,omitempty"`      // 异常插针/盘口价差保护上限%（0 = 关闭）
 	TakeProfitPct      float64 `json:"takeProfitPct"`
 	StopLossPct        float64 `json:"stopLossPct"`
 	TrailingStopPct    float64 `json:"trailingStopPct"`
 }
 
 type ExecutionConfig struct {
-	Mode      string `json:"mode"`
-	OrderType string `json:"orderType"`
+	Mode           string `json:"mode"`
+	OrderType      string `json:"orderType"`
+	MaxSlippageBps int    `json:"maxSlippageBps,omitempty"` // LIMIT_IOC 模式下允许的最大滑点基点（100 bps = 1%）
 }
 
 type BinanceConfig struct {
@@ -158,7 +179,16 @@ func Default() Config {
 	c.Risk = RiskConfig{CapitalUSDT: 100000, MaxOrderUSDT: 2000, MaxOpenPositions: 5, DailyLossLimitUSDT: 3000, TakeProfitPct: 8, StopLossPct: 4, TrailingStopPct: 3}
 	c.Execution = ExecutionConfig{Mode: "live", OrderType: "MARKET"}
 	c.Binance = BinanceConfig{LiveTrading: false, APIKeyEnv: "BINANCE_API_KEY", APISecretEnv: "BINANCE_API_SECRET", WeightLimitPerMin: 1200, APIBase: "https://data-api.binance.vision", WSBase: "wss://data-stream.binance.vision"}
-	c.Scanner = ScannerConfig{ChangeWindowsSec: []int{60, 300, 900}, VolatilityWindowSec: 900, ShowChange24h: true}
+	c.Scanner = ScannerConfig{
+		ChangeWindowsSec:     []int{60, 300, 900},
+		VolatilityWindowSec:  900,
+		VolumeSurgeWindowMin: 60,
+		AlertChange1mPct:     3.0,
+		AlertDrop5mPct:       4.0,
+		AlertVolumeRatio:     5.0,
+		AlertSpreadPct:       1.5,
+		ShowChange24h:        true,
+	}
 	return c
 }
 
@@ -167,8 +197,30 @@ func Load(path string) (*Manager, error) {
 	cfg := Default()
 	if path != "" {
 		if b, err := os.ReadFile(path); err == nil {
+			var raw map[string]json.RawMessage
+			_ = json.Unmarshal(b, &raw)
 			if err := json.Unmarshal(b, &cfg); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", path, err)
+			}
+			// 兼容旧配置：若原 config.json 尚未把扫描器雷达阈值迁入 scanner 段，则从 strategy 段继承一次
+			var rawScan map[string]json.RawMessage
+			if scRaw, ok := raw["scanner"]; ok {
+				_ = json.Unmarshal(scRaw, &rawScan)
+			}
+			if rawScan["volumeSurgeWindowMin"] == nil && cfg.Strategy.VolumeSurgeWindowMin > 0 {
+				cfg.Scanner.VolumeSurgeWindowMin = cfg.Strategy.VolumeSurgeWindowMin
+			}
+			if rawScan["alertChange1mPct"] == nil && cfg.Strategy.PriceChange1mPct > 0 {
+				cfg.Scanner.AlertChange1mPct = cfg.Strategy.PriceChange1mPct
+			}
+			if rawScan["alertDrop5mPct"] == nil && cfg.Strategy.PriceDrop5mPct > 0 {
+				cfg.Scanner.AlertDrop5mPct = cfg.Strategy.PriceDrop5mPct
+			}
+			if rawScan["alertVolumeRatio"] == nil && cfg.Strategy.VolumeSurgeRatio > 0 {
+				cfg.Scanner.AlertVolumeRatio = cfg.Strategy.VolumeSurgeRatio
+			}
+			if rawScan["alertSpreadPct"] == nil && cfg.Strategy.SpreadExpandPct > 0 {
+				cfg.Scanner.AlertSpreadPct = cfg.Strategy.SpreadExpandPct
 			}
 		} else if !os.IsNotExist(err) {
 			return nil, err
@@ -231,13 +283,12 @@ func (m *Manager) persistLocked() {
 	}
 }
 
-// Update 合并可热更新字段（策略/风控/池过滤/执行模式）；服务器地址与 Binance 段
+// Update 合并可热更新字段（风控/池过滤/扫描器/执行模式）；服务器地址与 Binance 段
 // （基址/密钥环境变量名/实盘开关）保持现行值，禁止经 HTTP 修改。校验通过后回写配置文件并递增版本号。
 func (m *Manager) Update(patch Config) (Config, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	next := m.cfg
-	next.Strategy = patch.Strategy
 	next.Risk = patch.Risk
 	next.Market.MaxQuoteVolume24h = patch.Market.MaxQuoteVolume24h
 	next.Market.MinQuoteVolume24h = patch.Market.MinQuoteVolume24h
@@ -309,17 +360,37 @@ func (m *Manager) SetUniverseRuntime(u string) error {
 }
 
 func (c Config) Validate() error {
+	if c.Risk.CapitalUSDT <= 0 {
+		return fmt.Errorf("capitalUsdt must be > 0")
+	}
 	if c.Risk.MaxOrderUSDT <= 0 {
 		return fmt.Errorf("maxOrderUsdt must be > 0")
 	}
 	if c.Risk.MaxOpenPositions <= 0 {
 		return fmt.Errorf("maxOpenPositions must be > 0")
 	}
-	if c.Strategy.PriceChange1mPct <= 0 {
-		return fmt.Errorf("priceChange1mPct must be > 0")
+	if c.Risk.DailyLossLimitUSDT < 0 || c.Risk.DailyLossLimitPct < 0 || c.Risk.MaxSpreadPct < 0 || c.Risk.TakeProfitPct < 0 || c.Risk.StopLossPct < 0 || c.Risk.TrailingStopPct < 0 {
+		return fmt.Errorf("risk thresholds must be >= 0")
 	}
-	if c.Strategy.CooldownMin < 0 {
-		return fmt.Errorf("cooldownMin must be >= 0")
+	if c.Risk.DailyLossLimitPct > 100 {
+		return fmt.Errorf("dailyLossLimitPct must be <= 100")
+	}
+	if c.Scanner.VolumeSurgeWindowMin < 0 {
+		return fmt.Errorf("scanner.volumeSurgeWindowMin must be >= 0")
+	}
+	if c.Scanner.AlertChange1mPct < 0 || c.Scanner.AlertDrop5mPct < 0 || c.Scanner.AlertVolumeRatio < 0 || c.Scanner.AlertSpreadPct < 0 {
+		return fmt.Errorf("scanner alert thresholds must be >= 0")
+	}
+	switch c.Execution.Mode {
+	case "", "live", "off":
+	default:
+		return fmt.Errorf("unsupported execution.mode %q (live|off)", c.Execution.Mode)
+	}
+	if c.Execution.OrderType != "" && c.Execution.OrderType != "MARKET" && c.Execution.OrderType != "LIMIT_IOC" {
+		return fmt.Errorf("unsupported execution.orderType %q (MARKET|LIMIT_IOC)", c.Execution.OrderType)
+	}
+	if c.Execution.MaxSlippageBps < 0 || c.Execution.MaxSlippageBps > 1000 {
+		return fmt.Errorf("execution.maxSlippageBps must be in [0,1000]")
 	}
 	if !ValidUniverse(c.Market.Universe) {
 		return fmt.Errorf("unsupported universe %q", c.Market.Universe)

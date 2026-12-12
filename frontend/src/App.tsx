@@ -25,6 +25,9 @@ export default function App() {
   const setOrders = useStore((s) => s.setOrders);
   const setSignals = useStore((s) => s.setSignals);
   const setPositions = useStore((s) => s.setPositions);
+  const setActiveTargets = useStore((s) => s.setActiveTargets);
+  const setTrades = useStore((s) => s.setTrades);
+  const setAudits = useStore((s) => s.setAudits);
   const pushSnapshot = useStore((s) => s.pushSnapshot);
   const uiScale = useThemeStore((s) => s.scale);
   const lastRestLogRef = useRef(0);
@@ -41,11 +44,14 @@ export default function App() {
     api.orders(100).then(setOrders).catch(() => undefined);
     api.signals(100).then(setSignals).catch(() => undefined);
     api.positions().then(setPositions).catch(() => undefined);
+    api.activeTargets().then(setActiveTargets).catch(() => undefined);
+    api.trades(200).then(setTrades).catch(() => undefined);
+    api.audit(300).then(setAudits).catch(() => undefined);
     api.status().then((status) =>
       api.symbols().then((symbols) => pushSnapshot(symbols, status)).catch(() => undefined)
     ).catch(() => undefined);
     return () => disconnectWS();
-  }, [setOrders, setSignals, setPositions, pushSnapshot]);
+  }, [setOrders, setSignals, setPositions, setActiveTargets, setTrades, setAudits, pushSnapshot]);
 
   // WS 断开时 REST 兜底轮询（2s）
   useEffect(() => {
@@ -64,14 +70,13 @@ export default function App() {
       className="h-screen flex flex-col bg-base text-primary overflow-hidden"
       style={{ zoom: uiScale / 100 } as React.CSSProperties}
     >
-      <Header onOpenConfig={() => setDrawerOpen(true)} />
+      <Header onOpenConfig={() => setDrawerOpen(true)} onOpenStrategies={() => setStratLibOpen(true)} />
       <LayoutToolbar />
       <main className="flex-1 min-h-0 min-w-0 p-2">
         <DockWorkspace />
       </main>
       <Footer />
-      <StrategyDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)}
-        onOpenStrategies={() => { setDrawerOpen(false); setStratLibOpen(true); }} />
+      <StrategyDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} />
       <StrategyErrorBoundary key={stratLibOpen ? "open" : "closed"} onClose={() => setStratLibOpen(false)}>
         <StrategyLib open={stratLibOpen} onClose={() => setStratLibOpen(false)} />
       </StrategyErrorBoundary>

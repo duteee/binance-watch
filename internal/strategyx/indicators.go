@@ -113,34 +113,56 @@ func nanSeries(n int) []float64 {
 	return out
 }
 
-// smaSeries 简单移动平均；不足 period 的头部为 NaN。
+// smaSeries 简单移动平均；不足 period 或窗口内含 NaN 时对应位置为 NaN（NaN 离开窗口后自动恢复，不永久污染累加器）。
 func smaSeries(values []float64, period int) []float64 {
 	out := nanSeries(len(values))
 	if period <= 0 {
 		return out
 	}
 	sum := 0.0
+	nanCount := 0
 	for i, v := range values {
-		sum += v
-		if i >= period {
-			sum -= values[i-period]
+		if math.IsNaN(v) {
+			nanCount++
+		} else {
+			sum += v
 		}
-		if i >= period-1 {
+		if i >= period {
+			old := values[i-period]
+			if math.IsNaN(old) {
+				nanCount--
+			} else {
+				sum -= old
+			}
+		}
+		if i >= period-1 && nanCount == 0 {
 			out[i] = sum / float64(period)
 		}
 	}
 	return out
 }
 
-// emaSeries 指数移动平均：以首 period 根均值播种（与前端 emaSeries 一致），此前 NaN。
+// emaSeries 指数移动平均：以首个连续 period 根有效值的均值播种（跳过前导 NaN，供 MACD DEA 等复用），此前 NaN。
 func emaSeries(values []float64, period int) []float64 {
 	out := nanSeries(len(values))
 	if period <= 0 || len(values) < period {
 		return out
 	}
 	k := 2 / (float64(period) + 1)
-	out[period-1] = smaSeries(values, period)[period-1]
-	for i := period; i < len(values); i++ {
+	sma := smaSeries(values, period)
+	seeded := false
+	for i := period - 1; i < len(values); i++ {
+		if !seeded {
+			if !math.IsNaN(sma[i]) {
+				out[i] = sma[i]
+				seeded = true
+			}
+			continue
+		}
+		if math.IsNaN(values[i]) {
+			seeded = false
+			continue
+		}
 		out[i] = values[i]*k + out[i-1]*(1-k)
 	}
 	return out
@@ -259,6 +281,9 @@ func init() {
 			gain /= float64(period)
 			loss /= float64(period)
 			calc := func() float64 {
+				if gain == 0 && loss == 0 {
+					return 50
+				}
 				if loss == 0 {
 					return 100
 				}
@@ -453,6 +478,36 @@ func init() {
 				}
 			}
 			return [][]float64{out}, nil
+		},
+	})
+
+	RegisterIndicator(IndicatorDef{
+		Name: "volMA", Label: "成交量均线",
+		Params:  []ParamDef{{Name: "period", Label: "周期", Kind: "int", Default: 20, Min: f64p(1)}},
+		Outputs: []string{"value"},
+		Compute: func(candles []model.Candle, p map[string]float64) ([][]float64, error) {
+			vols := make([]float64, len(candles))
+			for i, c := range candles {
+				vols[i] = c.Vol
+			}
+			return [][]float64{smaSeries(vols, intParam(p, "period", 20))}, nil
+		},
+	})
+
+	RegisterIndicator(IndicatorDef{
+		Name: "atrEma", Label: "ATR 指数平滑（嵌套）",
+		Params: []ParamDef{
+			{Name: "atrPeriod", Label: "ATR周期", Kind: "int", Default: 14, Min: f64p(1)},
+			{Name: "emaPeriod", Label: "EMA周期", Kind: "int", Default: 10, Min: f64p(1)},
+		},
+		Outputs: []string{"value"},
+		Compute: func(candles []model.Candle, p map[string]float64) ([][]float64, error) {
+			atrDef, _ := indicatorDef("atr")
+			atrSer, err := atrDef.Compute(candles, map[string]float64{"period": float64(intParam(p, "atrPeriod", 14))})
+			if err != nil || len(atrSer) == 0 {
+				return [][]float64{nanSeries(len(candles))}, err
+			}
+			return [][]float64{emaSeries(atrSer[0], intParam(p, "emaPeriod", 10))}, nil
 		},
 	})
 

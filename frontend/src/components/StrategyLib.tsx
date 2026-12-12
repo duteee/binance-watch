@@ -6,6 +6,7 @@ import type {
   AtomCond, Condition, EntryRule, IndicatorMeta, ParamValue, StrategyDef,
 } from "../lib/types";
 import { Button } from "./ui/button";
+import { ExprInput } from "./ExprInput";
 import { Input } from "./ui/input";
 import { Switch } from "./ui/switch";
 import { cn } from "../lib/utils";
@@ -291,6 +292,64 @@ function templateStrategy(): StrategyDef {
   };
 }
 
+function hotPoolMaStrategy(): StrategyDef {
+  const id = "hotpool-ma-" + Date.now().toString(36);
+  return {
+    id,
+    name: "小盘异动 5m 双均线反手",
+    version: 1,
+    description: "日常横盘票休眠过滤；仅突然拉升/暴跌或高振幅才激活进入活跃目标池 48 根 5m（4小时），期内按 MA5/MA10 金叉做多、死叉平多反手做空循环。",
+    enabled: false,
+    timeframe: "5m",
+    scope: { type: "universe" },
+    activation: {
+      holdBars: 48,
+      when: {
+        any: [
+          { atom: { indicator: "volatility", params: { window: 12 }, op: "ge", value: { const: 5 } } },
+          { atom: { indicator: "changePct", params: { window: 1 }, op: "ge", value: { const: 3 } } },
+          { atom: { indicator: "changePct", params: { window: 1 }, op: "le", value: { const: -3 } } },
+        ],
+      },
+    },
+    params: {},
+    entryRules: [
+      {
+        id: "ma-golden-cross",
+        name: "MA5上穿MA10做多",
+        side: "LONG",
+        priority: 10,
+        cooldownMin: 0,
+        when: {
+          atom: {
+            indicator: "ma", params: { period: 5 }, op: "crossUp",
+            value: { indicator: { indicator: "ma", params: { period: 10 } } },
+          },
+        },
+      },
+      {
+        id: "ma-death-cross",
+        name: "MA5下穿MA10做空",
+        side: "SHORT",
+        priority: 10,
+        cooldownMin: 0,
+        when: {
+          atom: {
+            indicator: "ma", params: { period: 5 }, op: "crossDown",
+            value: { indicator: { indicator: "ma", params: { period: 10 } } },
+          },
+        },
+      },
+    ],
+    exits: {
+      stopLoss: { mode: "percent", value: 3 },
+      trailing: { activationPct: 4, retracePct: 2 },
+    },
+    position: { sizing: { mode: "fixedUsdt", value: 1000 }, allowPyramid: false, reverseOnOpposite: true },
+    filters: {},
+  };
+}
+
 export default function StrategyLib({ open, onClose }: { open: boolean; onClose: () => void }) {
   const qc = useQueryClient();
   const listQ = useQuery({ queryKey: ["strategies"], queryFn: api.strategies, enabled: open });
@@ -325,7 +384,10 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, selectedId]);
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: ["strategies"] });
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ["strategies"] });
+    qc.invalidateQueries({ queryKey: ["backtest"] });
+  };
   const saveMut = useMutation({
     mutationFn: async (def: StrategyDef) => {
       const v = await api.validateStrategy(def);
@@ -358,7 +420,7 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
 
   const patch = (p: Partial<StrategyDef>) => setDraft((d) => (d ? { ...d, ...p } : d));
   const patchRule = (idx: number, p: Partial<EntryRule>) =>
-    setDraft((d) => (d ? { ...d, entryRules: d.entryRules.map((r, i) => (i === idx ? { ...r, ...p } : r)) } : d));
+    setDraft((d) => (d ? { ...d, entryRules: (d.entryRules ?? []).map((r, i) => (i === idx ? { ...r, ...p } : r)) } : d));
 
   const onImport = (f: File | undefined) => {
     if (!f) return;
@@ -393,11 +455,17 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
       <aside className="relative h-[92vh] w-[1080px] max-w-[96vw] bg-panel border border-line flex shadow-2xl">
         {/* 策略列表 */}
         <div className="w-56 shrink-0 border-r border-line flex flex-col">
-          <div className="px-3 h-12 border-b border-line flex items-center justify-between shrink-0">
+          <div className="px-3 h-12 border-b border-line flex items-center justify-between gap-1 shrink-0">
             <span className="font-bold text-[11px] tracking-[0.14em] uppercase">策略库</span>
-            <Button size="xs" variant="outline" onClick={() => { setDraft(templateStrategy()); setIsNew(true); setSelectedId(""); }}>
-              <Plus className="w-3 h-3" /> 新建
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button size="xs" variant="outline" title="套用「小盘突发异动激活 + 5m MA5/MA10 多空反手」模板"
+                onClick={() => { setDraft(hotPoolMaStrategy()); setIsNew(true); setSelectedId(""); }}>
+                异动模板
+              </Button>
+              <Button size="xs" variant="outline" onClick={() => { setDraft(templateStrategy()); setIsNew(true); setSelectedId(""); }}>
+                <Plus className="w-3 h-3" /> 新建
+              </Button>
+            </div>
           </div>
           <div className="flex-1 overflow-auto p-1.5 space-y-1">
             {listQ.isLoading ? <div className="text-[11px] text-faint p-2">加载中…</div> : null}
@@ -421,7 +489,7 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
             ) : null}
           </div>
           <div className="p-2 border-t border-line text-[10px] text-faint leading-relaxed">
-            启用=参与实盘信号扫描；停用仅保留定义（回测仍可用）。内置默认策略与页头开关联动。
+            启用=参与实盘信号扫描；停用仅保留定义（回测仍可用）。
           </div>
         </div>
 
@@ -506,21 +574,204 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
                     onChange={(p) => patch({ params: p })} />
                 </section>
 
+                {/* 动态异动激活池（Hot Pool） */}
+                <section className="space-y-2 border border-line2 bg-panel2/40 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <CtlLabel>动态异动激活池（过滤横盘 · 支持入池即开仓）</CtlLabel>
+                    <span className="inline-flex items-center gap-1.5">
+                      <Switch
+                        checked={!!draft.activation}
+                        onChange={(v) => patch({
+                          activation: v
+                            ? {
+                                holdBars: 48,
+                                entrySide: "NONE",
+                                when: {
+                                  any: [
+                                    { atom: { indicator: "volatility", params: { window: 12 }, op: "ge", value: { const: 5 } } },
+                                    { atom: { indicator: "changePct", params: { window: 1 }, op: "ge", value: { const: 3 } } },
+                                    { atom: { indicator: "changePct", params: { window: 1 }, op: "le", value: { const: -3 } } },
+                                  ],
+                                },
+                              }
+                            : undefined,
+                        })}
+                      />
+                      <span className="text-faint">{draft.activation ? "已开启：仅异动激活标的才交易并入「活跃目标池」窗口" : "未开启：对作用域全部币种评估"}</span>
+                    </span>
+                  </div>
+                  {!draft.activation ? (
+                    <div className="text-[10px] text-faint leading-relaxed">
+                      开启右上角开关后，可配置「异动入池条件」「活跃保留根数」以及「<b className="text-body">入池时动作</b>（仅入池 / 入池当场开多 / 入池当场开空 / 顺势开仓）」。
+                    </div>
+                  ) : null}
+                  {draft.activation ? (() => {
+                    const a = draft.activation!;
+                    const hasLong = a.longWhen !== undefined || a.longWhenExpr !== undefined;
+                    const hasShort = a.shortWhen !== undefined || a.shortWhenExpr !== undefined;
+                    const isSplit = hasLong || hasShort;
+                    return (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex items-center gap-1.5 text-faint">
+                            激活后保持活跃(K线根数)
+                            <Input className="w-20 h-6 text-[11px]" type="number" min="1"
+                              value={String(a.holdBars ?? 48)}
+                              onChange={(e) => patch({
+                                activation: { ...a, holdBars: Math.max(1, Math.round(num(e.target.value))) },
+                              })} />
+                          </label>
+                          <div className="inline-flex items-center gap-1 ml-auto">
+                            <Button size="xs" variant={!isSplit ? "default" : "outline"}
+                              onClick={() => {
+                                if (!isSplit) return;
+                                patch({
+                                  activation: {
+                                    holdBars: a.holdBars ?? 48,
+                                    entrySide: a.entrySide === "NONE" ? "NONE" : (a.entrySide || "AUTO"),
+                                    when: a.longWhen ?? a.shortWhen ?? (!(a.longWhenExpr ?? a.shortWhenExpr) ? { atom: defaultAtom() } : undefined),
+                                    whenExpr: (!a.longWhen && !a.shortWhen) ? (a.longWhenExpr ?? a.shortWhenExpr) : undefined,
+                                  },
+                                });
+                              }}>
+                              统一条件
+                            </Button>
+                            <Button size="xs" variant={isSplit ? "default" : "outline"}
+                              onClick={() => {
+                                if (isSplit) return;
+                                patch({
+                                  activation: {
+                                    holdBars: a.holdBars ?? 48,
+                                    entrySide: a.entrySide === "NONE" ? "NONE" : "AUTO",
+                                    longWhen: a.when ?? (a.whenExpr ? undefined : { atom: { indicator: "changePct", params: { window: 1 }, op: "ge", value: { const: 3 } } }),
+                                    longWhenExpr: a.whenExpr,
+                                    shortWhen: { atom: { indicator: "changePct", params: { window: 1 }, op: "le", value: { const: -3 } } },
+                                  },
+                                });
+                              }}>
+                              分多空独立条件
+                            </Button>
+                          </div>
+                        </div>
+
+                        {!isSplit ? (
+                          <>
+                            <div className="flex flex-wrap items-center gap-1.5 border border-line bg-base/70 px-2.5 py-2">
+                              <span className="text-muted font-semibold mr-1 shrink-0">入池时自动开仓：</span>
+                              {([
+                                ["NONE", "仅入池（等下方规则）"],
+                                ["LONG", "当场开多 (LONG)"],
+                                ["SHORT", "当场开空 (SHORT)"],
+                                ["AUTO", "顺势（涨开多 / 跌开空）"],
+                              ] as const).map(([val, label]) => (
+                                <Button
+                                  key={val}
+                                  size="xs"
+                                  variant={(a.entrySide || "NONE") === val ? "default" : "outline"}
+                                  onClick={() => patch({ activation: { ...a, entrySide: val } })}
+                                >
+                                  {label}
+                                </Button>
+                              ))}
+                            </div>
+                            <ActCondBlock
+                              title="统一入池条件"
+                              when={a.when}
+                              whenExpr={a.whenExpr}
+                              defaultExpr="volatility(12) >= 5 || changePct(1) >= 3 || changePct(1) <= -3"
+                              metas={metas}
+                              onChange={(next) => patch({ activation: { ...a, when: next.when, whenExpr: next.whenExpr } })}
+                            />
+                          </>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center gap-1.5 border border-line bg-base/70 px-2.5 py-2">
+                              <span className="text-muted font-semibold mr-1 shrink-0">命中多/空入池条件时：</span>
+                              {([
+                                ["AUTO", "当场开对应方向（开多/开空）"],
+                                ["NONE", "仅分条件入池（等下方规则）"],
+                              ] as const).map(([val, label]) => (
+                                <Button
+                                  key={val}
+                                  size="xs"
+                                  variant={(a.entrySide === "NONE" ? "NONE" : "AUTO") === val ? "default" : "outline"}
+                                  onClick={() => patch({ activation: { ...a, entrySide: val } })}
+                                >
+                                  {label}
+                                </Button>
+                              ))}
+                            </div>
+                            <ActCondBlock
+                              title="开多入池条件（满足即入池 → 当场开多）"
+                              accentColor="#0ecb81"
+                              enabled={hasLong}
+                              onToggle={(v) => {
+                                if (!v && !hasShort) return;
+                                patch({
+                                  activation: {
+                                    ...a,
+                                    longWhen: v ? { atom: { indicator: "changePct", params: { window: 1 }, op: "ge", value: { const: 3 } } } : undefined,
+                                    longWhenExpr: undefined,
+                                  },
+                                });
+                              }}
+                              when={a.longWhen}
+                              whenExpr={a.longWhenExpr}
+                              defaultExpr="changePct(1) >= 3 && volumeRatio(20) >= 3"
+                              metas={metas}
+                              onChange={(next) => patch({ activation: { ...a, longWhen: next.when, longWhenExpr: next.whenExpr } })}
+                            />
+                            <ActCondBlock
+                              title="开空入池条件（满足即入池 → 当场开空）"
+                              accentColor="#f6465d"
+                              enabled={hasShort}
+                              onToggle={(v) => {
+                                if (!v && !hasLong) return;
+                                patch({
+                                  activation: {
+                                    ...a,
+                                    shortWhen: v ? { atom: { indicator: "changePct", params: { window: 1 }, op: "le", value: { const: -3 } } } : undefined,
+                                    shortWhenExpr: undefined,
+                                  },
+                                });
+                              }}
+                              when={a.shortWhen}
+                              whenExpr={a.shortWhenExpr}
+                              defaultExpr="changePct(1) <= -3 && volumeRatio(20) >= 3"
+                              metas={metas}
+                              onChange={(next) => patch({ activation: { ...a, shortWhen: next.when, shortWhenExpr: next.whenExpr } })}
+                            />
+                          </>
+                        )}
+                        <div className="text-[10px] text-faint leading-relaxed">
+                          平时横盘不满足激活条件时，入场与反手均休眠；一旦命中（如 5m 周期保持 48 根 = 4 小时），该标的立即进入「活跃目标池」窗口。
+                          分多空模式下可为「入池开多」和「入池开空」分别设不同指标/阈值；命中后立即按对应方向开仓，并继续受下方反手规则与退出规则管理。
+                        </div>
+                      </div>
+                    );
+                  })() : null}
+                </section>
+
                 {/* 入场规则 */}
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
                     <CtlLabel>入场规则（开多 / 开空）</CtlLabel>
                     <Button size="xs" variant="outline"
                       onClick={() => patch({
-                        entryRules: [...draft.entryRules, {
-                          id: "rule-" + (draft.entryRules.length + 1), name: "新规则", side: "LONG",
+                        entryRules: [...(draft.entryRules ?? []), {
+                          id: "rule-" + ((draft.entryRules?.length ?? 0) + 1), name: "新规则", side: "LONG",
                           priority: 0, cooldownMin: 10, when: { atom: defaultAtom() },
                         }],
                       })}>
                       <Plus className="w-3 h-3" /> 加规则
                     </Button>
                   </div>
-                  {draft.entryRules.map((rule, idx) => (
+                  {(draft.activation?.entrySide && draft.activation.entrySide !== "NONE") && (draft.entryRules?.length ?? 0) === 0 ? (
+                    <div className="text-[10px] text-faint border border-dashed border-line2 px-2.5 py-2">
+                      当前策略已设置「入池当场开仓」，可不额外配置入场规则（仅按止盈/止损/移动止损/信号离场退出）；也可点击右上「加规则」补充加减仓信号或反向反手条件。
+                    </div>
+                  ) : null}
+                  {(draft.entryRules ?? []).map((rule, idx) => (
                     <div key={idx} className="border border-line2 bg-panel p-3 space-y-2.5 shadow-sm"
                       style={{ borderLeft: `3px solid ${rule.side === "SHORT" ? "#f6465d" : "#0ecb81"}` }}>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -543,9 +794,9 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
                             onChange={(e) => patchRule(idx, { cooldownMin: Math.round(num(e.target.value)) })} />
                         </label>
                         <span className="inline-flex items-center gap-1 ml-auto">
-                          <Button size="xs" variant={!rule.whenExpr ? "default" : "ghost"}
+                          <Button size="xs" variant={!(rule.when === undefined && rule.whenExpr !== undefined) ? "default" : "ghost"}
                             onClick={() => patchRule(idx, { when: rule.when ?? { atom: defaultAtom() }, whenExpr: undefined })}>条件组</Button>
-                          <Button size="xs" variant={rule.whenExpr !== undefined && rule.whenExpr !== "" || rule.when === undefined ? "default" : "ghost"}
+                          <Button size="xs" variant={(rule.when === undefined && rule.whenExpr !== undefined) ? "default" : "ghost"}
                             onClick={() => patchRule(idx, { when: undefined, whenExpr: rule.whenExpr ?? "close > ma(20)" })}>表达式</Button>
                           <Button size="icon" variant="ghost"
                             onClick={() => patch({ entryRules: draft.entryRules.filter((_, i) => i !== idx) })}>
@@ -553,22 +804,51 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
                           </Button>
                         </span>
                       </div>
-                      {rule.whenExpr ? (
+                      {(rule.when === undefined && rule.whenExpr !== undefined) ? (
                         <div className="space-y-1">
-                          <textarea className="w-full h-16 bg-input border border-line text-[11px] p-1.5 font-mono text-body"
-                            value={rule.whenExpr}
-                            onChange={(e) => patchRule(idx, { whenExpr: e.target.value })}
+                          <ExprInput className="h-16"
+                            ariaLabel="入场规则表达式"
+                            value={rule.whenExpr ?? ""}
+                            onChange={(v) => patchRule(idx, { when: undefined, whenExpr: v })}
                             placeholder="如：crossUp(maS(5), maS(20)) && changePct(1) >= 3" />
-                          <div className="text-[10px] text-faint leading-relaxed">
-                            变量：close/open/high/low/volume/idx/prevClose/spreadPct（仅实盘）；
-                            函数：ma/ema/rsi/atr/macdDif/macdHist/kdjK/bollMid/changePct/highest/lowest/volumeRatio（当前值），
-                            maS/emaS/…S 序列版，crossUp/crossDown 吃序列。
-                          </div>
                         </div>
                       ) : (
                         <ConditionEditor value={rule.when ?? { atom: defaultAtom() }} metas={metas}
-                          onChange={(c) => patchRule(idx, { when: c })} />
+                          onChange={(c) => patchRule(idx, { when: c, whenExpr: undefined })} />
                       )}
+                      <div className="border-t border-line pt-2 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Switch
+                              checked={rule.confirm !== undefined || rule.confirmExpr !== undefined}
+                              onChange={(v) => patchRule(idx, v
+                                ? { confirm: { atom: defaultAtom() }, confirmExpr: undefined, confirmWithinBars: rule.confirmWithinBars || 6 }
+                                : { confirm: undefined, confirmExpr: undefined, confirmWithinBars: undefined })}
+                            />
+                            <span className="text-faint">两阶段确认（先触发进入观察期 ARMED，窗口内确认再开仓）</span>
+                          </span>
+                          {(rule.confirm !== undefined || rule.confirmExpr !== undefined) ? (
+                            <label className="inline-flex items-center gap-1 text-faint ml-auto">
+                              观察窗(根)
+                              <Input className="w-16 h-6 text-[11px]" type="number" min="1"
+                                value={String(rule.confirmWithinBars ?? 6)}
+                                onChange={(e) => patchRule(idx, { confirmWithinBars: Math.max(1, Math.round(num(e.target.value))) })} />
+                            </label>
+                          ) : null}
+                        </div>
+                        {(rule.confirm !== undefined || rule.confirmExpr !== undefined) ? (
+                          (rule.confirm === undefined && rule.confirmExpr !== undefined) ? (
+                            <ExprInput className="h-12"
+                              ariaLabel="二次确认表达式"
+                              value={rule.confirmExpr ?? ""}
+                              onChange={(v) => patchRule(idx, { confirm: undefined, confirmExpr: v })}
+                              placeholder="二次确认表达式，如：crossUp(maS(5), maS(10))" />
+                          ) : (
+                            <ConditionEditor value={rule.confirm ?? { atom: defaultAtom() }} metas={metas}
+                              onChange={(c) => patchRule(idx, { confirm: c, confirmExpr: undefined })} />
+                          )
+                        ) : null}
+                      </div>
                     </div>
                   ))}
                 </section>
@@ -586,6 +866,7 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
                         onChange={(e) => patch({ position: { ...draft.position, sizing: { ...draft.position.sizing, mode: e.target.value } } })}>
                         <option value="fixedUsdt">固定金额 USDT</option>
                         <option value="pctEquity">权益比例 %</option>
+                        <option value="riskPct">以损定仓（单笔最大风险 %）</option>
                       </select>
                     </label>
                     <Input className="w-28 h-6 text-[11px]" type="number" value={String(draft.position.sizing.value)}
@@ -626,6 +907,58 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
 
 function CtlLabel({ children }: { children: React.ReactNode }) {
   return <h4 className="text-[11px] font-bold tracking-[0.14em] text-body uppercase"><span className="inline-block w-1.5 h-3 bg-accent mr-2 align-[-2px]"></span>{children}</h4>;
+}
+
+function ActCondBlock({
+  title, accentColor, enabled = true, onToggle,
+  when, whenExpr, defaultExpr, metas, onChange,
+}: {
+  title: string;
+  accentColor?: string;
+  enabled?: boolean;
+  onToggle?: (v: boolean) => void;
+  when?: Condition;
+  whenExpr?: string;
+  defaultExpr: string;
+  metas: IndicatorMeta[];
+  onChange: (next: { when?: Condition; whenExpr?: string }) => void;
+}) {
+  const isExpr = whenExpr !== undefined && when === undefined;
+  return (
+    <div
+      className="border border-line bg-panel p-2.5 space-y-2"
+      style={accentColor ? { borderLeft: `3px solid ${accentColor}` } : undefined}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        {onToggle ? <Switch checked={enabled} onChange={onToggle} /> : null}
+        <span className={cn("font-semibold text-[11px]", enabled ? "text-body" : "text-faint")}>{title}</span>
+        {enabled ? (
+          <span className="inline-flex items-center gap-1 ml-auto">
+            <Button size="xs" variant={!isExpr ? "default" : "ghost"}
+              onClick={() => onChange({ when: when ?? { atom: defaultAtom() }, whenExpr: undefined })}>
+              条件组
+            </Button>
+            <Button size="xs" variant={isExpr ? "default" : "ghost"}
+              onClick={() => onChange({ when: undefined, whenExpr: whenExpr ?? defaultExpr })}>
+              表达式
+            </Button>
+          </span>
+        ) : null}
+      </div>
+      {enabled ? (
+        isExpr ? (
+          <ExprInput className="h-14"
+            ariaLabel={`${title}表达式`}
+            value={whenExpr ?? ""}
+            onChange={(v) => onChange({ when: undefined, whenExpr: v })}
+            placeholder={`如：${defaultExpr}`} />
+        ) : (
+          <ConditionEditor value={when ?? { atom: defaultAtom() }} metas={metas}
+            onChange={(c) => onChange({ when: c, whenExpr: undefined })} />
+        )
+      ) : null}
+    </div>
+  );
 }
 
 function ParamPoolEditor({
@@ -710,28 +1043,29 @@ function ExitEditor({
       </div>
       <div className="space-y-1.5">
         <span className="inline-flex items-center gap-1.5">
-          <Switch checked={!!ex.onSignal || !!ex.onSignalExpr}
+          <Switch checked={ex.onSignal !== undefined || ex.onSignalExpr !== undefined}
             onChange={(v) => setEx(v
               ? { ...ex, onSignal: ex.onSignal ?? { atom: defaultAtom() }, onSignalExpr: undefined }
               : { ...ex, onSignal: undefined, onSignalExpr: undefined })} />
           <span className="text-faint">信号离场（条件满足即平仓）</span>
         </span>
-        {ex.onSignal || ex.onSignalExpr ? (
+        {(ex.onSignal !== undefined || ex.onSignalExpr !== undefined) ? (
           <>
             <span className="inline-flex items-center gap-1">
-              <Button size="xs" variant={!ex.onSignalExpr ? "default" : "ghost"}
+              <Button size="xs" variant={!(ex.onSignal === undefined && ex.onSignalExpr !== undefined) ? "default" : "ghost"}
                 onClick={() => setEx({ ...ex, onSignal: ex.onSignal ?? { atom: defaultAtom() }, onSignalExpr: undefined })}>条件组</Button>
-              <Button size="xs" variant={ex.onSignalExpr ? "default" : "ghost"}
+              <Button size="xs" variant={(ex.onSignal === undefined && ex.onSignalExpr !== undefined) ? "default" : "ghost"}
                 onClick={() => setEx({ ...ex, onSignal: undefined, onSignalExpr: ex.onSignalExpr ?? "close < ma(20)" })}>表达式</Button>
             </span>
-            {ex.onSignalExpr ? (
-              <textarea className="w-full h-12 bg-input border border-line text-[11px] p-1.5 font-mono text-body"
-                value={ex.onSignalExpr}
-                onChange={(e) => setEx({ ...ex, onSignalExpr: e.target.value })}
+            {(ex.onSignal === undefined && ex.onSignalExpr !== undefined) ? (
+              <ExprInput className="h-12"
+                ariaLabel="信号离场表达式"
+                value={ex.onSignalExpr ?? ""}
+                onChange={(v) => setEx({ ...ex, onSignal: undefined, onSignalExpr: v })}
                 placeholder="如：close < ma(20) || rsi(14) > 80" />
             ) : ex.onSignal ? (
               <ConditionEditor value={ex.onSignal} metas={metas}
-                onChange={(c) => setEx({ ...ex, onSignal: c })} />
+                onChange={(c) => setEx({ ...ex, onSignal: c, onSignalExpr: undefined })} />
             ) : null}
           </>
         ) : null}

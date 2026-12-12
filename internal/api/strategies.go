@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -72,6 +73,7 @@ func (s *Server) handleCreateStrategy(c echo.Context) error {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	slog.Info("strategy created", "id", def.ID, "name", def.Name, "timeframe", def.Timeframe, "enabled", def.Enabled)
+	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	return c.JSON(http.StatusCreated, def)
 }
 
@@ -90,6 +92,7 @@ func (s *Server) handleUpdateStrategy(c echo.Context) error {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	slog.Info("strategy updated", "id", def.ID, "name", def.Name, "version", def.Version, "enabled", def.Enabled)
+	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	return c.JSON(http.StatusOK, def)
 }
 
@@ -103,6 +106,7 @@ func (s *Server) handleDeleteStrategy(c echo.Context) error {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	slog.Info("strategy deleted", "id", c.Param("id"))
+	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	return c.JSON(http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -120,7 +124,12 @@ func (s *Server) handleCloneStrategy(c echo.Context) error {
 	if err != nil {
 		return jsonErr(c, http.StatusNotFound, err.Error())
 	}
-	clone := *src
+	var clone strategyx.Strategy
+	if raw, merr := json.Marshal(src); merr == nil {
+		_ = json.Unmarshal(raw, &clone)
+	} else {
+		clone = *src
+	}
 	clone.ID = body.ID
 	if clone.ID == "" {
 		clone.ID = src.ID + "-copy"
@@ -134,7 +143,6 @@ func (s *Server) handleCloneStrategy(c echo.Context) error {
 		clone.Name = src.Name + " 副本"
 	}
 	clone.Enabled = false // 复制默认停用，避免误启用双跑
-	clone.EntryRules = append([]strategyx.EntryRule(nil), src.EntryRules...)
 	if err := st.Save(&clone); err != nil {
 		slog.Warn("strategy clone failed", "from", src.ID, "to", clone.ID, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
@@ -161,15 +169,16 @@ func (s *Server) handleIndicators(c echo.Context) error {
 // ---- 回测 ----
 
 type backtestRequest struct {
-	StrategyID  string              `json:"strategyId"`
-	Strategy    *strategyx.Strategy `json:"strategy,omitempty"` // 内联定义（未保存也可回测，编辑器试跑走这里）
-	Symbol      string              `json:"symbol"`
-	Interval    string              `json:"interval,omitempty"`
-	StartTime   int64               `json:"startTime,omitempty"` // 秒
-	EndTime     int64               `json:"endTime,omitempty"`   // 秒，0=最新
-	Capital     float64             `json:"capital,omitempty"`
-	FeeRate     float64             `json:"feeRate,omitempty"`
-	SlippageBps float64             `json:"slippageBps,omitempty"`
+	StrategyID     string              `json:"strategyId"`
+	Strategy       *strategyx.Strategy `json:"strategy,omitempty"` // 内联定义（未保存也可回测，编辑器试跑走这里）
+	Symbol         string              `json:"symbol"`
+	Interval       string              `json:"interval,omitempty"`
+	StartTime      int64               `json:"startTime,omitempty"`      // 秒
+	EndTime        int64               `json:"endTime,omitempty"`        // 秒，0=最新
+	Capital        float64             `json:"capital,omitempty"`
+	FeeRate        float64             `json:"feeRate,omitempty"`
+	SlippageBps    float64             `json:"slippageBps,omitempty"`
+	IncludeCandles bool                `json:"includeCandles,omitempty"` // 同步返回回测区间 K 线，避免图表额外消耗权重重复拉取
 }
 
 const (
@@ -178,7 +187,8 @@ const (
 )
 
 func (s *Server) handleBacktest(c echo.Context) error {
-	if s.klines == nil {
+	kf := s.currentKlines()
+	if kf == nil {
 		return jsonErr(c, http.StatusServiceUnavailable, "行情源未就绪")
 	}
 	var req backtestRequest
@@ -187,6 +197,9 @@ func (s *Server) handleBacktest(c echo.Context) error {
 	}
 	if req.Symbol == "" {
 		return jsonErr(c, http.StatusBadRequest, "symbol is required")
+	}
+	if req.StartTime > 0 && req.EndTime > 0 && req.StartTime >= req.EndTime {
+		return jsonErr(c, http.StatusBadRequest, "startTime must be before endTime")
 	}
 	var def *strategyx.Strategy
 	if req.Strategy != nil {
@@ -204,18 +217,28 @@ func (s *Server) handleBacktest(c echo.Context) error {
 			return jsonErr(c, http.StatusNotFound, err.Error())
 		}
 	}
-	interval := req.Interval
+	// 回测周期只能是策略定义周期：状态机按「根」计冷却、持有期与指标周期，
+	// 换一个请求周期就等于把同一策略定义改成另一套策略（根数口径全变），
+	// 曾导致前端切图表周期时同一策略回测结果静默变化。请求显式传了不一致的
+	// interval 时直接拒绝，迫使调用方对齐，而不是静默覆盖 def.Timeframe。
+	if req.Interval != "" && def.Timeframe != "" && req.Interval != def.Timeframe {
+		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("interval %q must match strategy timeframe %q", req.Interval, def.Timeframe))
+	}
+	interval := def.Timeframe
 	if interval == "" {
-		interval = def.Timeframe
+		interval = req.Interval
 	}
 	if interval == "" {
 		interval = "1m"
 	}
-	if _, err := strategyx.Compile(def); err != nil {
+	resDef := *def
+	resDef.Timeframe = interval
+	cs2, err := strategyx.Compile(&resDef)
+	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, "invalid strategy: "+err.Error())
 	}
 	btStart := time.Now()
-	candles, err := s.fetchBacktestCandles(c.Request().Context(), req.Symbol, interval, req.StartTime, req.EndTime)
+	candles, err := s.fetchBacktestCandles(c.Request().Context(), kf, req.Symbol, interval, req.StartTime, req.EndTime)
 	if err != nil {
 		slog.Warn("backtest failed", "strategy", def.ID, "symbol", req.Symbol, "interval", interval, "err", err, "durationMs", time.Since(btStart).Milliseconds())
 		return jsonErr(c, http.StatusBadGateway, err.Error())
@@ -223,31 +246,26 @@ func (s *Server) handleBacktest(c echo.Context) error {
 	if len(candles) == 0 {
 		return jsonErr(c, http.StatusBadRequest, "no kline data in range")
 	}
-	// 回测周期与策略定义周期不一致时以请求周期为准（state 机按根数计持仓与冷却，
-	// 口径在结果 interval 中明示，前端据此展示）。
-	resDef := *def
-	resDef.Timeframe = interval
-	cs2, err := strategyx.Compile(&resDef)
-	if err != nil {
-		return jsonErr(c, http.StatusBadRequest, err.Error())
-	}
 	res := strategyx.RunBacktest(cs2, strings.ToUpper(req.Symbol), candles, strategyx.BacktestOptions{
 		Capital: req.Capital, FeeRate: req.FeeRate, SlippageBps: req.SlippageBps,
 	})
-	slog.Info("backtest done", "strategy", def.ID, "symbol", res.Symbol, "interval", res.Interval, "bars", res.Bars, "trades", len(res.Trades), "durationMs", time.Since(btStart).Milliseconds())
+	if req.IncludeCandles {
+		res.Candles = candles
+	}
+	slog.Info("backtest done", "strategy", def.ID, "symbol", res.Symbol, "interval", res.Interval, "bars", res.Bars, "trades", len(res.Trades), "activations", len(res.Activations), "durationMs", time.Since(btStart).Milliseconds())
 	return c.JSON(http.StatusOK, res)
 }
 
 // fetchBacktestCandles 向历史分页拉取 K 线（endTime 游标），拼成升序完整区间。
-func (s *Server) fetchBacktestCandles(ctx context.Context, symbol, interval string, startSec, endSec int64) ([]model.Candle, error) {
+func (s *Server) fetchBacktestCandles(ctx context.Context, kf KlinesFetcher, symbol, interval string, startSec, endSec int64) ([]model.Candle, error) {
 	endMs := int64(0)
 	if endSec > 0 {
-		endMs = endSec * 1000
+		endMs = endSec*1000 + 999
 	}
 	var pages [][]model.Candle
 	total := 0
 	for {
-		page, err := s.klines.Klines(ctx, symbol, interval, backtestPageLimit, endMs)
+		page, err := kf.Klines(ctx, symbol, interval, backtestPageLimit, endMs)
 		if err != nil {
 			return nil, err
 		}
@@ -263,10 +281,11 @@ func (s *Server) fetchBacktestCandles(ctx context.Context, symbol, interval stri
 		if startSec > 0 && earliest <= startSec {
 			break
 		}
-		endMs = earliest*1000 - 1
-		if endMs <= 0 {
+		nextEndMs := earliest*1000 - 1
+		if nextEndMs <= 0 || (endMs > 0 && nextEndMs >= endMs) {
 			break
 		}
+		endMs = nextEndMs
 	}
 	var out []model.Candle
 	for i := len(pages) - 1; i >= 0; i-- {

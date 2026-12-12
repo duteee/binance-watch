@@ -1,0 +1,72 @@
+{
+  "id": "my-strategy-mxkkgtxv",
+  "name": "MA5-MA20",
+  "version": 4,
+  "enabled": false,
+  "timeframe": "15m",
+  "scope": {
+    "type": "universe"
+  },
+  "entryRules": [
+    {
+      "id": "rule-1",
+      "name": "入场1",
+      "side": "LONG",
+      "priority": 10,
+      "when": {
+        "atom": {
+          "indicator": "ma",
+          "params": {
+            "period": 5
+          },
+          "op": "gt",
+          "value": {
+            "indicator": {
+              "indicator": "ma",
+              "params": {
+                "period": 20
+              }
+            }
+          }
+        }
+      },
+      "cooldownMin": 10
+    },
+    {
+      "id": "rule-2",
+      "name": "新规则",
+      "side": "SHORT",
+      "priority": 0,
+      "when": {
+        "atom": {
+          "indicator": "ma",
+          "params": {
+            "period": 5
+          },
+          "op": "lt",
+          "value": {
+            "indicator": {
+              "indicator": "ma",
+              "params": {
+                "period": 20
+              }
+            }
+          }
+        }
+      },
+      "cooldownMin": 10
+    }
+  ],
+  "exits": {},
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 100
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": true
+  },
+  "filters": {},
+  "createdAt": "2026-12-12T23:26:44.4450634+08:00",
+  "updatedAt": "2026-12-12T23:30:58.4611669+08:00"
+}

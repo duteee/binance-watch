@@ -1,0 +1,142 @@
+{
+  "id": "hotpool-ma-mxk67wy4-copy",
+  "name": "小盘异动双均线反手-5m",
+  "version": 16,
+  "description": "日常横盘票休眠过滤；仅突然拉升/暴跌或高振幅才激活进入活跃目标池，期内按 MA5/MA10 金叉做多、死叉平多反手做空循环。",
+  "enabled": false,
+  "timeframe": "5m",
+  "scope": {
+    "type": "universe"
+  },
+  "activation": {
+    "longWhen": {
+      "all": [
+        {
+          "atom": {
+            "indicator": "ma",
+            "params": {
+              "period": 30
+            },
+            "op": "gt",
+            "value": {
+              "indicator": {
+                "indicator": "ma",
+                "params": {
+                  "period": 20
+                }
+              }
+            }
+          }
+        },
+        {
+          "atom": {
+            "indicator": "volatility",
+            "params": {
+              "window": 10
+            },
+            "op": "gt",
+            "value": {
+              "const": 20
+            }
+          }
+        },
+        {
+          "atom": {
+            "indicator": "changePct",
+            "params": {
+              "window": 3
+            },
+            "op": "gt",
+            "value": {
+              "const": 0
+            }
+          }
+        }
+      ]
+    },
+    "shortWhen": {
+      "all": [
+        {
+          "atom": {
+            "indicator": "ma",
+            "params": {
+              "period": 10
+            },
+            "op": "lt",
+            "value": {
+              "indicator": {
+                "indicator": "ma",
+                "params": {
+                  "period": 20
+                }
+              }
+            }
+          }
+        },
+        {
+          "atom": {
+            "indicator": "volatility",
+            "params": {
+              "window": 10
+            },
+            "op": "gt",
+            "value": {
+              "const": 20
+            }
+          }
+        },
+        {
+          "atom": {
+            "indicator": "changePct",
+            "params": {
+              "window": 3
+            },
+            "op": "lt",
+            "value": {
+              "const": 0
+            }
+          }
+        }
+      ]
+    },
+    "holdBars": 60,
+    "entrySide": "AUTO"
+  },
+  "entryRules": [
+    {
+      "id": "ma-golden-cross",
+      "name": "MA5上穿MA10做多",
+      "side": "LONG",
+      "priority": 10,
+      "whenExpr": "crossUp(maS(10), maS(20))"
+    },
+    {
+      "id": "ma-death-cross",
+      "name": "MA5下穿MA10做空",
+      "side": "SHORT",
+      "priority": 10,
+      "whenExpr": "crossDown(maS(10), maS(20))"
+    }
+  ],
+  "exits": {
+    "takeProfit": {
+      "mode": "percent",
+      "value": 100
+    },
+    "stopLoss": {
+      "mode": "percent",
+      "value": 50
+    }
+  },
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 100
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": true
+  },
+  "filters": {},
+  "createdAt": "2026-12-12T18:10:19.295821+08:00",
+  "updatedAt": "2026-12-12T20:30:47.9546823+08:00"
+}

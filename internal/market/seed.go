@@ -41,20 +41,28 @@ func (f *BinanceFeed) SeedHistory(ctx context.Context, engine *Engine, symbols [
 		go func(sym string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			// 权重预算不足时短暂等待（ctx 可取消），避免即刻被拒后直接放弃该币种。
-			for i := 0; i < 24 && ctx.Err() == nil && !f.wt.Allow(2, true); i++ {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(500 * time.Millisecond):
+			waitWeight := func() bool {
+				for i := 0; i < 24 && ctx.Err() == nil; i++ {
+					if f.wt.Allow(2, true) {
+						return true
+					}
+					select {
+					case <-ctx.Done():
+						return false
+					case <-time.After(500 * time.Millisecond):
+					}
 				}
+				return f.wt.Allow(2, true)
 			}
-			candles, err := f.Klines(ctx, sym, "1m", 65, 0)
+			// 权重预算不足时短暂等待（ctx 可取消），避免即刻被拒后直接放弃该币种。
+			waitWeight()
+			candles, err := f.Klines(ctx, sym, "1m", 500, 0)
 			if err != nil {
 				slog.Debug("seed klines failed", "symbol", sym, "err", err)
 				return
 			}
 			now := time.Now()
+			cutoff := now.Add(-70 * time.Minute)
 			n := 0
 			for _, c := range candles {
 				// Klines 的 TS 是分钟开盘时间；回填点落在分钟末，与实时采样语义一致。
@@ -62,16 +70,19 @@ func (f *BinanceFeed) SeedHistory(ctx context.Context, engine *Engine, symbols [
 				if c.Close <= 0 || ts.After(now) {
 					continue // 未走完的当前分钟不回填，避免未来时间戳点位
 				}
-				engine.SeedPoint(sym, model.Point{TS: ts, Price: c.Close, Vol: c.Vol})
-				n++
+				engine.SeedCandle(sym, c)
+				if !ts.Before(cutoff) {
+					engine.SeedPoint(sym, model.Point{TS: ts, Price: c.Close, Vol: c.Vol})
+					n++
+				}
 			}
 			if n > 0 {
 				seeded.Add(1)
 			}
 			// 长窗口回填：拉最近 1500 根 1m K 线灌入 barRing（分页：1000 + 更早 500）。
-			if needLong && ctx.Err() == nil {
+			if needLong && ctx.Err() == nil && waitWeight() {
 				if page1, err := f.Klines(ctx, sym, "1m", 1000, 0); err == nil {
-					if len(page1) == 1000 {
+					if len(page1) == 1000 && waitWeight() {
 						if page2, err2 := f.Klines(ctx, sym, "1m", 500, page1[0].TS*1000-1); err2 == nil {
 							for _, c := range page2 {
 								engine.SeedCandle(sym, c)

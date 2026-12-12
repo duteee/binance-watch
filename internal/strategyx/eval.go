@@ -65,6 +65,45 @@ func (e *Evaluator) valueAt(name string, params map[string]float64, outIdx, idx 
 	return v, true
 }
 
+// SnapshotMetrics 采集某根 K 线收盘时的常用技术指标快照（供交易复盘与决策留痕记录）。
+func (e *Evaluator) SnapshotMetrics(idx int) map[string]float64 {
+	if idx < 0 || idx >= len(e.Candles) {
+		return nil
+	}
+	out := map[string]float64{
+		"close":  e.Candles[idx].Close,
+		"volume": e.Candles[idx].Vol,
+	}
+	if v, ok := e.valueAt("ma", map[string]float64{"period": 5}, 0, idx); ok {
+		out["ma5"] = v
+	}
+	if v, ok := e.valueAt("ma", map[string]float64{"period": 10}, 0, idx); ok {
+		out["ma10"] = v
+	}
+	if v, ok := e.valueAt("ma", map[string]float64{"period": 20}, 0, idx); ok {
+		out["ma20"] = v
+	}
+	if v, ok := e.valueAt("rsi", map[string]float64{"period": 14}, 0, idx); ok {
+		out["rsi14"] = v
+	}
+	if v, ok := e.valueAt("atr", map[string]float64{"period": 14}, 0, idx); ok {
+		out["atr14"] = v
+	}
+	if v, ok := e.valueAt("changePct", map[string]float64{"window": 1}, 0, idx); ok {
+		out["barChangePct"] = v
+	}
+	if v, ok := e.valueAt("volatility", map[string]float64{"window": 12}, 0, idx); ok {
+		out["barVol12Pct"] = v
+	}
+	if v, ok := e.valueAt("volumeRatio", map[string]float64{"window": 20}, 0, idx); ok {
+		out["barVolRatio20"] = v
+	}
+	for k, v := range e.Extra {
+		out[k] = v
+	}
+	return out
+}
+
 // AtomResult 单原子条件的判定明细（含可读描述），供前端「为什么没进场」调试展示。
 type AtomResult struct {
 	Desc  string  `json:"desc"`

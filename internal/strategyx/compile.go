@@ -13,17 +13,25 @@ import (
 // CompiledStrategy 策略编译产物：参数引用已解析、指标参数已校验、表达式已编译。
 // 回测与实盘共用；并发评估表达式时以 exprMu 串行（函数闭包绑定运行时持有器）。
 type CompiledStrategy struct {
-	Def        *Strategy
-	Entry      []CompiledRule
-	ExitCond   *CompiledCondition
-	ExitExpr   *compiledExpr // onSignalExpr（与 ExitCond 二选一）
-	EntryByIdx map[string]int
+	Def                 *Strategy
+	ActivationCond      *CompiledCondition
+	ActivationExpr      *compiledExpr
+	ActivationLongCond  *CompiledCondition
+	ActivationLongExpr  *compiledExpr
+	ActivationShortCond *CompiledCondition
+	ActivationShortExpr *compiledExpr
+	Entry               []CompiledRule
+	ExitCond            *CompiledCondition
+	ExitExpr            *compiledExpr // onSignalExpr（与 ExitCond 二选一）
+	EntryByIdx          map[string]int
 }
 
 type CompiledRule struct {
-	Rule EntryRule
-	When *CompiledCondition
-	Expr *compiledExpr
+	Rule        EntryRule
+	When        *CompiledCondition
+	Expr        *compiledExpr
+	Confirm     *CompiledCondition
+	ConfirmExpr *compiledExpr
 }
 
 // compiledExpr 表达式程序 + 运行时持有器（函数闭包在求值时经持有器取当前评估器/下标）。
@@ -82,9 +90,6 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 	if !validTimeframe(def.Timeframe) {
 		return nil, fmt.Errorf("timeframe %q unsupported", def.Timeframe)
 	}
-	if len(def.EntryRules) == 0 {
-		return nil, fmt.Errorf("entryRules must not be empty")
-	}
 	if err := validateExits(def.Exits); err != nil {
 		return nil, err
 	}
@@ -93,12 +98,95 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 		if def.Position.Sizing.Mode != "" && def.Position.Sizing.Value <= 0 {
 			return nil, fmt.Errorf("position.sizing.value must be > 0")
 		}
+	case "riskPct":
+		if def.Position.Sizing.Value <= 0 || def.Position.Sizing.Value > 100 {
+			return nil, fmt.Errorf("position.sizing.value for riskPct must be in (0,100]")
+		}
+		if def.Exits.StopLoss == nil || def.Exits.StopLoss.Value <= 0 {
+			return nil, fmt.Errorf("position.sizing.mode=riskPct requires exits.stopLoss")
+		}
 	default:
-		return nil, fmt.Errorf("position.sizing.mode %q unsupported (fixedUsdt|pctEquity)", def.Position.Sizing.Mode)
+		return nil, fmt.Errorf("position.sizing.mode %q unsupported (fixedUsdt|pctEquity|riskPct)", def.Position.Sizing.Mode)
+	}
+	if def.Position.AllowPyramid {
+		return nil, fmt.Errorf("position.allowPyramid is not supported yet (single position per symbol)")
 	}
 
 	cs := &CompiledStrategy{Def: def, EntryByIdx: map[string]int{}}
 	atomBudget := 0
+	// compileCondPair 校验并编译二选一（Condition 条件树 / Expr 表达式），复用在统一与分多空激活分支。
+	compileCondPair := func(cond *Condition, exprStr, path string) (*CompiledCondition, *compiledExpr, error) {
+		if cond != nil && exprStr != "" {
+			return nil, nil, fmt.Errorf("%s: cannot set both condition tree and expression", path)
+		}
+		if cond != nil {
+			cc, err := compileCondition(cond, def.Params, 0, &atomBudget)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", path, err)
+			}
+			return cc, nil, nil
+		}
+		if exprStr != "" {
+			ce, err := compileExprStr(exprStr)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%sExpr: %w", path, err)
+			}
+			return nil, ce, nil
+		}
+		return nil, nil, nil
+	}
+
+	hasActEntry := false
+	if act := def.Activation; act != nil {
+		if act.HoldBars < 1 {
+			return nil, fmt.Errorf("activation.holdBars must be >= 1")
+		}
+		switch act.EntrySide {
+		case "", ActivationEntryNone, ActivationEntryLong, ActivationEntryShort, ActivationEntryAuto:
+		default:
+			return nil, fmt.Errorf("activation.entrySide %q unsupported (NONE|LONG|SHORT|AUTO)", act.EntrySide)
+		}
+		hasUnified := act.When != nil || act.WhenExpr != ""
+		hasLong := act.LongWhen != nil || act.LongWhenExpr != ""
+		hasShort := act.ShortWhen != nil || act.ShortWhenExpr != ""
+		hasSplit := hasLong || hasShort
+		if hasUnified && hasSplit {
+			return nil, fmt.Errorf("activation: cannot combine unified when/whenExpr with longWhen/shortWhen")
+		}
+		if !hasUnified && !hasSplit {
+			return nil, fmt.Errorf("activation must set when/whenExpr or at least one of longWhen/shortWhen")
+		}
+		if hasUnified {
+			cc, ce, err := compileCondPair(act.When, act.WhenExpr, "activation.when")
+			if err != nil {
+				return nil, err
+			}
+			cs.ActivationCond, cs.ActivationExpr = cc, ce
+			hasActEntry = act.EntrySide == ActivationEntryLong || act.EntrySide == ActivationEntryShort || act.EntrySide == ActivationEntryAuto
+		} else {
+			if act.EntrySide == ActivationEntryLong || act.EntrySide == ActivationEntryShort {
+				return nil, fmt.Errorf("activation.entrySide %q cannot force a single side with longWhen/shortWhen (use AUTO or NONE)", act.EntrySide)
+			}
+			if hasLong {
+				cc, ce, err := compileCondPair(act.LongWhen, act.LongWhenExpr, "activation.longWhen")
+				if err != nil {
+					return nil, err
+				}
+				cs.ActivationLongCond, cs.ActivationLongExpr = cc, ce
+			}
+			if hasShort {
+				cc, ce, err := compileCondPair(act.ShortWhen, act.ShortWhenExpr, "activation.shortWhen")
+				if err != nil {
+					return nil, err
+				}
+				cs.ActivationShortCond, cs.ActivationShortExpr = cc, ce
+			}
+			hasActEntry = act.EntrySide != ActivationEntryNone
+		}
+	}
+	if len(def.EntryRules) == 0 && !hasActEntry {
+		return nil, fmt.Errorf("entryRules must not be empty (unless activation immediately opens on entry)")
+	}
 	for i, r := range def.EntryRules {
 		if r.Side != SideLong && r.Side != SideShort {
 			return nil, fmt.Errorf("entryRules[%d].side must be LONG or SHORT", i)
@@ -119,6 +207,30 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 				return nil, fmt.Errorf("entryRules[%d].whenExpr: %w", i, err)
 			}
 			cr.Expr = ce
+		}
+		if r.Confirm != nil && r.ConfirmExpr != "" {
+			return nil, fmt.Errorf("entryRules[%d] must set at most one of confirm / confirmExpr", i)
+		}
+		if r.ConfirmWithinBars < 0 {
+			return nil, fmt.Errorf("entryRules[%d].confirmWithinBars must be >= 0", i)
+		}
+		if r.Confirm != nil || r.ConfirmExpr != "" {
+			if r.ConfirmWithinBars <= 0 {
+				return nil, fmt.Errorf("entryRules[%d].confirmWithinBars must be >= 1 when confirm is set", i)
+			}
+			if r.Confirm != nil {
+				cc, err := compileCondition(r.Confirm, def.Params, 0, &atomBudget)
+				if err != nil {
+					return nil, fmt.Errorf("entryRules[%d].confirm: %w", i, err)
+				}
+				cr.Confirm = cc
+			} else {
+				ce, err := compileExprStr(r.ConfirmExpr)
+				if err != nil {
+					return nil, fmt.Errorf("entryRules[%d].confirmExpr: %w", i, err)
+				}
+				cr.ConfirmExpr = ce
+			}
 		}
 		cs.EntryByIdx[r.ID] = i
 		cs.Entry = append(cs.Entry, cr)
@@ -170,14 +282,9 @@ func validateExits(e ExitRules) error {
 	if e.TimeStop != nil && e.TimeStop.Bars < 0 {
 		return fmt.Errorf("exits.timeStop.bars must be >= 0")
 	}
-	sum := 0.0
 	for i, s := range e.ScaleOut {
 		if s.AtPct <= 0 || s.Fraction <= 0 || s.Fraction > 1 {
 			return fmt.Errorf("exits.scaleOut[%d] requires atPct>0 and 0<fraction<=1", i)
-		}
-		sum += s.Fraction
-		if sum > 1 {
-			return fmt.Errorf("exits.scaleOut fractions sum > 1")
 		}
 	}
 	return nil

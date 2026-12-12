@@ -88,6 +88,7 @@ type Signal struct {
 	Type            SignalType `json:"type"`
 	Side            string     `json:"side"`
 	StrategyID      string     `json:"strategyId,omitempty"`
+	StrategyName    string     `json:"strategyName,omitempty"`
 	StrategyVersion int        `json:"strategyVersion,omitempty"`
 	RuleID          string     `json:"ruleId,omitempty"`
 	Price           float64    `json:"price"`
@@ -95,8 +96,9 @@ type Signal struct {
 	Change1m        float64    `json:"change1mPct"`
 	Change5m        float64    `json:"change5mPct"`
 	VolRatio        float64    `json:"volumeRatio"`
-	SpreadPct       float64    `json:"spreadPct"`
-	TS              time.Time  `json:"ts"`
+	SpreadPct       float64            `json:"spreadPct"`
+	Metrics         map[string]float64 `json:"metrics,omitempty"`
+	TS              time.Time          `json:"ts"`
 }
 
 type Order struct {
@@ -119,8 +121,9 @@ type Order struct {
 type Position struct {
 	Symbol          string    `json:"symbol"`
 	Side            string    `json:"side"`
-	StrategyID      string    `json:"strategyId,omitempty"`
-	StrategyVersion int       `json:"strategyVersion,omitempty"`
+	StrategyID      string             `json:"strategyId,omitempty"`
+	StrategyName    string             `json:"strategyName,omitempty"`
+	StrategyVersion int                `json:"strategyVersion,omitempty"`
 	RuleID          string    `json:"ruleId,omitempty"`
 	Qty             float64   `json:"qty"`
 	EntryPrice      float64   `json:"entryPrice"`
@@ -129,10 +132,13 @@ type Position struct {
 	LowestPrice     float64   `json:"lowestPrice"`
 	TPPrice         float64   `json:"takeProfitPrice"`
 	SLPrice         float64   `json:"stopLossPrice"`
+	TickSize        float64   `json:"tickSize,omitempty"` // 交易所价格步长，供挂止盈止损单与重启恢复规整精度
 	UnrealizedPct   float64   `json:"unrealizedPnlPct"`
 	UnrealizedPnL   float64   `json:"unrealizedPnlUsdt"`
-	SignalType      string    `json:"signalType,omitempty"`
-	EntryTS         time.Time `json:"entryTs"`
+	SignalType      string             `json:"signalType,omitempty"`
+	EntryReason     string             `json:"entryReason,omitempty"`
+	EntryMetrics    map[string]float64 `json:"entryMetrics,omitempty"`
+	EntryTS         time.Time          `json:"entryTs"`
 }
 
 type Status struct {
@@ -147,10 +153,99 @@ type Status struct {
 	EquityUSDT     float64   `json:"equityUsdt"`
 	DailyPnL       float64   `json:"dailyPnlUsdt"`
 	DailyLossLimit float64   `json:"dailyLossLimitUsdt"`
-	OpenPositions  int       `json:"openPositions"`
-	Monitored      int       `json:"monitoredSymbols"`
+	OpenPositions    int       `json:"openPositions"`
+	ActiveStrategies int       `json:"activeStrategies"`
+	Monitored        int       `json:"monitoredSymbols"`
 	Universe       string    `json:"universe"`
 	ExecMode       string    `json:"execMode"`
 	ConfigVersion  int       `json:"configVersion"`
 	TS             time.Time `json:"ts"`
+}
+
+// FeeRecord 单个持仓尚未结算的开仓手续费记录（分批平仓按数量比例分摊）。
+type FeeRecord struct {
+	Amount float64 `json:"amount"`
+	Qty    float64 `json:"qty"`
+}
+
+// ExchangePosition 交易所 REST 对账返回的真实持仓（合约持仓或现货非零余额）。
+type ExchangePosition struct {
+	Symbol     string  `json:"symbol"`
+	Side       string  `json:"side"` // LONG | SHORT | SPOT
+	Qty        float64 `json:"qty"`
+	EntryPrice float64 `json:"entryPrice"`
+}
+
+// RuntimeState 交易运行态快照（持仓、账本余额/当日盈亏、熔断开关），用于进程重启后恢复风控与持仓管辖。
+type RuntimeState struct {
+	Cash          float64              `json:"cash"`
+	RealizedToday float64              `json:"realizedToday"`
+	RealizedDay   string               `json:"realizedDay"`
+	Halted        bool                 `json:"halted"`
+	Fees          map[string]FeeRecord `json:"fees,omitempty"`
+	Positions     []Position           `json:"positions,omitempty"`
+	UpdatedAt     time.Time            `json:"updatedAt"`
+}
+
+// ActiveTarget 策略活跃目标池中的单条标的投影（满足异动激活 / 观察待确认 / 持仓中）。
+type ActiveTarget struct {
+	StrategyID       string    `json:"strategyId"`
+	StrategyName     string    `json:"strategyName"`
+	Timeframe        string    `json:"timeframe"`
+	Symbol           string    `json:"symbol"`
+	Phase            string    `json:"phase"` // ACTIVE | ARMED | IN_POSITION
+	ActivatedAt      time.Time `json:"activatedAt"`
+	ExpiresAt        time.Time `json:"expiresAt"`
+	RemainBars       int       `json:"remainBars"`
+	TriggerPrice     float64   `json:"triggerPrice"`
+	CurrentPrice     float64   `json:"currentPrice"`
+	ChangeFromActPct float64   `json:"changeFromActPct"`
+	PositionSide     string    `json:"positionSide,omitempty"`
+	PositionPnLPct   float64   `json:"positionPnlPct,omitempty"`
+	Reason           string    `json:"reason,omitempty"`
+}
+
+// TradeRecord 已平仓复盘台账：完整关联一次开仓→平仓闭环（MFE/MAE、净盈亏、持仓时长与指标上下文）。
+type TradeRecord struct {
+	ID              int64              `json:"id"`
+	Symbol          string             `json:"symbol"`
+	Side            string             `json:"side"` // LONG | SHORT
+	StrategyID      string             `json:"strategyId,omitempty"`
+	StrategyName    string             `json:"strategyName,omitempty"`
+	StrategyVersion int                `json:"strategyVersion,omitempty"`
+	RuleID          string             `json:"ruleId,omitempty"`
+	Qty             float64            `json:"qty"`
+	EntryPrice      float64            `json:"entryPrice"`
+	ExitPrice       float64            `json:"exitPrice"`
+	EntryTS         time.Time          `json:"entryTs"`
+	ExitTS          time.Time          `json:"exitTs"`
+	HoldSec         int64              `json:"holdSec"`
+	GrossPnL        float64            `json:"grossPnlUsdt"`
+	Fees            float64            `json:"feesUsdt"`
+	NetPnL          float64            `json:"netPnlUsdt"`
+	PnLPct          float64            `json:"pnlPct"`
+	MfePct          float64            `json:"mfePct"`
+	MaePct          float64            `json:"maePct"`
+	EntryReason     string             `json:"entryReason,omitempty"`
+	ExitReason      string             `json:"exitReason,omitempty"`
+	Mode            string             `json:"mode"`
+	EntryMetrics    map[string]float64 `json:"entryMetrics,omitempty"`
+	ExitMetrics     map[string]float64 `json:"exitMetrics,omitempty"`
+}
+
+// AuditEvent 全链路决策留痕事件（激活/观察/入场/风控拒单/反手/分批/退出/对账），供事后逐笔复盘。
+type AuditEvent struct {
+	ID         int64              `json:"id"`
+	TS         time.Time          `json:"ts"`
+	Kind       string             `json:"kind"` // ACTIVATED|ARMED|ENTRY_FILLED|ENTRY_REJECTED|REVERSE|SCALE_OUT|EXIT_FILLED|EXIT_FAILED|RECONCILE|HALT
+	Symbol     string             `json:"symbol"`
+	Side       string             `json:"side,omitempty"`
+	StrategyID string             `json:"strategyId,omitempty"`
+	RuleID     string             `json:"ruleId,omitempty"`
+	Price      float64            `json:"price,omitempty"`
+	Qty        float64            `json:"qty,omitempty"`
+	PnL        float64            `json:"pnlUsdt,omitempty"`
+	Reason     string             `json:"reason"`
+	Detail     string             `json:"detail,omitempty"`
+	Metrics    map[string]float64 `json:"metrics,omitempty"`
 }

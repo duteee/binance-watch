@@ -21,7 +21,8 @@ type Strategy struct {
 	Enabled     bool               `json:"enabled"` // 是否参与实盘信号扫描（策略级开关）
 	Timeframe   string             `json:"timeframe"`
 	Scope       Scope              `json:"scope"`
-	Params      map[string]float64 `json:"params,omitempty"` // 命名参数池（供 "$name" 引用）
+	Activation  *ActivationConfig  `json:"activation,omitempty"` // 动态异动激活（Hot Pool）：命中后维持 HoldBars 根 K 线活跃期
+	Params      map[string]float64 `json:"params,omitempty"`     // 命名参数池（供 "$name" 引用）
 	EntryRules  []EntryRule        `json:"entryRules"`
 	Exits       ExitRules          `json:"exits"`
 	Position    PositionConfig     `json:"position"`
@@ -30,22 +31,43 @@ type Strategy struct {
 	UpdatedAt   time.Time          `json:"updatedAt,omitempty"`
 }
 
+// ActivationConfig 动态异动激活（Hot Pool）：
+// 默认横盘币种休眠不评估普通入场/反手；只有满足激活条件时进入活跃目标池并保持 HoldBars 根，
+// 有效期内允许策略规则自由执行与多空反手，超时且无持仓后自动移出活跃池。
+// 支持两种配置模式：
+//   - 统一条件：When / WhenExpr，配合 EntrySide = ""|"NONE" | "LONG" | "SHORT" | "AUTO"
+//   - 分多空独立条件：LongWhen / LongWhenExpr 与 ShortWhen / ShortWhenExpr（与 When 互斥），
+//     EntrySide != "NONE" 时命中开多条件当场开多、命中开空条件当场开空（设为 "NONE" 则仅分条件入池）
+type ActivationConfig struct {
+	When          *Condition `json:"when,omitempty"`
+	WhenExpr      string     `json:"whenExpr,omitempty"`
+	LongWhen      *Condition `json:"longWhen,omitempty"`
+	LongWhenExpr  string     `json:"longWhenExpr,omitempty"`
+	ShortWhen     *Condition `json:"shortWhen,omitempty"`
+	ShortWhenExpr string     `json:"shortWhenExpr,omitempty"`
+	HoldBars      int        `json:"holdBars"`
+	EntrySide     string     `json:"entrySide,omitempty"`
+}
+
 // Scope 策略作用域：universe=监控池全量扫描；symbol=仅指定币种（图表回测/单币盯盘）。
 type Scope struct {
 	Type    string   `json:"type"` // universe | symbol
 	Symbols []string `json:"symbols,omitempty"`
 }
 
-// EntryRule 一条入场规则：方向 + 条件（条件树或表达式，二选一）+ 冷却。
+// EntryRule 一条入场规则：方向 + 条件（条件树或表达式，二选一）+ 可选二次确认（ARMED 观察窗口）+ 冷却。
 type EntryRule struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name"`
-	Side        string     `json:"side"` // LONG | SHORT
-	Priority    int        `json:"priority"`
-	When        *Condition `json:"when,omitempty"` // 条件树
-	WhenExpr    string     `json:"whenExpr,omitempty"`
-	CooldownMin int        `json:"cooldownMin,omitempty"`
-	Note        string     `json:"note,omitempty"`
+	ID                string     `json:"id"`
+	Name              string     `json:"name"`
+	Side              string     `json:"side"` // LONG | SHORT
+	Priority          int        `json:"priority"`
+	When              *Condition `json:"when,omitempty"` // 条件树（或作为两阶段入场的 Setup 触发条件）
+	WhenExpr          string     `json:"whenExpr,omitempty"`
+	Confirm           *Condition `json:"confirm,omitempty"`           // 可选二次确认条件（配置后先进入 ARMED 观察期）
+	ConfirmExpr       string     `json:"confirmExpr,omitempty"`       // 可选二次确认表达式
+	ConfirmWithinBars int        `json:"confirmWithinBars,omitempty"` // 观察窗口长度（K线根数，含触发后等待的最多根数）
+	CooldownMin       int        `json:"cooldownMin,omitempty"`
+	Note              string     `json:"note,omitempty"`
 }
 
 // ExitRules 退出规则集（结构化而非散规则）：任一触发即离场，实际判定顺序见 Engine.Step。
@@ -86,7 +108,7 @@ type PositionConfig struct {
 }
 
 type Sizing struct {
-	Mode  string  `json:"mode"` // fixedUsdt | pctEquity
+	Mode  string  `json:"mode"` // fixedUsdt | pctEquity | riskPct
 	Value float64 `json:"value"`
 }
 
@@ -175,9 +197,19 @@ const (
 	SideShort = "SHORT"
 )
 
+// 入池立即开仓模式与内部 RuleID 常量。
+const (
+	ActivationEntryNone  = "NONE"
+	ActivationEntryLong  = "LONG"
+	ActivationEntryShort = "SHORT"
+	ActivationEntryAuto  = "AUTO"
+	ActivationRuleID     = "activation-entry"
+)
+
 // Reasons（退出/事件原因码，前端按此着色与展示）。
 const (
 	ReasonSignal     = "signal"
+	ReasonActivation = "activation"
 	ReasonTakeProfit = "takeProfit"
 	ReasonStopLoss   = "stopLoss"
 	ReasonTrailing   = "trailing"

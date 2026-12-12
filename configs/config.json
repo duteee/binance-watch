@@ -13,7 +13,7 @@
     "wsCompression": true
   },
   "strategy": {
-    "enabled": true,
+    "enabled": false,
     "priceChange1mPct": 3,
     "priceDrop5mPct": 4,
     "volumeSurgeRatio": 5,
@@ -22,7 +22,7 @@
     "cooldownMin": 10
   },
   "risk": {
-    "capitalUsdt": 100000,
+    "capitalUsdt": 100,
     "maxOrderUsdt": 2000,
     "maxOpenPositions": 5,
     "dailyLossLimitUsdt": 3000,
@@ -52,7 +52,12 @@
       900,
       86400
     ],
-    "volatilityWindowSec": 3600,
+    "volatilityWindowSec": 86400,
+    "volumeSurgeWindowMin": 60,
+    "alertChange1mPct": 3,
+    "alertDrop5mPct": 4,
+    "alertVolumeRatio": 5,
+    "alertSpreadPct": 1.5,
     "showChange24h": false
   },
   "feedModeEffective": "binance",

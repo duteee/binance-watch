@@ -1,4 +1,7 @@
-import type { AppConfig, BacktestResult, Candle, IndicatorMeta, LogEntry, Order, Position, Signal, Snapshot, Status, StrategyDef } from "./types";
+import type {
+  ActiveTarget, AppConfig, AuditEvent, BacktestResult, Candle, IndicatorMeta,
+  LogEntry, Order, Position, Signal, Snapshot, Status, StrategyDef, TradeRecord,
+} from "./types";
 import { clientLog } from "./logger";
 
 const httpLogAt = new Map<string, number>();
@@ -35,8 +38,6 @@ export const api = {
   config: () => req<AppConfig>("/api/config"),
   putConfig: (cfg: AppConfig) =>
     req<AppConfig>("/api/config", { method: "PUT", body: JSON.stringify(cfg) }),
-  toggleStrategy: (enabled: boolean) =>
-    req<AppConfig>("/api/strategy/toggle", { method: "POST", body: JSON.stringify({ enabled }) }),
   killswitch: (halted: boolean) =>
     req<Status>("/api/killswitch", { method: "POST", body: JSON.stringify({ halted }) }),
   // endTimeMs>0 时仅返回开盘时间 <= endTime 的 K 线（供图表向历史翻页）。
@@ -59,6 +60,9 @@ export const api = {
     req<Order>("/api/orders/manual", { method: "POST", body: JSON.stringify({ symbol, side, usdt }) }),
   orders: (limit = 100) => req<Order[]>("/api/orders?limit=" + limit),
   signals: (limit = 100) => req<Signal[]>("/api/signals?limit=" + limit),
+  trades: (limit = 200) => req<TradeRecord[]>("/api/trades?limit=" + limit),
+  audit: (limit = 300) => req<AuditEvent[]>("/api/audit?limit=" + limit),
+  activeTargets: () => req<ActiveTarget[]>("/api/strategies/active"),
   // 系统日志快照回填（抽屉打开时调用；实时增量走 WS "log" 事件）
   logs: (limit = 500) => req<LogEntry[]>("/api/logs?limit=" + limit),
   // 策略库
@@ -80,6 +84,7 @@ export const api = {
   backtest: (body: {
     strategyId?: string; strategy?: StrategyDef; symbol: string; interval?: string;
     startTime?: number; endTime?: number; capital?: number; feeRate?: number; slippageBps?: number;
+    includeCandles?: boolean;
   }) => req<BacktestResult>("/api/backtests", { method: "POST", body: JSON.stringify(body) })
 };
 

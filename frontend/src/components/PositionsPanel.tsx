@@ -98,14 +98,20 @@ export default function PositionsPanel({ embedded = false }: { embedded?: boolea
                       <span className="block text-[10px]">{fmtUsdt(p.unrealizedPnlUsdt)}</span>
                     </td>
                     <td className="px-2 py-1.5 text-right tabular-nums text-muted whitespace-nowrap">
-                      <span className="text-up/90">{fmtPriceTick(p.takeProfitPrice, tickOf(p.symbol))}</span>
-                      {" / "}
-                      <span className="text-down/90">{fmtPriceTick(p.stopLossPrice, tickOf(p.symbol))}</span>
-                      <span className="block text-[10px]">
-                        <span className="text-up/80">需 {fmtPct(distTo(p.currentPrice, p.takeProfitPrice))}</span>
-                        {" · "}
-                        <span className="text-down/80">需 {fmtPct(distTo(p.currentPrice, p.stopLossPrice))}</span>
-                      </span>
+                      {p.takeProfitPrice > 0 || p.stopLossPrice > 0 ? (
+                        <>
+                          <span className="text-up/90">{p.takeProfitPrice > 0 ? fmtPriceTick(p.takeProfitPrice, tickOf(p.symbol)) : "-"}</span>
+                          {" / "}
+                          <span className="text-down/90">{p.stopLossPrice > 0 ? fmtPriceTick(p.stopLossPrice, tickOf(p.symbol)) : "-"}</span>
+                          <span className="block text-[10px]">
+                            <span className="text-up/80">{p.takeProfitPrice > 0 ? "需 " + fmtPct(distTo(p.currentPrice, p.takeProfitPrice)) : "-"}</span>
+                            {" · "}
+                            <span className="text-down/80">{p.stopLossPrice > 0 ? "需 " + fmtPct(distTo(p.currentPrice, p.stopLossPrice)) : "-"}</span>
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-[10px] text-faint">策略规则控制</span>
+                      )}
                     </td>
                     <td className="px-2 py-1.5 text-right tabular-nums text-muted">{holdText(p.entryTs, now)}</td>
                     <td className="px-2 py-1.5 text-right">

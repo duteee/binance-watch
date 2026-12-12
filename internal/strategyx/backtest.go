@@ -1,6 +1,7 @@
 package strategyx
 
 import (
+	"fmt"
 	"math"
 
 	"binance-trader/internal/model"
@@ -14,31 +15,49 @@ type BacktestOptions struct {
 }
 
 type Trade struct {
-	Side        string  `json:"side"`
-	RuleID      string  `json:"ruleId,omitempty"`
-	EntryTime   int64   `json:"entryTime"`
-	EntryIndex  int     `json:"entryIndex"`
-	EntryPrice  float64 `json:"entryPrice"`
-	ExitTime    int64   `json:"exitTime"`
-	ExitIndex   int     `json:"exitIndex"`
-	ExitPrice   float64 `json:"exitPrice"`
-	Qty         float64 `json:"qty"`
-	EntryReason string  `json:"entryReason"`
-	ExitReason  string  `json:"exitReason"`
-	PnL         float64 `json:"pnlUsdt"`
-	PnLPct      float64 `json:"pnlPct"`
-	Fees        float64 `json:"feesUsdt"`
-	BarsHeld    int     `json:"barsHeld"`
+	Side          string  `json:"side"`
+	RuleID        string  `json:"ruleId,omitempty"`
+	RuleName      string  `json:"ruleName,omitempty"`
+	EntryTime     int64   `json:"entryTime"`
+	EntryIndex    int     `json:"entryIndex"`
+	EntryPrice    float64 `json:"entryPrice"`
+	ExitTime      int64   `json:"exitTime"`
+	ExitIndex     int     `json:"exitIndex"`
+	ExitPrice     float64 `json:"exitPrice"`
+	Qty           float64 `json:"qty"`
+	EntryNotional float64 `json:"entryNotionalUsdt"`
+	EntryReason   string  `json:"entryReason"`
+	EntryDetail   string  `json:"entryDetail,omitempty"`
+	ExitReason    string  `json:"exitReason"`
+	ExitDetail    string  `json:"exitDetail,omitempty"`
+	PnL           float64 `json:"pnlUsdt"`
+	PnLPct        float64 `json:"pnlPct"`
+	Fees          float64 `json:"feesUsdt"`
+	BarsHeld      int     `json:"barsHeld"`
 }
 
 // Marker 图表交易标记（前端据此构建 lightweight-charts markers）。
+// reverseLong/reverseShort 由同根反手（exit+entry）合并产生，避免同一 K 线上叠出双 B / 双 S。
 type Marker struct {
 	Time   int64   `json:"time"`
 	Index  int     `json:"index"`
-	Kind   string  `json:"kind"` // entryLong|entryShort|exitLong|exitShort|scaleOut
+	Kind   string  `json:"kind"` // entryLong|entryShort|exitLong|exitShort|reverseLong|reverseShort|scaleOut|activated|armed
+	Side   string  `json:"side,omitempty"`
 	Price  float64 `json:"price"`
 	Reason string  `json:"reason"`
 	PnLPct float64 `json:"pnlPct,omitempty"`
+}
+
+// ActivationRecord 回测期间标的触发「动态异动入池」的区间摘要。
+type ActivationRecord struct {
+	Time         int64   `json:"time"`
+	Index        int     `json:"index"`
+	Price        float64 `json:"price"`
+	EndTime      int64   `json:"endTime,omitempty"`
+	EndIndex     int     `json:"endIndex,omitempty"`
+	HoldBars     int     `json:"holdBars"`
+	TradesDuring int     `json:"tradesDuring"`
+	Reason       string  `json:"reason"`
 }
 
 type EquityPoint struct {
@@ -73,9 +92,11 @@ type BacktestResult struct {
 	InitialCapital float64       `json:"initialCapital"`
 	FinalEquity    float64       `json:"finalEquity"`
 	OpenAtEnd      bool          `json:"openAtEnd"`
-	Trades         []Trade       `json:"trades"`
-	Markers        []Marker      `json:"markers"`
-	EquityCurve    []EquityPoint `json:"equityCurve"`
+	Trades         []Trade            `json:"trades"`
+	Markers        []Marker           `json:"markers"`
+	Activations    []ActivationRecord `json:"activations"`
+	Candles        []model.Candle     `json:"candles,omitempty"`
+	EquityCurve    []EquityPoint      `json:"equityCurve"`
 	Metrics        Metrics       `json:"metrics"`
 }
 
@@ -99,7 +120,7 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 	res := &BacktestResult{
 		StrategyID: cs.Def.ID, Symbol: symbol, Interval: cs.Def.Timeframe,
 		Bars: len(candles), InitialCapital: capital,
-		Trades: []Trade{}, Markers: []Marker{}, EquityCurve: []EquityPoint{},
+		Trades: []Trade{}, Markers: []Marker{}, Activations: []ActivationRecord{}, EquityCurve: []EquityPoint{},
 	}
 	if len(candles) > 0 {
 		res.StartTime = candles[0].TS
@@ -111,8 +132,10 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 	st := NewState(symbol)
 	cash := capital
 	var posQty, entryFeeTotal, entryQtyTotal float64
+	var curRuleName, curEntryDetail string
 	var pending []Event
 	inPosBars := 0
+	activeRecIdx := -1
 
 	equityAt := func(i int) float64 {
 		if st.Position == nil || posQty <= 0 {
@@ -120,7 +143,11 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 		}
 		closePx := candles[i].Close
 		if st.Position.Side == SideShort {
-			return cash + posQty*st.Position.EntryPrice + posQty*(st.Position.EntryPrice-closePx)
+			remOpenFee := 0.0
+			if entryQtyTotal > 0 {
+				remOpenFee = entryFeeTotal * (posQty / entryQtyTotal)
+			}
+			return cash + posQty*st.Position.EntryPrice + posQty*(st.Position.EntryPrice-closePx) - remOpenFee
 		}
 		return cash + posQty*closePx
 	}
@@ -131,7 +158,7 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 		return px * (1 - slip)
 	}
 
-	closeLeg := func(fillFx float64, exitIdx int, reason string, frac float64) {
+	closeLeg := func(fillFx float64, exitIdx int, reason, exitDetail string, frac float64) {
 		pos := st.Position
 		legQty := posQty * frac
 		if legQty <= 0 || entryQtyTotal <= 0 {
@@ -153,12 +180,25 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 		} else {
 			cash += legQty*fillFx - closeFee
 		}
+		entryReason := ReasonSignal
+		if pos.RuleID == ActivationRuleID {
+			entryReason = ReasonActivation
+		}
+		entryDetail := curEntryDetail
+		if entryDetail == "" {
+			entryDetail = ExitReasonLabel(entryReason, pos.Side)
+		}
+		if exitDetail == "" {
+			exitDetail = ExitReasonLabel(reason, pos.Side)
+		}
 		notional := legQty * entryPx
 		res.Trades = append(res.Trades, Trade{
-			Side: pos.Side, RuleID: pos.RuleID,
+			Side: pos.Side, RuleID: pos.RuleID, RuleName: curRuleName,
 			EntryTime: pos.EntryTime, EntryIndex: pos.EntryIdx, EntryPrice: entryPx,
 			ExitTime: candles[exitIdx].TS, ExitIndex: exitIdx, ExitPrice: fillFx,
-			Qty: legQty, EntryReason: ReasonSignal, ExitReason: reason,
+			Qty: legQty, EntryNotional: notional,
+			EntryReason: entryReason, EntryDetail: entryDetail,
+			ExitReason: reason, ExitDetail: exitDetail,
 			PnL: pnl, PnLPct: pctOf(pnl, notional), Fees: openFeeLeg + closeFee,
 			BarsHeld: exitIdx - pos.EntryIdx,
 		})
@@ -178,6 +218,7 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 
 	for i := range candles {
 		// 1) 落实上根信号：以本根开盘价成交（含滑点）。
+		revExitMarkerIdx := -1
 		for _, e := range pending {
 			openPx := candles[i].Open
 			switch e.Kind {
@@ -186,7 +227,13 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 					continue
 				}
 				eq := cash
-				notional := sizingNotional(cs.Def.Position.Sizing, eq)
+				notional := SizingNotional(cs.Def, ev, e.Index, eq, openPx)
+				if notional > eq {
+					notional = eq
+				}
+				if e.Side == SideLong && feeRate > 0 && notional*(1+feeRate) > cash {
+					notional = cash / (1 + feeRate)
+				}
 				if notional <= 0 || openPx <= 0 {
 					continue
 				}
@@ -200,31 +247,56 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 					cash -= notional + fee
 				}
 				posQty, entryFeeTotal, entryQtyTotal = qty, fee, qty
-				st.ConfirmEntry(e.Side, e.RuleID, i, candles[i].TS, fx)
-				mkKind := "entryLong"
-				if e.Side == SideShort {
-					mkKind = "entryShort"
+				curRuleName = e.RuleName
+				if curRuleName == "" {
+					curRuleName = e.RuleID
 				}
-				res.Markers = append(res.Markers, Marker{Time: candles[i].TS, Index: i, Kind: mkKind, Price: fx, Reason: e.Reason})
+				curEntryDetail = e.Detail
+				st.ConfirmEntry(e.Side, e.RuleID, i, candles[i].TS, fx)
+				if activeRecIdx >= 0 && activeRecIdx < len(res.Activations) {
+					res.Activations[activeRecIdx].TradesDuring++
+				}
+				if revExitMarkerIdx >= 0 && revExitMarkerIdx < len(res.Markers) {
+					revKind := "reverseLong"
+					if e.Side == SideShort {
+						revKind = "reverseShort"
+					}
+					res.Markers[revExitMarkerIdx].Kind = revKind
+					res.Markers[revExitMarkerIdx].Side = e.Side
+					res.Markers[revExitMarkerIdx].Price = fx
+					res.Markers[revExitMarkerIdx].Reason = ReasonReverse
+				} else {
+					mkKind := "entryLong"
+					if e.Side == SideShort {
+						mkKind = "entryShort"
+					}
+					res.Markers = append(res.Markers, Marker{Time: candles[i].TS, Index: i, Kind: mkKind, Side: e.Side, Price: fx, Reason: e.Reason})
+				}
 			case "exit":
 				if st.Position == nil {
 					continue
 				}
 				adverseUp := st.Position.Side == SideShort
 				fx := fillPrice(openPx, adverseUp)
-				closeLeg(fx, i, e.Reason, 1)
+				beforeLen := len(res.Markers)
+				closeLeg(fx, i, e.Reason, e.Detail, 1)
+				if e.Reason == ReasonReverse && len(res.Markers) > beforeLen {
+					revExitMarkerIdx = len(res.Markers) - 1
+				}
 				st.ConfirmExit()
 				posQty, entryFeeTotal, entryQtyTotal = 0, 0, 0
+				curRuleName, curEntryDetail = "", ""
 			case "scaleOut":
 				if st.Position == nil || e.Fraction <= 0 {
 					continue
 				}
 				adverseUp := st.Position.Side == SideShort
 				fx := fillPrice(openPx, adverseUp)
-				closeLeg(fx, i, ReasonScaleOut, e.Fraction)
+				closeLeg(fx, i, ReasonScaleOut, e.Detail, e.Fraction)
 				if posQty <= 1e-12 {
 					st.ConfirmExit()
 					posQty, entryFeeTotal, entryQtyTotal = 0, 0, 0
+					curRuleName, curEntryDetail = "", ""
 				}
 			}
 		}
@@ -232,7 +304,37 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 
 		// 2) 已收盘 bar 判定（最后一根不判定：无次根可成交）。
 		if i < len(candles)-1 {
+			prevActIdx := st.ActivatedIdx
+			prevArmed := st.Armed
 			pending = eng.Step(st, ev, i)
+			if cs.Def.Activation != nil {
+				if st.ActivatedIdx == i && st.ActivatedIdx != prevActIdx {
+					actReason := fmt.Sprintf("异动入池（保持%d根）", cs.Def.Activation.HoldBars)
+					res.Markers = append(res.Markers, Marker{
+						Time: candles[i].TS, Index: i, Kind: "activated",
+						Price: candles[i].Close, Reason: actReason,
+					})
+					res.Activations = append(res.Activations, ActivationRecord{
+						Time: candles[i].TS, Index: i, Price: candles[i].Close,
+						EndTime: candles[i].TS, EndIndex: i,
+						HoldBars: cs.Def.Activation.HoldBars, Reason: actReason,
+					})
+					activeRecIdx = len(res.Activations) - 1
+				}
+				if activeRecIdx >= 0 && st.ActiveUntilIdx >= i {
+					res.Activations[activeRecIdx].EndIndex = i
+					res.Activations[activeRecIdx].EndTime = candles[i].TS
+				}
+				if activeRecIdx >= 0 && i > st.ActiveUntilIdx {
+					activeRecIdx = -1
+				}
+			}
+			if st.Armed != nil && st.Armed.ArmedIdx == i && (prevArmed == nil || prevArmed.ArmedIdx != i) {
+				res.Markers = append(res.Markers, Marker{
+					Time: candles[i].TS, Index: i, Kind: "armed", Side: st.Armed.Side,
+					Price: candles[i].Close, Reason: fmt.Sprintf("前置触发(%s) · 观察期", st.Armed.Side),
+				})
+			}
 		}
 		if st.Position != nil {
 			inPosBars++
@@ -244,7 +346,7 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 	if st.Position != nil && len(candles) > 0 {
 		last := len(candles) - 1
 		res.OpenAtEnd = true
-		closeLeg(candles[last].Close, last, ReasonEndOfData, 1)
+		closeLeg(candles[last].Close, last, ReasonEndOfData, fmt.Sprintf("回测区间结束按末根收盘价强制平%s", SideZh(st.Position.Side)), 1)
 		st.ConfirmExit()
 	}
 	res.FinalEquity = cash
@@ -255,21 +357,43 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 	return res
 }
 
-func sizingNotional(s Sizing, equity float64) float64 {
+// SizingNotional 统一仓位定容计算（回测与实盘共用）：
+//   - fixedUsdt: 固定名义金额
+//   - pctEquity: 按账户权益百分比
+//   - riskPct:   以损定仓（单笔最大亏损 = 权益 × riskPct%，按固定%或 ATR(14) 止损距离反推名义金额）
+func SizingNotional(def *Strategy, ev *Evaluator, idx int, equity, price float64) float64 {
+	if def == nil || equity <= 0 {
+		return 0
+	}
+	s := def.Position.Sizing
 	switch s.Mode {
 	case "pctEquity":
-		n := equity * s.Value / 100
-		if n > equity {
-			return equity
+		return equity * s.Value / 100
+	case "riskPct":
+		if def.Exits.StopLoss == nil || def.Exits.StopLoss.Value <= 0 || s.Value <= 0 {
+			return 0
 		}
-		return n
+		var stopPct float64
+		if def.Exits.StopLoss.Mode == "atr" {
+			if ev == nil || price <= 0 {
+				return 0
+			}
+			atr, ok := ev.valueAt("atr", map[string]float64{"period": 14}, 0, idx)
+			if !ok || atr <= 0 {
+				return 0
+			}
+			stopPct = (def.Exits.StopLoss.Value * atr / price) * 100
+		} else {
+			stopPct = def.Exits.StopLoss.Value
+		}
+		if stopPct <= 0 {
+			return 0
+		}
+		return equity * (s.Value / 100) / (stopPct / 100)
 	default: // fixedUsdt（缺省）
 		v := s.Value
 		if v <= 0 {
 			v = equity
-		}
-		if v > equity {
-			return equity
 		}
 		return v
 	}

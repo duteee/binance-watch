@@ -140,3 +140,39 @@ func TestNonPoolTickIgnoredAfterUniverseSet(t *testing.T) {
 		t.Fatal("out-of-pool symbol must not create series points")
 	}
 }
+
+func TestCandlesPrefersBarRingOver70MinSeries(t *testing.T) {
+	e := NewEngine()
+	e.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", BaseAsset: "BTC", QuoteAsset: "USDT", Status: "TRADING"}})
+	base := time.Now().Add(-200 * time.Minute).Truncate(time.Minute)
+	for i := 0; i < 200; i++ {
+		px := 50000 + float64(i)
+		e.SeedCandle("BTCUSDT", model.Candle{
+			TS: base.Add(time.Duration(i) * time.Minute).Unix(),
+			Open: px, High: px, Low: px, Close: px, Vol: 5,
+		})
+	}
+	candles := e.Candles("BTCUSDT", 200)
+	if len(candles) != 200 {
+		t.Fatalf("want 200 1m candles from barRing, got %d", len(candles))
+	}
+}
+
+func TestSetUniverseCleansStaleSymbolState(t *testing.T) {
+	e := NewEngine()
+	e.SetUniverse([]model.SymbolMeta{
+		{Symbol: "KEEPUSDT", Status: "TRADING"},
+		{Symbol: "DROPUSDT", Status: "TRADING"},
+	})
+	e.OnTick(model.Tick{Symbol: "DROPUSDT", Price: 10, Bid: 9.9, Ask: 10.1, TS: time.Now()})
+	e.MarkTriggered("DROPUSDT", "急涨", time.Now().Add(time.Minute))
+
+	e.SetUniverse([]model.SymbolMeta{{Symbol: "KEEPUSDT", Status: "TRADING"}})
+	bid, ask := e.BidAsk("DROPUSDT")
+	if bid != 0 || ask != 0 {
+		t.Fatalf("expected DROPUSDT bid/ask cleared, got %v/%v", bid, ask)
+	}
+	if inCd, _ := e.InCooldown("DROPUSDT", time.Now()); inCd {
+		t.Fatal("expected DROPUSDT cooldown cleared")
+	}
+}

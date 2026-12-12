@@ -1,13 +1,14 @@
 import type { HTMLAttributes } from "react";
 import { cn } from "../../lib/utils";
 
-type Tone = "up" | "down" | "warn" | "info" | "muted";
+type Tone = "up" | "down" | "warn" | "info" | "accent" | "muted";
 
 const tones: Record<Tone, string> = {
   up: "bg-up/10 text-up border-up/30",
   down: "bg-down/10 text-down border-down/30",
   warn: "bg-warn/10 text-warn border-warn/35",
   info: "bg-info/10 text-info-soft border-info/30",
+  accent: "bg-accent/15 text-accent border-accent/40",
   muted: "bg-white/[0.04] text-muted border-line"
 };
 

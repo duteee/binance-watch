@@ -12,6 +12,8 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"binance-trader/internal/config"
+	"binance-trader/internal/model"
+	"binance-trader/internal/store"
 )
 
 // 本文件均为 Echo 处理函数：只做参数绑定与响应组装，业务调用收敛到 MarketReader/TradeManager 接口。
@@ -25,7 +27,7 @@ func (s *Server) handleStatus(c echo.Context) error {
 
 func (s *Server) handleSymbols(c echo.Context) error {
 	cfg := s.cfg.Get()
-	snaps := s.engine.Snapshots(time.Now(), cfg.Strategy.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.mgr.HasPositionMap())
+	snaps := s.engine.Snapshots(time.Now(), cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.mgr.HasPositionMap())
 	return c.JSON(http.StatusOK, snaps)
 }
 
@@ -61,6 +63,9 @@ func (s *Server) handlePutConfig(c echo.Context) error {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	slog.Info("config hot-updated", "version", s.cfg.Version())
+	if cur.Execution.Mode != updated.Execution.Mode && s.OnExecutionSwitch != nil {
+		s.OnExecutionSwitch()
+	}
 	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	s.hub.BroadcastEvent("config", updated)
 	if s.OnUniverseRefresh != nil {
@@ -70,28 +75,13 @@ func (s *Server) handlePutConfig(c echo.Context) error {
 	return c.JSON(http.StatusOK, updated)
 }
 
-func (s *Server) handleStrategyToggle(c echo.Context) error {
-	var body struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := c.Bind(&body); err != nil {
-		return jsonErr(c, http.StatusBadRequest, err.Error())
-	}
-	cur := s.cfg.Get()
-	cur.Strategy.Enabled = body.Enabled
-	updated, err := s.cfg.Update(cur)
-	if err != nil {
-		return jsonErr(c, http.StatusBadRequest, err.Error())
-	}
-	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
-	return c.JSON(http.StatusOK, updated)
-}
-
 func (s *Server) handleKillswitch(c echo.Context) error {
 	var body struct {
 		Halted bool `json:"halted"`
 	}
-	_ = c.Bind(&body)
+	if err := c.Bind(&body); err != nil {
+		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
+	}
 	s.mgr.SetHalted(body.Halted, "前端手动操作")
 	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	return c.JSON(http.StatusOK, s.Status(c.Request().Context()))
@@ -106,7 +96,11 @@ func (s *Server) handleClosePosition(c echo.Context) error {
 	var body struct {
 		Reason string `json:"reason"`
 	}
-	_ = c.Bind(&body)
+	if c.Request().ContentLength > 0 {
+		if err := c.Bind(&body); err != nil {
+			return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
+		}
+	}
 	reason := body.Reason
 	if reason == "" {
 		reason = "手动平仓"
@@ -152,6 +146,24 @@ func (s *Server) handleSignals(c echo.Context) error {
 	return c.JSON(http.StatusOK, s.store.LoadRecentSignals(queryLimit(c, 100)))
 }
 
+func (s *Server) handleTrades(c echo.Context) error {
+	if as, ok := s.store.(store.AuditStore); ok {
+		return c.JSON(http.StatusOK, as.LoadRecentTrades(queryLimit(c, 200)))
+	}
+	return c.JSON(http.StatusOK, []model.TradeRecord{})
+}
+
+func (s *Server) handleAudit(c echo.Context) error {
+	if as, ok := s.store.(store.AuditStore); ok {
+		return c.JSON(http.StatusOK, as.LoadRecentAudits(queryLimit(c, 300)))
+	}
+	return c.JSON(http.StatusOK, []model.AuditEvent{})
+}
+
+func (s *Server) handleActiveTargets(c echo.Context) error {
+	return c.JSON(http.StatusOK, s.currentActiveTargets())
+}
+
 func queryLimit(c echo.Context, def int) int {
 	if v := c.QueryParam("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
@@ -182,9 +194,10 @@ func (s *Server) handleWS(c echo.Context) error {
 	defer s.hub.Unregister(client)
 	// 立即向新连接下发一次全量快照（旧实现误用 BroadcastEvent 广播全场，每次新连接都扰动所有客户端）。
 	client.sendEvent("snapshot", map[string]any{
-		"symbols": s.engine.Snapshots(time.Now(), s.cfg.Get().Strategy.VolumeSurgeWindowMin, s.cfg.Get().ScannerWindows(), s.cfg.Get().VolatilityWindow(), s.mgr.HasPositionMap()),
+		"symbols": s.engine.Snapshots(time.Now(), s.cfg.Get().Scanner.VolumeSurgeWindowMin, s.cfg.Get().ScannerWindows(), s.cfg.Get().VolatilityWindow(), s.mgr.HasPositionMap()),
 		"status":  s.Status(c.Request().Context()),
 	})
+	client.sendEvent("activeTargets", s.currentActiveTargets())
 	for {
 		if _, _, err := wsConn.ReadMessage(); err != nil {
 			return nil
@@ -209,7 +222,8 @@ func (s *Server) handleSwitchUniverse(c echo.Context) error {
 }
 
 func (s *Server) handleKlines(c echo.Context) error {
-	if s.klines == nil {
+	kf := s.currentKlines()
+	if kf == nil {
 		return jsonErr(c, http.StatusServiceUnavailable, "行情源未就绪")
 	}
 	sym := c.Param("symbol")
@@ -232,7 +246,7 @@ func (s *Server) handleKlines(c echo.Context) error {
 			endTimeMs = n
 		}
 	}
-	candles, err := s.klines.Klines(c.Request().Context(), sym, interval, limit, endTimeMs)
+	candles, err := kf.Klines(c.Request().Context(), sym, interval, limit, endTimeMs)
 	if err != nil {
 		return jsonErr(c, http.StatusBadGateway, err.Error())
 	}

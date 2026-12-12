@@ -23,12 +23,28 @@ type Store interface {
 	Close() error
 }
 
+// StateStore 可选运行态快照持久化接口（FileStore 实现；重启恢复持仓、当日盈亏与熔断状态）。
+type StateStore interface {
+	LoadState() (*model.RuntimeState, error)
+	SaveState(st model.RuntimeState) error
+}
+
+// AuditStore 可选复盘留痕持久化接口（FileStore 实现；持久化已平仓台账 trades.jsonl 与全链路决策审计 audit.jsonl）。
+type AuditStore interface {
+	AppendTrade(tr model.TradeRecord) error
+	AppendAudit(ev model.AuditEvent) error
+	LoadRecentTrades(limit int) []model.TradeRecord
+	LoadRecentAudits(limit int) []model.AuditEvent
+}
+
 type FileStore struct {
 	mu      sync.Mutex
 	dir     string
 	files   map[string]*os.File
 	orders  []model.Order
 	signals []model.Signal
+	trades  []model.TradeRecord
+	audits  []model.AuditEvent
 }
 
 func NewFileStore(dir string) (*FileStore, error) {
@@ -36,7 +52,7 @@ func NewFileStore(dir string) (*FileStore, error) {
 		return nil, err
 	}
 	fs := &FileStore{dir: dir, files: map[string]*os.File{}}
-	for _, name := range []string{"orders", "signals", "events"} {
+	for _, name := range []string{"orders", "signals", "events", "trades", "audit"} {
 		f, err := os.OpenFile(filepath.Join(dir, name+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			return nil, err
@@ -72,11 +88,29 @@ func (fs *FileStore) loadInitial() {
 			fs.signals = append(fs.signals, s)
 		}
 	})
+	read("trades", func(b []byte) {
+		var tr model.TradeRecord
+		if json.Unmarshal(b, &tr) == nil {
+			fs.trades = append(fs.trades, tr)
+		}
+	})
+	read("audit", func(b []byte) {
+		var ev model.AuditEvent
+		if json.Unmarshal(b, &ev) == nil {
+			fs.audits = append(fs.audits, ev)
+		}
+	})
 	if len(fs.orders) > 500 {
 		fs.orders = fs.orders[len(fs.orders)-500:]
 	}
 	if len(fs.signals) > 500 {
 		fs.signals = fs.signals[len(fs.signals)-500:]
+	}
+	if len(fs.trades) > 500 {
+		fs.trades = fs.trades[len(fs.trades)-500:]
+	}
+	if len(fs.audits) > 1000 {
+		fs.audits = fs.audits[len(fs.audits)-1000:]
 	}
 }
 
@@ -161,13 +195,51 @@ func (fs *FileStore) LoadRecentOrders(limit int) []model.Order {
 func (fs *FileStore) LoadRecentSignals(limit int) []model.Signal {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	if limit <= 0 || limit > len(fs.signals) {
-		limit = len(fs.signals)
+	return reversedSlice(fs.signals, limit)
+}
+
+func (fs *FileStore) AppendTrade(tr model.TradeRecord) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.trades = trimAppend(fs.trades, tr)
+	if err := fs.appendLocked("trades", tr); err != nil {
+		slog.Error("store append trade failed", "tradeId", tr.ID, "symbol", tr.Symbol, "err", err)
+		return err
 	}
-	out := make([]model.Signal, limit)
-	src := fs.signals[len(fs.signals)-limit:]
-	for i, s := range src {
-		out[limit-1-i] = s
+	return nil
+}
+
+func (fs *FileStore) AppendAudit(ev model.AuditEvent) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.audits = trimAppend(fs.audits, ev)
+	if err := fs.appendLocked("audit", ev); err != nil {
+		slog.Error("store append audit failed", "auditId", ev.ID, "kind", ev.Kind, "err", err)
+		return err
+	}
+	return nil
+}
+
+func (fs *FileStore) LoadRecentTrades(limit int) []model.TradeRecord {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return reversedSlice(fs.trades, limit)
+}
+
+func (fs *FileStore) LoadRecentAudits(limit int) []model.AuditEvent {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return reversedSlice(fs.audits, limit)
+}
+
+func reversedSlice[T any](src []T, limit int) []T {
+	if limit <= 0 || limit > len(src) {
+		limit = len(src)
+	}
+	out := make([]T, limit)
+	tail := src[len(src)-limit:]
+	for i, v := range tail {
+		out[limit-1-i] = v
 	}
 	return out
 }
@@ -179,4 +251,37 @@ func (fs *FileStore) Close() error {
 		_ = f.Close()
 	}
 	return nil
+}
+
+func (fs *FileStore) statePath() string { return filepath.Join(fs.dir, "state.json") }
+
+func (fs *FileStore) LoadState() (*model.RuntimeState, error) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	b, err := os.ReadFile(fs.statePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var st model.RuntimeState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func (fs *FileStore) SaveState(st model.RuntimeState) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := fs.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, fs.statePath())
 }

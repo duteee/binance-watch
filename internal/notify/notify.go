@@ -50,7 +50,7 @@ func (n *Notifier) SendAsync(title, text string) {
 }
 
 func (n *Notifier) Send(title, text string) {
-	msg := title + "`B`n" + text
+	msg := title + "\n" + text
 	tgToken := os.Getenv("TELEGRAM_BOT_TOKEN")
 	tgChat := os.Getenv("TELEGRAM_CHAT_ID")
 	if tgToken != "" && tgChat != "" {

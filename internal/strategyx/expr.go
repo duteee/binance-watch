@@ -20,9 +20,18 @@ type exprHolder struct {
 	idx int
 }
 
+func defaultExprEnv() map[string]any {
+	return map[string]any{
+		"idx": 0, "i": 0,
+		"open": 0.0, "high": 0.0, "low": 0.0, "close": 0.0, "volume": 0.0,
+		"prevClose": 0.0,
+		"spreadPct": 0.0, "quoteVolume24h": 0.0, "change24hPct": 0.0,
+	}
+}
+
 func compileExprStr(src string) (*compiledExpr, error) {
 	h := &exprHolder{}
-	opts := append([]expr.Option{expr.AllowUndefinedVariables()}, h.options()...)
+	opts := append([]expr.Option{expr.Env(defaultExprEnv())}, h.options()...)
 	prog, err := expr.Compile(src, opts...)
 	if err != nil {
 		return nil, err
@@ -43,6 +52,7 @@ func (ce *compiledExpr) eval(ev *Evaluator, idx int) (bool, error) {
 		"idx": idx, "i": idx,
 		"open": c.Open, "high": c.High, "low": c.Low, "close": c.Close, "volume": c.Vol,
 		"prevClose": c.Open,
+		"spreadPct": math.NaN(), "quoteVolume24h": math.NaN(), "change24hPct": math.NaN(),
 	}
 	if idx > 0 {
 		env["prevClose"] = ev.Candles[idx-1].Close
@@ -159,7 +169,7 @@ func (h *exprHolder) options() []expr.Option {
 		{"volatility", "volatility", []string{"window"}, 0},
 		{"volumeRatio", "volumeRatio", []string{"window"}, 0},
 	}
-	opts := make([]expr.Option, 0, len(specs)*2+3)
+	opts := make([]expr.Option, 0, len(specs)*2+9)
 	for _, sp := range specs {
 		seriesFn := h.seriesFunc(sp.indicator, sp.params, sp.outIdx)
 		opts = append(opts,
@@ -167,6 +177,7 @@ func (h *exprHolder) options() []expr.Option {
 			expr.Function(sp.name+"S", seriesFn),
 		)
 	}
+	volSeries := h.seriesFunc("volume", nil, 0)
 	volMASeries := func(args ...any) (any, error) {
 		period := 20
 		if len(args) > 0 {
@@ -188,10 +199,31 @@ func (h *exprHolder) options() []expr.Option {
 		}
 		return smaSeries(ser[0], period), nil
 	}
+	nestedSeries := func(fn func([]float64, int) []float64) func(...any) (any, error) {
+		return func(args ...any) (any, error) {
+			if len(args) != 2 {
+				return nil, fmt.Errorf("smaOn/emaOn expect (series, period)")
+			}
+			ser, ok := args[0].([]float64)
+			if !ok {
+				return nil, fmt.Errorf("first arg must be series ([]float64), got %T", args[0])
+			}
+			p, err := toFloat(args[1])
+			if err != nil || int(p) < 1 {
+				return nil, fmt.Errorf("period must be >= 1")
+			}
+			return fn(ser, int(p)), nil
+		}
+	}
 	opts = append(opts,
 		expr.Function("sma", h.scalarOf(h.seriesFunc("ma", []string{"period"}, 0))),
+		expr.Function("volumeS", volSeries),
 		expr.Function("volMA", h.scalarOf(volMASeries)),
 		expr.Function("volMAS", volMASeries),
+		expr.Function("smaOn", h.scalarOf(nestedSeries(smaSeries))),
+		expr.Function("smaOnS", nestedSeries(smaSeries)),
+		expr.Function("emaOn", h.scalarOf(nestedSeries(emaSeries))),
+		expr.Function("emaOnS", nestedSeries(emaSeries)),
 		expr.Function("crossUp", cross(true)),
 		expr.Function("crossDown", cross(false)),
 	)
