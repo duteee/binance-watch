@@ -80,6 +80,23 @@ python binance_qlib/maintain.py --output qlib_90d --cache raw --update --daily-a
 
 在安装了 `pyqlib` 的环境中，将 `provider_uri` 指向含 `calendars/`、`instruments/` 和 `features/` 的数据集目录。
 
+```text
+<provider_uri>/
+├── calendars/1min.txt                 UTC 分钟日历
+├── instruments/all.txt                交易对及有效时间范围
+├── features/<小写交易对>/
+│   ├── open.1min.bin
+│   ├── high.1min.bin
+│   ├── low.1min.bin
+│   ├── close.1min.bin
+│   ├── volume.1min.bin
+│   ├── amount.1min.bin
+│   └── vwap.1min.bin
+├── report.json                        数据集报告
+├── gaps.csv                           缺口明细
+└── audit.json                         完整性检查后生成
+```
+
 ```python
 import qlib
 from qlib.data import D

@@ -50,6 +50,115 @@ go run ./cmd/review
 | [internal/store](internal/store) · [internal/notify](internal/notify) | JSONL 持久化、可选 Redis 快照和消息通知 |
 | [binance_qlib](binance_qlib/README.md) | 跨平台桌面工具和 Python 命令行 |
 
+### 文件树
+
+```text
+binance-trader/
+├── Makefile                            构建、启动和测试
+├── README.md                           项目说明
+├── .env.example                        环境变量模板
+├── .gitignore                          本地配置、数据和构建产物的忽略规则
+├── .gitattributes                      文本换行和二进制文件规则
+├── go.mod                              Go 模块与依赖
+├── go.sum                              Go 依赖校验值
+├── cmd/
+│   ├── server/main.go                  后端服务入口
+│   └── review/main.go                  离线审阅入口
+├── internal/
+│   ├── model/model.go                  行情、信号与状态等共享类型
+│   ├── config/config.go                配置加载、校验与持久化
+│   ├── config/config_test.go           默认配置与热更新测试
+│   ├── config/market_proxy.go          公开行情代理配置
+│   ├── market/engine.go                行情滑动窗口与分钟 K 线聚合
+│   ├── market/engine_test.go           窗口指标测试
+│   ├── market/binance.go               公开行情 REST 接口与请求权重
+│   ├── market/binance_ws.go            行情 WebSocket 订阅与重连
+│   ├── market/seed.go                  启动和刷新时的历史行情回填
+│   ├── market/universe.go              监控池过滤规则
+│   ├── market/universe_test.go         过滤规则与名单优先级测试
+│   ├── strategyx/engine.go             策略引擎
+│   ├── strategyx/strategyx_test.go     策略模块测试
+│   ├── account/                        账户状态与记录
+│   ├── execution/broker.go             执行接口
+│   ├── execution/ledger.go             账本
+│   ├── execution/ledger_test.go        账本测试
+│   ├── execution/manager.go            执行状态管理
+│   ├── hedge/                          存量配对账本与离线演练
+│   ├── venue/                          交易所接口适配
+│   ├── api/api.go                      HTTP 路由与中间件
+│   ├── api/handlers.go                 请求处理
+│   ├── api/status.go                   服务状态汇总
+│   ├── api/hub.go                      WebSocket 连接与事件广播
+│   ├── api/logcapture.go               服务日志采集
+│   ├── api/util.go                     响应与超时处理
+│   ├── store/store.go                  存储接口与 JSONL 文件
+│   ├── store/redis.go                  Redis 快照发布
+│   ├── notify/notify.go                消息通知
+│   └── util/                           通用工具
+├── configs/
+│   ├── config.json                     后端运行配置
+│   └── strategies/                     策略配置文件
+├── api/openapi.yaml                    HTTP API 定义
+├── deployments/docker-compose.yml      PostgreSQL 与 Redis 服务
+├── migrations/schema.sql               数据库表结构
+├── docs/
+│   ├── ARCHITECTURE.md                 系统架构与并发约定
+│   ├── LAYOUT.md                       前端布局
+│   ├── RISK_REMODEL.md                 风控与审阅说明
+│   └── PAIRS_OPERATIONS.md             存量配对说明
+├── scripts/                            审阅版打包与界面检查
+├── frontend/
+│   ├── index.html                      前端页面入口
+│   ├── package.json                    前端依赖与脚本
+│   ├── package-lock.json               依赖版本锁定
+│   ├── vite.config.ts                  开发服务器及 API 和 WebSocket 转发
+│   ├── tsconfig.json                   TypeScript 编译选项
+│   └── src/
+│       ├── main.tsx                    React 应用入口
+│       ├── App.tsx                     页面布局与数据连接
+│       ├── index.css                   全局样式
+│       ├── lib/
+│       │   ├── types.ts                前后端共享的数据类型定义
+│       │   ├── api.ts                  HTTP 客户端
+│       │   ├── ws.ts                   WebSocket 客户端
+│       │   ├── store.ts                应用状态
+│       │   ├── layoutStore.ts          工作区布局与持久化
+│       │   ├── logStore.ts             日志缓冲区
+│       │   ├── logger.ts               前端日志采集
+│       │   └── utils.ts                样式工具
+│       └── components/
+│           ├── Header.tsx              顶部状态栏
+│           ├── Footer.tsx              底部状态栏
+│           ├── ScannerTable.tsx        行情雷达表格
+│           ├── ChartPanel.tsx          K 线与成交量图表
+│           ├── WatchlistPanel.tsx      自选列表
+│           ├── PositionsPanel.tsx      持仓面板
+│           ├── LogsPanel.tsx           业务日志面板
+│           ├── SystemLogDrawer.tsx     系统日志抽屉
+│           ├── StrategyDrawer.tsx      设置抽屉
+│           ├── StrategyLib.tsx         策略库
+│           ├── RiskDesk.tsx            风控中心
+│           ├── DockWorkspace.tsx       可停靠工作区
+│           ├── LayoutToolbar.tsx       布局工具栏
+│           └── ui/                     基础界面组件
+├── binance_qlib/
+│   ├── README.md                       数据助手使用说明
+│   ├── 启动数据助手.cmd                Windows 启动器
+│   ├── 启动数据助手.sh                 Linux 启动器
+│   ├── 启动数据助手.command            macOS 启动器
+│   ├── desktop.py                      Tk 桌面窗口
+│   ├── ui_jobs.py                      界面设置与后台任务
+│   ├── ui_platform.py                  系统字体与文件管理器适配
+│   ├── download.py                     下载与离线转换入口
+│   ├── maintain.py                     完整性检查、增量和定时更新
+│   ├── public_data.py                  公开行情与归档缓存
+│   ├── transfers.py                    下载线程池、代理与重试
+│   ├── quality.py                      分钟覆盖率与缺口报告
+│   └── qlib_bin.py                     Qlib 二进制文件读写
+├── data/                               本地运行数据，不入库
+└── bin/                                构建产物，不入库
+```
+
 ## 使用边界
 
 - 凭据只从环境变量读取。请勿将本地开发服务暴露到公网。
