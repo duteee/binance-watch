@@ -133,6 +133,8 @@ type StrategyConfig struct {
 }
 
 type RiskConfig struct {
+	MaxGrossPct        float64 `json:"maxGrossPct,omitempty"`
+	MaxDrawdownPct     float64 `json:"maxDrawdownPct,omitempty"`
 	CapitalUSDT        float64 `json:"capitalUsdt"`
 	MaxOrderUSDT       float64 `json:"maxOrderUsdt"`
 	MaxOpenPositions   int     `json:"maxOpenPositions"`
@@ -274,13 +276,19 @@ func (m *Manager) Get() Config {
 func (m *Manager) Version() int { m.mu.RLock(); defer m.mu.RUnlock(); return m.version }
 
 // persistLocked 把当前配置整文件回写（须持写锁调用；Update/SetUniverseRuntime 共用，原两处重复）。
-func (m *Manager) persistLocked() {
+func (m *Manager) persistLocked() error {
 	if m.path == "" {
-		return
+		return nil
 	}
-	if b, err := json.MarshalIndent(m.cfg, "", "  "); err == nil {
-		_ = os.WriteFile(m.path, b, 0o644)
+	b, err := json.MarshalIndent(m.cfg, "", "  ")
+	if err != nil {
+		return err
 	}
+	tmp := m.path + ".tmp"
+	if err = os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.path)
 }
 
 // Update 合并可热更新字段（风控/池过滤/扫描器/执行模式）；服务器地址与 Binance 段
@@ -301,9 +309,13 @@ func (m *Manager) Update(patch Config) (Config, error) {
 	if err := next.Validate(); err != nil {
 		return m.cfg, err
 	}
+	prev := m.cfg
 	m.cfg = next
+	if err := m.persistLocked(); err != nil {
+		m.cfg = prev
+		return prev, err
+	}
 	m.version++
-	m.persistLocked()
 	return m.cfg, nil
 }
 
@@ -350,12 +362,16 @@ func (m *Manager) SetUniverseRuntime(u string) error {
 	apiBase, wsBase := UniverseBases(u)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	prev := m.cfg
 	m.cfg.Market.Universe = u
 	m.cfg.Binance.APIBase = apiBase
 	m.cfg.Binance.WSBase = wsBase
 	m.cfg.UniverseType = u
+	if err := m.persistLocked(); err != nil {
+		m.cfg = prev
+		return err
+	}
 	m.version++
-	m.persistLocked()
 	return nil
 }
 
@@ -371,6 +387,9 @@ func (c Config) Validate() error {
 	}
 	if c.Risk.DailyLossLimitUSDT < 0 || c.Risk.DailyLossLimitPct < 0 || c.Risk.MaxSpreadPct < 0 || c.Risk.TakeProfitPct < 0 || c.Risk.StopLossPct < 0 || c.Risk.TrailingStopPct < 0 {
 		return fmt.Errorf("risk thresholds must be >= 0")
+	}
+	if c.Risk.MaxGrossPct < 0 || c.Risk.MaxGrossPct > 100 || c.Risk.MaxDrawdownPct < 0 || c.Risk.MaxDrawdownPct > 100 {
+		return fmt.Errorf("组合敞口和回撤上限须在 0 到 100 之间")
 	}
 	if c.Risk.DailyLossLimitPct > 100 {
 		return fmt.Errorf("dailyLossLimitPct must be <= 100")
@@ -388,6 +407,9 @@ func (c Config) Validate() error {
 	}
 	if c.Execution.OrderType != "" && c.Execution.OrderType != "MARKET" && c.Execution.OrderType != "LIMIT_IOC" {
 		return fmt.Errorf("unsupported execution.orderType %q (MARKET|LIMIT_IOC)", c.Execution.OrderType)
+	}
+	if c.Execution.OrderType == "LIMIT_IOC" && c.Execution.MaxSlippageBps <= 0 {
+		return fmt.Errorf("LIMIT_IOC 必须指定正的滑点基点")
 	}
 	if c.Execution.MaxSlippageBps < 0 || c.Execution.MaxSlippageBps > 1000 {
 		return fmt.Errorf("execution.maxSlippageBps must be in [0,1000]")
@@ -414,3 +436,13 @@ func (c Config) Validate() error {
 }
 
 func (s StrategyConfig) Cooldown() time.Duration { return time.Duration(s.CooldownMin) * time.Minute }
+
+// NewOffline avoids production configuration files and environment overrides.
+func NewOffline() *Manager {
+	c := Default()
+	c.Market.Feed = "offline"
+	c.Market.Universe = "futures"
+	c.Execution.Mode = "off"
+	c.Binance.LiveTrading = false
+	return &Manager{cfg: c}
+}

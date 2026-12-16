@@ -64,12 +64,13 @@ type Snapshot struct {
 }
 
 type Candle struct {
-	TS    int64   `json:"ts"`
-	Open  float64 `json:"open"`
-	High  float64 `json:"high"`
-	Low   float64 `json:"low"`
-	Close float64 `json:"close"`
-	Vol   float64 `json:"volume"`
+	QuoteVolume float64 `json:"quoteVolume,omitempty"`
+	TS          int64   `json:"ts"`
+	Open        float64 `json:"open"`
+	High        float64 `json:"high"`
+	Low         float64 `json:"low"`
+	Close       float64 `json:"close"`
+	Vol         float64 `json:"volume"`
 }
 
 type SignalType string
@@ -83,58 +84,66 @@ const (
 )
 
 type Signal struct {
-	ID              int64      `json:"id"`
-	Symbol          string     `json:"symbol"`
-	Type            SignalType `json:"type"`
-	Side            string     `json:"side"`
-	StrategyID      string     `json:"strategyId,omitempty"`
-	StrategyName    string     `json:"strategyName,omitempty"`
-	StrategyVersion int        `json:"strategyVersion,omitempty"`
-	RuleID          string     `json:"ruleId,omitempty"`
-	Price           float64    `json:"price"`
-	Reason          string     `json:"reason"`
-	Change1m        float64    `json:"change1mPct"`
-	Change5m        float64    `json:"change5mPct"`
-	VolRatio        float64    `json:"volumeRatio"`
+	Universe        string             `json:"universe,omitempty"`
+	ExitPolicy      []byte             `json:"exitPolicy,omitempty"`
+	ID              int64              `json:"id"`
+	Symbol          string             `json:"symbol"`
+	Type            SignalType         `json:"type"`
+	Side            string             `json:"side"`
+	StrategyID      string             `json:"strategyId,omitempty"`
+	StrategyName    string             `json:"strategyName,omitempty"`
+	StrategyVersion int                `json:"strategyVersion,omitempty"`
+	RuleID          string             `json:"ruleId,omitempty"`
+	Price           float64            `json:"price"`
+	Reason          string             `json:"reason"`
+	Change1m        float64            `json:"change1mPct"`
+	Change5m        float64            `json:"change5mPct"`
+	VolRatio        float64            `json:"volumeRatio"`
 	SpreadPct       float64            `json:"spreadPct"`
 	Metrics         map[string]float64 `json:"metrics,omitempty"`
 	TS              time.Time          `json:"ts"`
 }
 
 type Order struct {
-	ID        int64     `json:"id"`
-	Symbol    string    `json:"symbol"`
-	Side      string    `json:"side"`
-	Type      string    `json:"type"`
-	Qty       float64   `json:"qty"`
-	Price     float64   `json:"price"`
-	FilledQty float64   `json:"filledQty"`
-	FilledPx  float64   `json:"filledPrice"`
-	Status    string    `json:"status"`
-	Mode      string    `json:"mode"`
-	Reason    string    `json:"reason,omitempty"`
-	Err       string    `json:"error,omitempty"`
-	TS        time.Time `json:"ts"`
-	UpdateTS  time.Time `json:"updateTs"`
+	ClientID   string    `json:"clientOrderId,omitempty"`
+	ExchangeID int64     `json:"exchangeOrderId,omitempty"`
+	ID         int64     `json:"id"`
+	Symbol     string    `json:"symbol"`
+	Side       string    `json:"side"`
+	Type       string    `json:"type"`
+	Qty        float64   `json:"qty"`
+	Price      float64   `json:"price"`
+	FilledQty  float64   `json:"filledQty"`
+	FilledPx   float64   `json:"filledPrice"`
+	Status     string    `json:"status"`
+	Mode       string    `json:"mode"`
+	Reason     string    `json:"reason,omitempty"`
+	Err        string    `json:"error,omitempty"`
+	TS         time.Time `json:"ts"`
+	UpdateTS   time.Time `json:"updateTs"`
 }
 
 type Position struct {
-	Symbol          string    `json:"symbol"`
-	Side            string    `json:"side"`
+	Universe        string             `json:"universe,omitempty"`
+	Protection      string             `json:"protection,omitempty"`
+	EntryClientID   string             `json:"entryClientId,omitempty"`
+	ExitPolicy      []byte             `json:"exitPolicy,omitempty"`
+	Symbol          string             `json:"symbol"`
+	Side            string             `json:"side"`
 	StrategyID      string             `json:"strategyId,omitempty"`
 	StrategyName    string             `json:"strategyName,omitempty"`
 	StrategyVersion int                `json:"strategyVersion,omitempty"`
-	RuleID          string    `json:"ruleId,omitempty"`
-	Qty             float64   `json:"qty"`
-	EntryPrice      float64   `json:"entryPrice"`
-	CurrentPrice    float64   `json:"currentPrice"`
-	HighestPrice    float64   `json:"highestPrice"`
-	LowestPrice     float64   `json:"lowestPrice"`
-	TPPrice         float64   `json:"takeProfitPrice"`
-	SLPrice         float64   `json:"stopLossPrice"`
-	TickSize        float64   `json:"tickSize,omitempty"` // 交易所价格步长，供挂止盈止损单与重启恢复规整精度
-	UnrealizedPct   float64   `json:"unrealizedPnlPct"`
-	UnrealizedPnL   float64   `json:"unrealizedPnlUsdt"`
+	RuleID          string             `json:"ruleId,omitempty"`
+	Qty             float64            `json:"qty"`
+	EntryPrice      float64            `json:"entryPrice"`
+	CurrentPrice    float64            `json:"currentPrice"`
+	HighestPrice    float64            `json:"highestPrice"`
+	LowestPrice     float64            `json:"lowestPrice"`
+	TPPrice         float64            `json:"takeProfitPrice"`
+	SLPrice         float64            `json:"stopLossPrice"`
+	TickSize        float64            `json:"tickSize,omitempty"` // 交易所价格步长，供挂止盈止损单与重启恢复规整精度
+	UnrealizedPct   float64            `json:"unrealizedPnlPct"`
+	UnrealizedPnL   float64            `json:"unrealizedPnlUsdt"`
 	SignalType      string             `json:"signalType,omitempty"`
 	EntryReason     string             `json:"entryReason,omitempty"`
 	EntryMetrics    map[string]float64 `json:"entryMetrics,omitempty"`
@@ -142,24 +151,26 @@ type Position struct {
 }
 
 type Status struct {
-	Running        bool      `json:"running"`
-	Halted         bool      `json:"halted"`
-	FeedMode       string    `json:"feedMode"`
-	FeedStatus     string    `json:"feedStatus"`
-	LastTickAgeMs  int64     `json:"lastTickAgeMs"`
-	WeightPerMin   int       `json:"weightPerMin"`
-	WeightLimit    int       `json:"weightLimitPerMin"`
-	BalanceUSDT    float64   `json:"balanceUsdt"`
-	EquityUSDT     float64   `json:"equityUsdt"`
-	DailyPnL       float64   `json:"dailyPnlUsdt"`
-	DailyLossLimit float64   `json:"dailyLossLimitUsdt"`
+	PairMode         string    `json:"pairMode,omitempty"`
+	BalanceSource    string    `json:"balanceSource"`
+	Running          bool      `json:"running"`
+	Halted           bool      `json:"halted"`
+	FeedMode         string    `json:"feedMode"`
+	FeedStatus       string    `json:"feedStatus"`
+	LastTickAgeMs    int64     `json:"lastTickAgeMs"`
+	WeightPerMin     int       `json:"weightPerMin"`
+	WeightLimit      int       `json:"weightLimitPerMin"`
+	BalanceUSDT      float64   `json:"balanceUsdt"`
+	EquityUSDT       float64   `json:"equityUsdt"`
+	DailyPnL         float64   `json:"dailyPnlUsdt"`
+	DailyLossLimit   float64   `json:"dailyLossLimitUsdt"`
 	OpenPositions    int       `json:"openPositions"`
 	ActiveStrategies int       `json:"activeStrategies"`
 	Monitored        int       `json:"monitoredSymbols"`
-	Universe       string    `json:"universe"`
-	ExecMode       string    `json:"execMode"`
-	ConfigVersion  int       `json:"configVersion"`
-	TS             time.Time `json:"ts"`
+	Universe         string    `json:"universe"`
+	ExecMode         string    `json:"execMode"`
+	ConfigVersion    int       `json:"configVersion"`
+	TS               time.Time `json:"ts"`
 }
 
 // FeeRecord 单个持仓尚未结算的开仓手续费记录（分批平仓按数量比例分摊）。
@@ -177,7 +188,33 @@ type ExchangePosition struct {
 }
 
 // RuntimeState 交易运行态快照（持仓、账本余额/当日盈亏、熔断开关），用于进程重启后恢复风控与持仓管辖。
+// OrderIntent is persisted before submission and held until terminal settlement.
+type OrderIntent struct {
+	ClientID  string    `json:"clientOrderId"`
+	Symbol    string    `json:"symbol"`
+	Side      string    `json:"side"`
+	Universe  string    `json:"universe"`
+	Mode      string    `json:"mode"`
+	Kind      string    `json:"kind"`
+	Qty       float64   `json:"qty"`
+	RefPrice  float64   `json:"refPrice"`
+	TickSize  float64   `json:"tickSize"`
+	OrderType string    `json:"orderType"`
+	Reason    string    `json:"reason"`
+	Signal    Signal    `json:"signal"`
+	TS        time.Time `json:"ts"`
+}
 type RuntimeState struct {
+	AccountKey      string                 `json:"accountKey,omitempty"`
+	AccountStart    float64                `json:"accountStart,omitempty"`
+	AccountPeak     float64                `json:"accountPeak,omitempty"`
+	Imported        map[string]bool        `json:"imported,omitempty"`
+	DayStart        float64                `json:"dayStartEquity,omitempty"`
+	Peak            float64                `json:"peakEquity,omitempty"`
+	Locks           map[string]string      `json:"locks,omitempty"`
+	Pending         map[string]OrderIntent `json:"pending,omitempty"`
+	AccountUniverse string                 `json:"accountUniverse,omitempty"`
+
 	Cash          float64              `json:"cash"`
 	RealizedToday float64              `json:"realizedToday"`
 	RealizedDay   string               `json:"realizedDay"`

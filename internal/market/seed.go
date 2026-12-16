@@ -14,7 +14,11 @@ import (
 // 在启动后立即基于真实历史计算。历史跨度超过 55 分钟的币种视为已回填而跳过；
 // 新入池或序列被重建的币种必回填。并发上限 8，单币种权重等待见下。
 // 行解析直接复用 Klines（同一端点同一形态），回填点取 K 线收盘价、时间戳为分钟末。
-func (f *BinanceFeed) SeedHistory(ctx context.Context, engine *Engine, symbols []string) int {
+func (f *BinanceFeed) SeedHistory(ctx context.Context, engine interface {
+	HistorySpanSeconds(string) int64
+	SeedCandle(string, model.Candle)
+	SeedPoint(string, model.Point)
+}, symbols []string) int {
 	const seedWorkers = 8
 	// 长窗口（>70min 且非 24h 整窗）需 1m K 线缓冲回填（24h 窗走 ticker 元数据，不依赖缓冲）。
 	needLong := f.getCfg().VolatilityWindow() > longWindowThreshold

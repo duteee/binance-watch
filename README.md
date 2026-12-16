@@ -2,7 +2,16 @@
 
 低延迟监控 + 信号触发 → 风控 → 自动执行的全栈系统：Go 后端负责行情接入、滑动窗口计算、策略引擎、风控与订单执行；React 前端是暗色交易终端（雷达看板、K 线、持仓、日志、策略配置中心）。
 
-行情恒为 **真实币安行情**（无模拟源）：默认现货走官方公开数据镜像 `data-api.binance.vision` / `wss://data-stream.binance.vision`（主站 `api.binance.com` 超时不可达时可用），合约走 `fapi.binance.com` / `fstream.binance.com`，可用 `BT_UNIVERSE`、`BT_API_BASE`、`BT_WS_BASE` 切换；发现失败只会每 5 秒重试并在状态栏显示 reconnecting。执行通道恒为实盘：liveTrading=true 且密钥齐备时真实下单，否则只记录信号不下单。
+## 风控中心与离线演练
+
+先看 [风控改造与验收说明](docs/RISK_REMODEL.md)。仓库根目录执行下面两行，打开 [本机风控中心](http://127.0.0.1:8181/#risk)。首次使用且缺少前端依赖时先执行 `npm.cmd --prefix frontend ci`。
+
+    npm.cmd --prefix frontend run build
+    go run ./cmd/review
+
+审阅版仅使用临时账本和合成仓位，支持单市场风控复核与八种退出故障演练，不读取交易凭据。
+
+历史配对策略已移除，回放、模拟开仓与真实开仓入口均已删除。[存量退出说明](docs/PAIRS_OPERATIONS.md) 适用于旧版本遗留的未平仓、未决单与未还负债。通用策略库、行情雷达和单市场风控保留。
 
 ## 架构
 
@@ -11,7 +20,10 @@
 | 包 | 职责 |
 |---|---|
 | [internal/market](internal/market) | exchangeInfo 动态发现与小盘过滤（24h 成交额区间、剔除稳定币/杠杆代币）；滑动窗口引擎（每币种近 70 分钟点位环形序列、1m/5m/15m 涨跌、量比、价差、波动率、1m K 线聚合）；币安 WS 按市场分流价格流（现货组合 @ticker / 币本位全市场 ticker 双连接热备 / U 本位与期权盘口中间价派生）+ 组合 bookTicker（指数退避重连、Ping/Pong、23h50m 轮换、断流 REST 补数）；监控池过滤逻辑见 [universe.go](internal/market/universe.go) |
-| [internal/strategy](internal/strategy) | 纯规则判定：价格急涨（1m）、量价齐升（量比 + 上涨）、价格急跌（5m）、盘口异动（价差）；冷却/启停在主循环统一处理 |
+| [internal/strategyx](internal/strategyx) | 单市场策略配置、指标编译、信号评估与退出规则 |
+| [internal/hedge](internal/hedge) | 旧配对账本核查、存量退出及隔离的故障演练 |
+| [internal/account](internal/account) | USDT 合约私有流、资金费和手续费、账户保证金、强平距离与成交归属 |
+| [internal/venue](internal/venue) | 独立全仓借还与合约 IOC 适配器，按原始编号核查 |
 | [internal/execution](internal/execution) | Broker 接口（真实币安签名下单；实盘未启用时为拒单通道，只记信号不下单）；风控：单笔上限、最大同时持仓、当日亏损熔断、TP/SL、移动止损；现货 SHORT 仅记信号；数量/价格步长与 MIN_NOTIONAL 校验 |
 | [internal/api](internal/api) | Echo 路由/中间件 + WebSocket 广播；全局状态（健康/延迟/权重/余额/今日 PnL）；策略启停、熔断、紧急全平、手动下单/平仓、配置热更新 |
 | [internal/store](internal/store) | JSONL 追加落盘（data/orders.jsonl、signals.jsonl、events.jsonl）；可选 Redis 快照发布（bt:latest / bt:snapshots）；Postgres 建表脚本见 [migrations/schema.sql](migrations/schema.sql) |
@@ -24,7 +36,7 @@
 
 ## 快速启动
 
-前置：Go ≥ 1.22、Node ≥ 18。
+需要 Go 1.24 或更新版本和 Node.js。
 
 **一键启动（推荐）**：根目录 [Makefile](Makefile) —— 直接执行 `make` 即编译后端、安装前端依赖、启动全栈；`make backend` / `make frontend` 分开跑，`make stop` 停后端。
 
@@ -57,22 +69,23 @@ Redis 启用后设置 REDIS_ADDR=127.0.0.1:6379，后端每 2s 发布快照。
 - 小盘过滤：maxQuoteVolume24h（默认 5,000,000）/ minQuoteVolume24h / maxSymbols / excludeStable
 - strategy.*：1m 涨幅、5m 跌幅、量比倍数与窗口、价差阈值、冷却分钟、enabled
 - risk.*：单笔上限、最大持仓数、每日亏损熔断、止盈/止损/移动止损 %、初始资金
-- execution.mode: live（恒定）。真实下单还需 binance.liveTrading=true 且 BINANCE_API_KEY/BINANCE_API_SECRET 齐备（仅交易权限、禁用提现、绑定 IP 白名单）；未启用时信号照常记录展示、订单通道拒单，绝不下单。
+- `execution.mode` 可设为 `off` 或 `live`。后者还需要 `binance.liveTrading=true`、交易凭据、`BT_CONTROL_TOKEN` 及受支持的市场和签名端点。现货默认的公开数据镜像不能用于账户操作。
 
-前端右上角「策略配置」抽屉可视化修改策略/风控/过滤阈值并热更新；页头策略开关、熔断开关、紧急全平均为真实接口。
+右上角进入「风控中心」查看账户风险、核查旧账本或运行故障演练，通过「设置」调整全局阈值。实盘的控制令牌仅保存在当前页面内存中。
 
 ## API 一览
 
 GET  /api/health | /api/status | /api/symbols | /api/symbols/{symbol}/candles?limit=90
 GET  /api/config | /api/positions | /api/orders?limit= | /api/signals?limit=
 PUT  /api/config（热更新，密钥字段不可经 HTTP 修改）
-POST /api/strategy/toggle | /api/killswitch | /api/positions/{symbol}/close | /api/positions/close-all | /api/orders/manual
+GET  /api/risk
+POST /api/pairs/drill | /api/killswitch | /api/positions/{symbol}/close | /api/positions/close-all | /api/orders/manual
 WS   /ws — snapshot / signal / order / positions / status 增量消息
 
 ## 安全与边界（MVP 已知取舍）
 
-- 默认绝不下真实单：liveTrading=false 或密钥缺失时走拒单通道（只记信号）；双条件齐备才接真实下单。
-- 真实通道已实现签名下单、现货 OCO 与合约 TP/SL 条件单，并始终保留本地 TP/SL/移动止损监控兜底；上线实盘前请用极小金额在测试网/小额真实盘逐项验证精度与回报处理。
+- 本机开发模式可无令牌读取状态。跨来源浏览器请求被拒绝，开启实盘配置后修改状态需要控制令牌。不要将 Vite 或本地端口代理直接暴露到公网。
+- 手动单支持现货 OCO 或 U 本位合约条件单。策略仓按入场时保留的策略规则退出。交易所订单、资金与保护状态尚未经过真实账户端到端验收。详见 [边界与人工处置](docs/RISK_REMODEL.md)。
 - 持久化默认 JSONL（单机可审计、零依赖）；schema.sql 提供 Postgres 对齐结构，按 store.Store 接口可替换实现。周期 rediscovery 会重建监控池（保留在池币种的窗口序列）。
 - 行情真实性：启动时 exchangeInfo 发现失败会持续重试（前端状态显示 reconnecting），WS 断流时先 REST 补数、90 秒无数据重启发现；启动时另用真实 1m K 线回填最近 65 分钟，5m/15m 与量比开箱可用。
 

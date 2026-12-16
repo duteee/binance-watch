@@ -65,6 +65,8 @@ export interface Order {
 }
 
 export interface Position {
+  protection?: string;
+  universe?: string;
   symbol: string;
   side: string;
   strategyId?: string;
@@ -84,6 +86,8 @@ export interface Position {
 }
 
 export interface Status {
+  pairMode?:string;
+  balanceSource?: string;
   running: boolean;
   halted: boolean;
   feedMode: string;
@@ -128,6 +132,8 @@ export interface StrategyConfig {
 }
 
 export interface RiskConfig {
+  maxGrossPct?:number;
+  maxDrawdownPct?:number;
   capitalUsdt: number;
   maxOrderUsdt: number;
   maxOpenPositions: number;

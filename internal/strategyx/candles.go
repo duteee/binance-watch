@@ -40,45 +40,41 @@ func Resample(candles []model.Candle, targetTf string) []model.Candle {
 	return ResampleClosedBefore(candles, targetTf, 0)
 }
 
-// ResampleClosedBefore 把 1m K 线按目标周期重采样，只保留已收盘的桶：
-// 若 nowSec > 0（实盘当前时刻），凡 bucketTS + bucketSec <= nowSec 的桶均视为已收盘；
-// 否则按末根源 K 线判断：仅当 (lastSrcTS + 60) % bucketSec == 0 时认为末桶已收满。
+// ResampleClosedBefore only emits complete, contiguous buckets. Elapsed time
+// alone does not prove that all source minutes reached this process.
 func ResampleClosedBefore(candles []model.Candle, targetTf string, nowSec int64) []model.Candle {
 	mins := IntervalMinutes(targetTf)
-	if mins <= 1 || mins == 0 || len(candles) == 0 {
-		return candles
+	if mins <= 0 {
+		return nil
 	}
-	bucketSec := int64(mins) * 60
-	out := make([]model.Candle, 0, len(candles)/mins+1)
-	var lastSrcTS int64
-	for _, c := range candles {
-		lastSrcTS = c.TS
-		ts := c.TS / bucketSec * bucketSec
-		if len(out) == 0 || out[len(out)-1].TS != ts {
-			out = append(out, model.Candle{TS: ts, Open: c.Open, High: c.High, Low: c.Low, Close: c.Close, Vol: c.Vol})
-			continue
+	bucket := int64(mins) * 60
+	out := make([]model.Candle, 0, len(candles)/mins)
+	for i := 0; i < len(candles); {
+		ts := candles[i].TS / bucket * bucket
+		j := i + 1
+		for j < len(candles) && candles[j].TS < ts+bucket {
+			j++
 		}
-		last := &out[len(out)-1]
-		last.Close = c.Close
-		if c.High > last.High {
-			last.High = c.High
+		if j-i == mins && (nowSec <= 0 || ts+bucket <= nowSec) {
+			bar := candles[i]
+			complete := bar.TS == ts
+			for k := i + 1; k < j; k++ {
+				c := candles[k]
+				if c.TS != ts+int64(k-i)*60 {
+					complete = false
+					break
+				}
+				bar.High = max(bar.High, c.High)
+				bar.Low = min(bar.Low, c.Low)
+				bar.Close = c.Close
+				bar.Vol += c.Vol
+				bar.QuoteVolume += c.QuoteVolume
+			}
+			if complete {
+				out = append(out, bar)
+			}
 		}
-		if c.Low < last.Low {
-			last.Low = c.Low
-		}
-		last.Vol += c.Vol
-	}
-	if len(out) > 0 {
-		lastBucket := out[len(out)-1].TS
-		closed := false
-		if nowSec > 0 {
-			closed = lastBucket+bucketSec <= nowSec
-		} else {
-			closed = (lastSrcTS+60)%bucketSec == 0
-		}
-		if !closed {
-			out = out[:len(out)-1]
-		}
+		i = j
 	}
 	return out
 }

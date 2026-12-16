@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,7 +16,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"binance-trader/internal/config"
@@ -103,7 +103,6 @@ type BinanceBroker struct {
 	apiKey  string
 	secret  string
 	enabled bool
-	cidSeq  atomic.Int64
 }
 
 // NewBinanceBroker 启用条件：liveTrading=true 且环境变量中的密钥齐备。
@@ -111,10 +110,12 @@ type BinanceBroker struct {
 func NewBinanceBroker(cfg config.Config) *BinanceBroker {
 	key := os.Getenv(cfg.Binance.APIKeyEnv)
 	sec := os.Getenv(cfg.Binance.APISecretEnv)
-	b := &BinanceBroker{cfg: cfg, client: &http.Client{Timeout: 15 * time.Second}, apiKey: key, secret: sec}
+	b := &BinanceBroker{cfg: cfg, client: &http.Client{Timeout: 15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, apiKey: key, secret: sec}
 	// 安全硬约束：未显式开启 liveTrading 或缺密钥时拒绝一切真实下单。
 	b.enabled = cfg.Binance.LiveTrading && key != "" && sec != "" && cfg.Execution.Mode == "live" &&
-		(cfg.Market.Universe == "spot" || cfg.Market.Universe == "margin" || cfg.Market.Universe == "futures")
+		(cfg.Market.Universe == "spot" || cfg.Market.Universe == "futures")
 	return b
 }
 
@@ -135,7 +136,7 @@ func (b *BinanceBroker) sign(params url.Values) string {
 
 // signedDo 统一签名请求（原 signedPost/signedGet 仅方法与参数载体不同，其余全重复）：
 // 参数加毫秒时间戳后以 Secret 做 HMAC-SHA256，X-MBX-APIKEY 头携带 Key；
-// 非 2xx 返回交易所错误原文（含响应体截断），由调用方记录或上抛。
+// 不向日志或前端传递带签名的请求 URL。
 func (b *BinanceBroker) signedDo(ctx context.Context, method, path string, params url.Values) ([]byte, error) {
 	if !b.enabled {
 		return nil, fmt.Errorf("live trading disabled: need BINANCE_API_KEY/SECRET + liveTrading=true + mode=live")
@@ -143,6 +144,9 @@ func (b *BinanceBroker) signedDo(ctx context.Context, method, path string, param
 	params.Set("timestamp", strconv.FormatInt(time.Now().UnixMilli(), 10))
 	params.Set("signature", b.sign(params))
 	base := strings.TrimRight(b.cfg.Binance.APIBase, "/")
+	if base == "https://data-api.binance.vision" {
+		return nil, fmt.Errorf("公共行情域名不可用于账户请求")
+	}
 	var req *http.Request
 	var err error
 	if method == http.MethodPost {
@@ -154,17 +158,25 @@ func (b *BinanceBroker) signedDo(ctx context.Context, method, path string, param
 		req, err = http.NewRequestWithContext(ctx, method, base+path+"?"+params.Encode(), nil)
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("签名请求地址无效")
 	}
 	req.Header.Set("X-MBX-APIKEY", b.apiKey)
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("签名请求未确认 %s %s", method, path)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("binance %s -> %d %s", path, resp.StatusCode, util.Trunc(string(body), 400))
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("交易所回报读取失败")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var detail struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		_ = json.Unmarshal(body, &detail)
+		return nil, &exchangeError{resp.StatusCode, detail.Code, util.Trunc(detail.Msg, 240)}
 	}
 	return body, nil
 }
@@ -182,8 +194,10 @@ type orderResp struct {
 	CumQuote    string `json:"cumQuote,omitempty"`
 }
 
-func (b *BinanceBroker) nextClientOrderID() string {
-	return fmt.Sprintf("bt-%d-%d", time.Now().UnixMilli(), b.cidSeq.Add(1))
+func newClientID() string {
+	var nonce [12]byte
+	rand.Read(nonce[:])
+	return "bt-" + hex.EncodeToString(nonce[:])
 }
 
 // MarketOrder 按市价提交订单（兼容接口，内部委托 SmartOrder）。
@@ -194,14 +208,32 @@ func (b *BinanceBroker) MarketOrder(ctx context.Context, symbol, side string, qt
 // SmartOrder 统一实盘下单入口：携带幂等 newClientOrderId；当配置为 LIMIT_IOC 且
 // MaxSlippageBps > 0 时按 refPrice±滑点上限提交 IOC 限价单防插针，否则提交 MARKET 单。
 func (b *BinanceBroker) SmartOrder(ctx context.Context, symbol, side string, qty, refPrice, tickSize float64) (float64, float64, error) {
+	result, err := b.Submit(ctx, model.OrderIntent{ClientID: newClientID(), Kind: "OPEN", Symbol: symbol, Side: side, Qty: qty, RefPrice: refPrice, TickSize: tickSize})
+	return result.FilledPx, result.FilledQty, err
+}
+
+// Submit supports one-way linear futures and spot. Never assume an ACK is a fill.
+func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model.Order, error) {
 	if !b.enabled {
-		return 0, 0, fmt.Errorf("live trading disabled")
+		return model.Order{}, fmt.Errorf("live trading disabled")
 	}
+	symbol, side, qty, refPrice, tickSize := in.Symbol, in.Side, in.Qty, in.RefPrice, in.TickSize
 	p := url.Values{}
 	p.Set("symbol", symbol)
 	p.Set("side", side)
 	p.Set("quantity", qtyStr(qty))
-	p.Set("newClientOrderId", b.nextClientOrderID())
+	p.Set("newClientOrderId", in.ClientID)
+	if b.cfg.Market.Universe == "futures" {
+		p.Set("newOrderRespType", "RESULT")
+		if in.Kind != "OPEN" {
+			p.Set("reduceOnly", "true")
+		}
+	} else {
+		p.Set("newOrderRespType", "FULL")
+	}
+	if b.cfg.Execution.OrderType == "LIMIT_IOC" && (b.cfg.Execution.MaxSlippageBps <= 0 || !positive(refPrice) || !positive(tickSize)) {
+		return model.Order{}, fmt.Errorf("IOC 缺少有效的滑点或价格参数")
+	}
 
 	useIOC := b.cfg.Execution.OrderType == "LIMIT_IOC" && b.cfg.Execution.MaxSlippageBps > 0 && refPrice > 0
 	if useIOC {
@@ -211,51 +243,39 @@ func (b *BinanceBroker) SmartOrder(ctx context.Context, symbol, side string, qty
 			limitPx = refPrice * (1 - bps)
 		}
 		if tickSize > 0 {
-			limitPx = RoundPrice(limitPx, tickSize)
+			if side == "SELL" {
+				limitPx = snapStep(math.Ceil(limitPx/tickSize-1e-9)*tickSize, tickSize)
+			} else {
+				limitPx = RoundPrice(limitPx, tickSize)
+			}
 		}
 		if limitPx > 0 {
 			p.Set("type", "LIMIT")
 			p.Set("timeInForce", "IOC")
 			p.Set("price", strconv.FormatFloat(limitPx, 'f', -1, 64))
 		} else {
-			useIOC = false
+			return model.Order{}, fmt.Errorf("无效 IOC 价格")
 		}
 	}
 	if !useIOC {
 		p.Set("type", "MARKET")
 	}
 
-	var path string
-	switch b.cfg.Market.Universe {
-	case "spot", "margin":
-		path = "/api/v3/order"
-	case "futures":
-		path = "/fapi/v1/order"
-	default:
-		return 0, 0, fmt.Errorf("unsupported universe for trading: %s (monitoring only)", b.cfg.Market.Universe)
+	path, err := b.tradeEndpoint()
+	if err != nil {
+		return model.Order{}, err
 	}
 	body, err := b.signedDo(ctx, http.MethodPost, path, p)
 	if err != nil {
-		return 0, 0, err
+		if e, ok := err.(*exchangeError); ok && e.status >= 400 && e.status < 500 && e.status != 408 && e.code != 0 && e.code != -1006 && e.code != -1007 {
+			return model.Order{}, e
+		}
+		return model.Order{}, fmt.Errorf("%w，等待查单", errUnknown)
 	}
-	var r orderResp
-	if err := json.Unmarshal(body, &r); err != nil {
-		return 0, 0, err
-	}
-	px := util.ParseFloat(r.AvgPrice)
-	fq := util.ParseFloat(r.ExecutedQty)
-	if px <= 0 && fq > 0 && r.CumQuote != "" {
-		px = util.ParseFloat(r.CumQuote) / fq
-	}
-	if fq <= 0 {
-		return 0, 0, fmt.Errorf("order not filled: status=%s", r.Status)
-	}
-	slog.Info("live order filled", "symbol", symbol, "side", side, "type", p.Get("type"), "qty", fq, "price", px, "orderId", r.OrderID)
-	return px, fq, nil
+	return parseExecution(body, in)
 }
 
-// PlaceTPSL 挂交易所侧止盈止损：现货/杠杆 OCO（需同时有有效止盈与止损价）、
-// 合约按有效价位挂 reduceOnly 条件单。挂单失败只记日志，本地 TP/SL 监控始终兜底。
+// PlaceTPSL 提交现货 OCO 或合约只减仓条件单，失败交由管理器冻结新仓。
 func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error {
 	if !b.enabled {
 		return nil
@@ -268,20 +288,24 @@ func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error
 		if pos.TPPrice <= 0 || pos.SLPrice <= 0 {
 			return nil // OCO 需同时设置止盈与止损价，单边保护交由本地监控
 		}
-		stopLimit := RoundPrice(pos.SLPrice*0.99, pos.TickSize)
-		if stopLimit <= 0 {
-			stopLimit = pos.SLPrice * 0.99
-		}
+		stopLimit := spotStopLimit(pos)
 		// 现货多头 OCO：同一数量同时挂止盈限价与止损触发。
 		p := url.Values{}
 		p.Set("symbol", pos.Symbol)
 		p.Set("side", "SELL")
 		p.Set("quantity", qty)
-		p.Set("price", strconv.FormatFloat(pos.TPPrice, 'f', -1, 64))
-		p.Set("stopPrice", strconv.FormatFloat(pos.SLPrice, 'f', -1, 64))
-		p.Set("stopLimitPrice", strconv.FormatFloat(stopLimit, 'f', -1, 64))
-		p.Set("stopLimitTimeInForce", "GTC")
-		_, err := b.signedDo(ctx, http.MethodPost, "/api/v3/orderList/oco", p)
+		p.Set("listClientOrderId", pos.EntryClientID+"-oco")
+		p.Set("aboveType", "LIMIT_MAKER")
+		p.Set("abovePrice", qtyStr(pos.TPPrice))
+		p.Set("belowType", "STOP_LOSS_LIMIT")
+		p.Set("belowStopPrice", qtyStr(pos.SLPrice))
+		p.Set("belowPrice", qtyStr(stopLimit))
+		p.Set("belowTimeInForce", "GTC")
+		raw, err := b.signedDo(ctx, http.MethodPost, "/api/v3/orderList/oco", p)
+		var result struct{ ListClientOrderID, ListOrderStatus string }
+		if err == nil && (json.Unmarshal(raw, &result) != nil || result.ListClientOrderID != p.Get("listClientOrderId") || result.ListOrderStatus != "EXECUTING") {
+			err = errUnknown
+		}
 		if err != nil {
 			slog.Warn("OCO placement failed (local TP/SL monitor remains active)", "symbol", pos.Symbol, "err", err)
 		}
@@ -295,7 +319,7 @@ func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error
 	if pos.Side == "LONG" {
 		closeSide = "SELL"
 	}
-	for _, o := range []struct {
+	for idx, o := range []struct {
 		typ string
 		px  float64
 	}{
@@ -310,36 +334,51 @@ func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error
 		p.Set("side", closeSide)
 		p.Set("type", o.typ)
 		p.Set("quantity", qty)
-		p.Set("stopPrice", strconv.FormatFloat(o.px, 'f', -1, 64))
+		p.Set("triggerPrice", qtyStr(o.px))
+		p.Set("clientAlgoId", fmt.Sprintf("%s-%d", pos.EntryClientID, idx))
+		p.Set("algoType", "CONDITIONAL")
 		p.Set("reduceOnly", "true")
-		if _, err := b.signedDo(ctx, http.MethodPost, "/fapi/v1/order", p); err != nil {
-			slog.Warn("futures TP/SL placement failed", "symbol", pos.Symbol, "type", o.typ, "err", err)
+		raw, err := b.signedDo(ctx, http.MethodPost, "/fapi/v1/algoOrder", p)
+		var result struct{ ClientAlgoID, AlgoStatus string }
+		if err == nil && (json.Unmarshal(raw, &result) != nil || result.ClientAlgoID != p.Get("clientAlgoId") || result.AlgoStatus != "NEW") {
+			err = errUnknown
+		}
+		if err != nil {
+			return fmt.Errorf("%s 保护单未确认: %w", o.typ, err)
 		}
 	}
 	return nil
 }
 
-// CancelOpenOrders 平仓前撤掉交易所现存挂单（现货释放 OCO 锁定余额，合约清理条件单）。
-func (b *BinanceBroker) CancelOpenOrders(ctx context.Context, symbol string) error {
-	if !b.enabled {
+// Never cancel other strategies' or manual orders by symbol.
+func (b *BinanceBroker) CancelOpenOrders(context.Context, string) error {
+	return fmt.Errorf("需要按持仓关联单号撤单")
+}
+
+func (b *BinanceBroker) cancelProtection(ctx context.Context, pos model.Position) error {
+	if pos.TPPrice <= 0 && pos.SLPrice <= 0 {
 		return nil
 	}
-	p := url.Values{}
-	p.Set("symbol", symbol)
-	var path string
-	switch b.cfg.Market.Universe {
-	case "spot", "margin":
-		path = "/api/v3/openOrders"
-	case "futures":
-		path = "/fapi/v1/allOpenOrders"
-	default:
-		return nil
+	if pos.EntryClientID == "" {
+		return fmt.Errorf("历史保护单缺少关联编号，需核对")
 	}
-	_, err := b.signedDo(ctx, http.MethodDelete, path, p)
-	if err != nil && strings.Contains(err.Error(), "-2011") {
-		return nil // 现货无挂单时返回 -2011 Unknown order，视为已无挂单
+	if b.cfg.Market.Universe == "spot" {
+		if pos.TPPrice <= 0 || pos.SLPrice <= 0 {
+			return nil
+		}
+		_, err := b.signedDo(ctx, http.MethodDelete, "/api/v3/orderList", url.Values{"symbol": {pos.Symbol}, "listClientOrderId": {pos.EntryClientID + "-oco"}})
+		return err
 	}
-	return err
+	for i, price := range []float64{pos.TPPrice, pos.SLPrice} {
+		if price <= 0 {
+			continue
+		}
+		_, err := b.signedDo(ctx, http.MethodDelete, "/fapi/v1/algoOrder", url.Values{"clientAlgoId": {fmt.Sprintf("%s-%d", pos.EntryClientID, i)}})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *BinanceBroker) BalanceUSDT(ctx context.Context) (float64, error) {
@@ -363,22 +402,22 @@ func (b *BinanceBroker) BalanceUSDT(ctx context.Context) (float64, error) {
 		}
 		for _, bal := range acc.Balances {
 			if bal.Asset == "USDT" {
-				return util.ParseFloat(bal.Free), nil
+				return strconv.ParseFloat(bal.Free, 64)
 			}
 		}
-		return 0, nil
+		return 0, fmt.Errorf("现货余额回报未包含 USDT")
 	}
-	body, err := b.signedDo(ctx, http.MethodGet, "/fapi/v2/account", url.Values{})
+	body, err := b.signedDo(ctx, http.MethodGet, "/fapi/v3/account", url.Values{})
 	if err != nil {
 		return 0, err
 	}
 	var acc struct {
-		TotalWalletBalance string `json:"totalWalletBalance"`
+		Available string `json:"availableBalance"`
 	}
 	if err := json.Unmarshal(body, &acc); err != nil {
 		return 0, err
 	}
-	return util.ParseFloat(acc.TotalWalletBalance), nil
+	return strconv.ParseFloat(acc.Available, 64)
 }
 
 // FetchPositions 查询交易所当前真实持仓（futures 查 positionRisk，spot/margin 查账户非零资产余额）。
@@ -396,12 +435,15 @@ func (b *BinanceBroker) FetchPositions(ctx context.Context) ([]model.ExchangePos
 			PositionAmt string `json:"positionAmt"`
 			EntryPrice  string `json:"entryPrice"`
 		}
-		if err := json.Unmarshal(body, &rows); err != nil {
-			return nil, err
+		if err := json.Unmarshal(body, &rows); err != nil || rows == nil {
+			return nil, fmt.Errorf("合约持仓回报缺失")
 		}
 		var out []model.ExchangePosition
 		for _, r := range rows {
-			amt := util.ParseFloat(r.PositionAmt)
+			amt, err := strconv.ParseFloat(r.PositionAmt, 64)
+			if err != nil || math.IsNaN(amt) || math.IsInf(amt, 0) || r.Symbol == "" {
+				return nil, fmt.Errorf("合约数量或标的无效")
+			}
 			if amt == 0 {
 				continue
 			}
@@ -431,12 +473,20 @@ func (b *BinanceBroker) FetchPositions(ctx context.Context) ([]model.ExchangePos
 		if err := json.Unmarshal(body, &acc); err != nil {
 			return nil, err
 		}
+		if acc.Balances == nil {
+			return nil, fmt.Errorf("现货账户回报缺失")
+		}
 		var out []model.ExchangePosition
 		for _, bal := range acc.Balances {
 			if bal.Asset == "USDT" {
 				continue
 			}
-			qty := util.ParseFloat(bal.Free) + util.ParseFloat(bal.Locked)
+			free, e1 := strconv.ParseFloat(bal.Free, 64)
+			locked, e2 := strconv.ParseFloat(bal.Locked, 64)
+			qty := free + locked
+			if e1 != nil || e2 != nil || !positive(qty) && qty != 0 || bal.Asset == "" {
+				return nil, fmt.Errorf("现货余额无效")
+			}
 			if qty <= 0 {
 				continue
 			}
@@ -447,4 +497,39 @@ func (b *BinanceBroker) FetchPositions(ctx context.Context) ([]model.ExchangePos
 		return out, nil
 	}
 	return nil, nil
+}
+
+// entryBook samples executable top of book for the requested symbol. It is
+// independent of the scanner ticker stream, which need not carry a bid/ask.
+func (b *BinanceBroker) entryBook(ctx context.Context, sym string) (bid, ask, bidQty, askQty float64, err error) {
+	path := "/api/v3/ticker/bookTicker"
+	if b.cfg.Market.Universe == "futures" {
+		path = "/fapi/v1/ticker/bookTicker"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(b.cfg.Binance.APIBase, "/")+path+"?symbol="+url.QueryEscape(sym), nil)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	started := time.Now()
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("盘口请求失败")
+	}
+	defer resp.Body.Close()
+	var book struct {
+		Symbol, BidPrice, AskPrice, BidQty, AskQty string
+		Time                                       int64
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&book) != nil || book.Symbol != sym ||
+		time.Since(started) > 2*time.Second || (book.Time > 0 && math.Abs(float64(time.Now().UnixMilli()-book.Time)) > 3000) {
+		return 0, 0, 0, 0, fmt.Errorf("盘口缺失或过期")
+	}
+	bid = util.ParseFloat(book.BidPrice)
+	ask = util.ParseFloat(book.AskPrice)
+	bidQty = util.ParseFloat(book.BidQty)
+	askQty = util.ParseFloat(book.AskQty)
+	if !positive(bid) || !positive(ask) || bid > ask || !positive(bidQty) || !positive(askQty) {
+		err = fmt.Errorf("盘口报价异常")
+	}
+	return
 }

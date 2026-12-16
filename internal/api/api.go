@@ -3,14 +3,17 @@ package api
 import (
 	"context"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 
+	"binance-trader/internal/account"
 	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
+	"binance-trader/internal/hedge"
 	"binance-trader/internal/model"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
@@ -26,6 +29,9 @@ type MarketReader interface {
 
 // TradeManager 交易门面接口（DIP：api 层只依赖行为契约，不感知 Manager 实现）。
 type TradeManager interface {
+	RiskSnapshot() execution.RiskSnapshot
+	Resume(string) error
+	WithRoutingChange(func() (execution.Broker, error)) error
 	Positions() []model.Position
 	HasPositionMap() map[string]bool
 	DailyPnL() float64
@@ -46,19 +52,23 @@ type KlinesFetcher interface {
 }
 
 // Server REST + WS 门面（Echo）。仅做协议适配与路由编排，状态组装在 status.go。
+type brokerBox struct{ broker execution.Broker }
 type Server struct {
-	cfg        *config.Manager
-	engine     MarketReader
-	mgr        TradeManager
-	store      store.Store
-	hub        *Hub
-	klinesVal  atomic.Value            // klinesBox，按需 K 线拉取（组合根注入当前行情源，原子替换防并发数据竞争）
-	stratStore strategyx.StrategyStore // 策略定义存储（组合根注入；nil 时策略接口 503）
-	bal        *balanceCache
-	brokerVal  atomic.Value // execution.Broker，SetBroker 运行时可换（市场切换）
-	e          *echo.Echo
-	feedMode   atomic.Value // string: binance (real market feed)
-	feedStatus atomic.Value // connected | connecting | reconnecting
+	pair        *hedge.Service
+	pairAccount *account.Monitor
+	changeMu    sync.Mutex
+	cfg         *config.Manager
+	engine      MarketReader
+	mgr         TradeManager
+	store       store.Store
+	hub         *Hub
+	klinesVal   atomic.Value            // klinesBox，按需 K 线拉取（组合根注入当前行情源，原子替换防并发数据竞争）
+	stratStore  strategyx.StrategyStore // 策略定义存储（组合根注入；nil 时策略接口 503）
+	bal         *balanceCache
+	brokerVal   atomic.Value // execution.Broker，SetBroker 运行时可换（市场切换）
+	e           *echo.Echo
+	feedMode    atomic.Value // string: binance (real market feed)
+	feedStatus  atomic.Value // connected | connecting | reconnecting
 	// weightUsed/weightLimit 由组合根经 SetWeightFuncs 注入（实例字段，原为包级全局变量，
 	// 多 Server/测试场景互相覆盖；atomic.Value 保证并发读写安全）。
 	weightUsed  atomic.Value // func() int
@@ -79,7 +89,7 @@ type Server struct {
 
 func NewServer(cfg *config.Manager, eng MarketReader, mgr TradeManager, st store.Store, hub *Hub, broker execution.Broker) *Server {
 	s := &Server{cfg: cfg, engine: eng, mgr: mgr, store: st, hub: hub, bal: &balanceCache{}}
-	s.brokerVal.Store(broker)
+	s.brokerVal.Store(brokerBox{broker})
 	s.feedMode.Store("binance")
 	s.feedStatus.Store("connecting")
 	DefaultLogHub().Subscribe(s.hub.broadcastLogEntry)
@@ -127,13 +137,13 @@ func (s *Server) currentActiveTargets() []model.ActiveTarget {
 // CurrentBroker 返回当前执行通道（市场切换后为新通道）。
 func (s *Server) CurrentBroker() execution.Broker {
 	if v := s.brokerVal.Load(); v != nil {
-		return v.(execution.Broker)
+		return v.(brokerBox).broker
 	}
 	return nil
 }
 
 // SetBroker 运行时替换执行通道（与市场切换同步调用）。
-func (s *Server) SetBroker(b execution.Broker) { s.brokerVal.Store(b) }
+func (s *Server) SetBroker(b execution.Broker) { s.brokerVal.Store(brokerBox{b}); s.bal.reset() }
 
 func (s *Server) Hub() *Hub { return s.hub }
 
@@ -157,11 +167,9 @@ func (s *Server) buildEcho() *echo.Echo {
 	e := echo.New()
 	e.HideBanner = true
 	e.Use(middleware.Recover())
-	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins: []string{"*"},
-		AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions},
-		AllowHeaders: []string{echo.HeaderContentType},
-	}))
+	e.Use(sameOrigin)
+	s.riskRoutes(e)
+	e.GET("/api/risk", func(c echo.Context) error { return c.JSON(http.StatusOK, s.mgr.RiskSnapshot()) })
 	e.GET("/api/health", s.handleHealth)
 	e.GET("/api/status", s.handleStatus)
 	e.GET("/api/symbols", s.handleSymbols)

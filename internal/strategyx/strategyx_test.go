@@ -250,10 +250,10 @@ func TestResampleClosedBefore(t *testing.T) {
 	if len(b4) != 0 {
 		t.Fatalf("incomplete 5m bucket should be dropped, got %+v", b4)
 	}
-	// 即使 04 分钟无成交缺失，只要当前时间已过 05 分，00 桶也视为已收盘
+	// 缺失分钟不可仅因时钟越界而视为有效收盘。
 	bGap := ResampleClosedBefore(make1m(4), "5m", base+300)
-	if len(bGap) != 1 || bGap[0].TS != base {
-		t.Fatalf("bucket before nowSec should be kept, got %+v", bGap)
+	if len(bGap) != 0 {
+		t.Fatalf("incomplete bucket must be rejected, got %+v", bGap)
 	}
 }
 

@@ -288,7 +288,7 @@ func TestManagerStatePersistenceAndRestore(t *testing.T) {
 		t.Fatalf("expected restored BTCUSDT position, got %+v", positions)
 	}
 
-	// 模拟跨日恢复：state.json 日期为昨天时自动复位 halted 与 realizedToday
+	// 模拟跨日恢复：state.json 仅日计数归零，人工熔断继续有效
 	saved, err := st2.LoadState()
 	if err != nil || saved == nil {
 		t.Fatalf("LoadState err=%v saved=%v", err, saved)
@@ -300,8 +300,8 @@ func TestManagerStatePersistenceAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr3 := NewManager(func() config.Config { return cfg }, mkt, br, st2, nil, nil)
-	if mgr3.Halted() || mgr3.DailyPnL() < -100 {
-		t.Fatalf("cross-day restore should reset halted and realizedToday, got halted=%v dailyPnL=%v", mgr3.Halted(), mgr3.DailyPnL())
+	if !mgr3.Halted() || mgr3.DailyPnL() != 0 {
+		t.Fatalf("cross-day restore must retain manual halt and reset daily PnL, got halted=%v dailyPnL=%v", mgr3.Halted(), mgr3.DailyPnL())
 	}
 }
 
@@ -336,7 +336,7 @@ func TestRiskEngineSpreadGuardAndDailyLossPct(t *testing.T) {
 	}
 }
 
-func TestManagerReconcileClearsGhostPosition(t *testing.T) {
+func TestManagerReconcileQuarantinesUnexplainedClose(t *testing.T) {
 	cfg := config.Default()
 	cfg.Market.Universe = "futures"
 	mkt := newFakeMarket()
@@ -365,14 +365,17 @@ func TestManagerReconcileClearsGhostPosition(t *testing.T) {
 		t.Fatalf("reconcile error must preserve local position, cleared=%d", n)
 	}
 
-	// 恢复拉取（交易所空仓）：应清理本地幽灵持仓并通知策略
+	// 交易所快照为空，但无成交证据。锁住仓位，禁止再平或估算结算。
 	br.fetchErr = nil
 	br.remotePos = nil
-	if n := mgr.Reconcile(context.Background()); n != 1 || len(mgr.Positions()) != 0 {
-		t.Fatalf("reconcile should clear 1 ghost position, got n=%d remaining=%d", n, len(mgr.Positions()))
+	if n := mgr.Reconcile(context.Background()); n != 1 || len(mgr.Positions()) != 1 || !mgr.Halted() {
+		t.Fatalf("unexplained discrepancy must remain visible and freeze entries: %+v", mgr.RiskSnapshot())
 	}
-	if len(closed) != 1 || closed[0] != "BTCUSDT" {
-		t.Fatalf("expected positionClosed event for BTCUSDT, got %v", closed)
+	if len(closed) != 0 {
+		t.Fatal("must not manufacture trade")
+	}
+	if _, _, err := mgr.ClosePosition(context.Background(), "BTCUSDT", "retry"); err == nil {
+		t.Fatal("repeated exit was not blocked")
 	}
 }
 

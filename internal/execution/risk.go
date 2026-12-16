@@ -3,6 +3,7 @@ package execution
 import (
 	"fmt"
 	"log/slog"
+	"math"
 
 	"binance-trader/internal/config"
 	"binance-trader/internal/model"
@@ -22,6 +23,7 @@ type RiskContext struct {
 	HasMeta       bool
 	Cash          float64
 	Equity        float64
+	DayStart      float64
 	DailyPnL      float64
 	RequestedUSDT float64
 
@@ -81,7 +83,11 @@ func (KillSwitchRiskRule) Check(rc *RiskContext) error {
 		return fmt.Errorf("当日亏损 %.2f 已触及熔断上限 %.2f USDT", rc.DailyPnL, rc.Cfg.Risk.DailyLossLimitUSDT)
 	}
 	if rc.Cfg.Risk.DailyLossLimitPct > 0 && rc.Equity > 0 {
-		limit := rc.Equity * rc.Cfg.Risk.DailyLossLimitPct / 100
+		base := rc.DayStart
+		if base <= 0 {
+			base = rc.Equity
+		}
+		limit := base * rc.Cfg.Risk.DailyLossLimitPct / 100
 		if rc.DailyPnL <= -limit {
 			return fmt.Errorf("当日回撤已触及权益上限 %.2f%%", rc.Cfg.Risk.DailyLossLimitPct)
 		}
@@ -123,8 +129,11 @@ func (SpreadGuardRiskRule) Name() string { return "spread_guard" }
 
 func (SpreadGuardRiskRule) Check(rc *RiskContext) error {
 	maxSpread := rc.Cfg.Risk.MaxSpreadPct
-	if maxSpread <= 0 || rc.Bid <= 0 || rc.Ask <= 0 {
+	if maxSpread <= 0 {
 		return nil
+	}
+	if !positive(rc.Bid) || !positive(rc.Ask) || rc.Bid > rc.Ask {
+		return fmt.Errorf("盘口价差未知或买卖倒挂，拒绝开仓")
 	}
 	mid := (rc.Bid + rc.Ask) / 2
 	if mid <= 0 {
@@ -143,22 +152,22 @@ type OrderSizingRiskRule struct{}
 func (OrderSizingRiskRule) Name() string { return "order_sizing" }
 
 func (OrderSizingRiskRule) Check(rc *RiskContext) error {
-	if rc.RefPrice <= 0 {
+	if !positive(rc.RefPrice) {
 		return fmt.Errorf("无可用价格，放弃下单")
 	}
 	usdt := rc.Cfg.Risk.MaxOrderUSDT
-	if rc.RequestedUSDT > 0 {
-		if rc.RequestedUSDT > usdt {
-			slog.Warn("strategy order size capped by global maxOrderUsdt", "symbol", rc.Sig.Symbol, "requested", rc.RequestedUSDT, "maxOrderUsdt", usdt)
-		} else {
-			usdt = rc.RequestedUSDT
-		}
+	if !positive(rc.RequestedUSDT) || !positive(usdt) || !positive(rc.Equity) || !positive(rc.Cash) {
+		return fmt.Errorf("定仓金额或可用权益无效，拒绝开仓")
 	}
+	if rc.RequestedUSDT > usdt {
+		slog.Warn("strategy order size capped by global maxOrderUsdt", "symbol", rc.Sig.Symbol, "requested", rc.RequestedUSDT, "maxOrderUsdt", usdt)
+	}
+	usdt = min(usdt, rc.RequestedUSDT)
 	qty := usdt / rc.RefPrice
 	if rc.HasMeta && rc.Meta.StepSize > 0 {
 		qty = RoundDown(qty, rc.Meta.StepSize)
 	}
-	if qty <= 0 {
+	if !positive(qty) {
 		return fmt.Errorf("数量步长过滤后数量为 0")
 	}
 	notional := qty * rc.RefPrice
@@ -185,3 +194,5 @@ func (CashRiskRule) Check(rc *RiskContext) error {
 	}
 	return nil
 }
+
+func positive(v float64) bool { return v > 0 && !math.IsInf(v, 0) }

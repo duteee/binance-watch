@@ -147,7 +147,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
   }, []);
 
   const manualMut = useMutation({
-    mutationFn: (symbol: string) => api.manualOrder(symbol, "LONG", 0),
+    mutationFn: (symbol: string) => api.manualOrder(symbol, "LONG", maxOrderUsdt),
     onError: (e) => setErrMsg(e instanceof Error ? e.message : String(e))
   });
 
@@ -309,7 +309,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
                     <Button
                       size="xs"
                       variant="secondary"
-                      disabled={s.hasPosition || manualMut.isPending}
+                      disabled={s.hasPosition || manualMut.isPending || !(maxOrderUsdt > 0)}
                       onClick={(e) => {
                         e.stopPropagation();
                         setErrMsg("");
@@ -338,7 +338,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
         description={
           <>
             将对 <b className="text-primary">{pendingSymbol ? fmtSymbol(pendingSymbol) : ""}</b> 以单笔金额{" "}
-            <b className="text-primary">{maxOrderUsdt > 0 ? maxOrderUsdt.toLocaleString("en-US") + " USDT" : "按后端默认配置"}</b>{" "}
+            <b className="text-primary">{maxOrderUsdt > 0 ? maxOrderUsdt.toLocaleString("en-US") + " USDT" : "金额未就绪"}</b>{" "}
             手动做多。若实盘通道已启用，这会真实下单。确认执行？
           </>
         }

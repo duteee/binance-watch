@@ -1,0 +1,205 @@
+"""Run the bundled Windows review app offline in an isolated profile.
+
+Run from the project root with the quant interpreter and websocket-client.
+Set BT_HEADLESS_CHROME if Chrome headless shell is outside Puppeteer's cache.
+Never starts cmd/server or loads production configuration.
+"""
+
+import base64
+import json
+import os
+import re
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+import websocket
+
+root = Path("bin/review-evidence")
+root.mkdir(parents=True, exist_ok=True)
+if not __debug__:
+    raise RuntimeError("Checks require Python assertions")
+exe = os.environ.get("BT_HEADLESS_CHROME") or next(
+    (Path.home() / ".cache/puppeteer/chrome-headless-shell").rglob("chrome-headless-shell.exe"), None
+)
+if not exe:
+    raise RuntimeError("Set BT_HEADLESS_CHROME to a local Chrome headless shell executable")
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = subprocess.Popen(
+        [str(Path("bin/binance-review.exe").resolve()), "-port", str(port)],
+        cwd=tmp,
+        env=dict(os.environ, TEMP=tmp, TMP=tmp),
+        stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    p = subprocess.Popen(
+        [
+            exe,
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--disable-gpu",
+            "--no-proxy-server",
+            "--user-data-dir=" + tmp,
+            "--window-size=736,860",
+            "about:blank",
+        ],
+        stderr=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        for i in range(60):
+            line = p.stderr.readline().decode(errors="ignore")
+            m = re.search(r"ws://127.0.0.1:(\d+)/", line)
+            if m:
+                break
+        page = json.load(urlopen("http://127.0.0.1:" + m[1] + "/json/list"))[0]
+        w = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=5, suppress_origin=True)
+        seq = 0
+
+        def call(method, **kw):
+            global seq
+            seq += 1
+            w.send(json.dumps(dict(id=seq, method=method, params=kw)))
+            while True:
+                res = json.loads(w.recv())
+                if res.get("id") == seq:
+                    return res["result"]
+
+        call("Page.enable")
+        addr = "http://127.0.0.1:" + str(port)
+        for j in range(40):
+            try:
+                if urlopen(addr + "/api/health", timeout=0.3).status == 200:
+                    break
+            except Exception:
+                time.sleep(0.1)
+        call(
+            "Emulation.setDeviceMetricsOverride",
+            width=1440,
+            height=980,
+            deviceScaleFactor=1,
+            mobile=False,
+        )
+        call("Page.navigate", url=addr + "/#risk")
+        time.sleep(0.9)
+
+        def js(src):
+            event = call("Runtime.evaluate", expression=src, returnByValue=True)
+            if event.get("exceptionDetails"):
+                raise Exception(str(event)[:390])
+            return event["result"].get("value")
+
+        def grab(n):
+            (root / (n + ".png")).write_bytes(
+                base64.b64decode(
+                    call(
+                        "Page.captureScreenshot",
+                        format="png",
+                        clip=dict(
+                            x=0,
+                            y=0,
+                            width=390 if n == "narrow" else 1440,
+                            height=800 if n == "narrow" else 980,
+                            scale=1 if n == "narrow" else 0.9,
+                        ),
+                    )["data"]
+                )
+            )
+
+        def text():
+            return js('document.querySelector(".risk-screen")?.innerText') or ""
+
+        def click(label):
+            assert js(
+                "(()=>{const b=Array.from(document.querySelectorAll('.risk-screen button')).find(b=>b.innerText.trim()==="
+                + json.dumps(label)
+                + "&&!b.disabled); if(!b)return false; b.click();return true})()"
+            ), (label, text()[:300])
+            time.sleep(0.25)
+
+        for _ in range(40):
+            if "影子权益" in text():
+                break
+            time.sleep(0.1)
+        print("startup", text()[:150])
+        grab("account")
+        print(
+            "header",
+            js(
+                "Array.from(document.querySelectorAll('header')).map(e=>[e.clientWidth,e.scrollWidth,e.scrollHeight])"
+            ),
+        )
+        assert "影子权益" in text()
+        click("暂停新仓")
+        click("确认操作")
+        time.sleep(0.15)
+        print("halt", text()[:90])
+        assert "禁止新增风险" in text()
+        click("核对后恢复")
+        click("确认操作")
+        assert "禁止新增风险" not in text()
+        for retired in ["期现配对演练", "组合验证", "持续配对", "核对后启用配对", "折扣凯利"]:
+            assert retired not in text(), retired
+        assert "存量退出" not in text()
+        click("故障演练")
+        print("fault", text()[:350])
+        assert "通过" in text()
+        grab("drills")
+        for title in [
+            "正常退出",
+            "薄盘口分批退出",
+            "永续减仓被拒",
+            "永续减仓成交 40%",
+            "减仓回报丢失",
+            "回购回报丢失",
+            "回购失败",
+            "还币回报丢失",
+        ]:
+            click(title)
+            assert (
+                "通过" in text()
+                and "最终核查" in text()
+                and js("document.querySelector('.rd-line.rd-left button[aria-pressed=true]').innerText")
+                == title
+            )
+            if "丢失" in title:
+                assert "查单终态" in text()
+            assert "已核清仓位和负债" in text() and "预置双腿各 10 币" in text()
+        print("offline account, no retired strategy panels, eight exit-only drills OK")
+        for width in [1366, 1024, 390]:
+            call(
+                "Emulation.setDeviceMetricsOverride",
+                width=width,
+                height=800,
+                deviceScaleFactor=1,
+                mobile=False,
+            )
+            time.sleep(0.12)
+            for label in ["故障演练", "账户与风控"]:
+                click(label)
+                assert js(
+                    "Array.from(document.querySelectorAll('.risk-screen,.rd-body')).every(e=>e.scrollWidth<=e.clientWidth)"
+                ), (label, width, text()[:120])
+                assert label in text()
+                if width == 390 and label == "故障演练":
+                    grab("narrow")
+            print(
+                width,
+                js(
+                    "Array.from(document.querySelectorAll('.risk-screen,.rd-body')).map(e=>[e.clientWidth,e.scrollWidth])"
+                ),
+            )
+        w.close()
+    finally:
+        p.terminate()
+        server.terminate()
+        p.wait(timeout=8)
+        server.wait(timeout=8)

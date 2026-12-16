@@ -12,6 +12,8 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"binance-trader/internal/config"
+	"binance-trader/internal/execution"
+	"binance-trader/internal/hedge"
 	"binance-trader/internal/model"
 	"binance-trader/internal/store"
 )
@@ -43,10 +45,12 @@ func (s *Server) handleCandles(c echo.Context) error {
 }
 
 func (s *Server) handleGetConfig(c echo.Context) error {
-	return c.JSON(http.StatusOK, s.cfg.Get())
+	return c.JSON(http.StatusOK, publicConfig(s.cfg.Get()))
 }
 
 func (s *Server) handlePutConfig(c echo.Context) error {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
 	var patch config.Config
 	if err := c.Bind(&patch); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
@@ -58,31 +62,58 @@ func (s *Server) handlePutConfig(c echo.Context) error {
 	patch.Server = cur.Server
 	patch.Market.Feed = cur.Market.Feed
 	patch.Market.Universe = cur.Market.Universe
-	updated, err := s.cfg.Update(patch)
+	var updated config.Config
+	apply := func() (execution.Broker, error) {
+		var err error
+		updated, err = s.cfg.Update(patch)
+		if err != nil {
+			return nil, err
+		}
+		if cur.Execution != updated.Execution && s.OnExecutionSwitch != nil {
+			s.OnExecutionSwitch()
+			return s.CurrentBroker(), nil
+		}
+		return nil, nil
+	}
+	var err error
+	if cur.Execution != patch.Execution {
+		err = s.mgr.WithRoutingChange(apply)
+	} else {
+		_, err = apply()
+	}
 	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	slog.Info("config hot-updated", "version", s.cfg.Version())
-	if cur.Execution.Mode != updated.Execution.Mode && s.OnExecutionSwitch != nil {
-		s.OnExecutionSwitch()
-	}
 	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
-	s.hub.BroadcastEvent("config", updated)
+	s.hub.BroadcastEvent("config", publicConfig(updated))
 	if s.OnUniverseRefresh != nil {
 		// 用独立后台上下文：绑定请求上下文会在响应返回瞬间被取消，刷新必然失败。
 		go s.OnUniverseRefresh(context.Background())
 	}
-	return c.JSON(http.StatusOK, updated)
+	return c.JSON(http.StatusOK, publicConfig(updated))
 }
 
 func (s *Server) handleKillswitch(c echo.Context) error {
 	var body struct {
-		Halted bool `json:"halted"`
+		Halted *bool `json:"halted"`
 	}
 	if err := c.Bind(&body); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
 	}
-	s.mgr.SetHalted(body.Halted, "前端手动操作")
+	if body.Halted == nil {
+		return jsonErr(c, 400, "缺少明确的暂停或恢复指令")
+	}
+	if *body.Halted {
+		s.mgr.SetHalted(true, "前端手动暂停")
+		if s.pair != nil {
+			if err := s.pair.Command(c.Request().Context(), hedge.Control{Action: "pause", Confirm: s.pair.Mode() + "-pause"}); err != nil {
+				return jsonErr(c, 409, err.Error())
+			}
+		}
+	} else if err := s.mgr.Resume("前端人工核对"); err != nil {
+		return jsonErr(c, 409, err.Error())
+	}
 	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	return c.JSON(http.StatusOK, s.Status(c.Request().Context()))
 }
@@ -115,9 +146,12 @@ func (s *Server) handleClosePosition(c echo.Context) error {
 }
 
 func (s *Server) handleCloseAll(c echo.Context) error {
+	if s.pair != nil && s.pair.Mode() == "live" {
+		return jsonErr(c, 409, "请在存量退出页面单独确认双腿紧急退出")
+	}
 	n := s.mgr.CloseAll(c.Request().Context(), "紧急全平")
 	slog.Warn("close all executed from UI", "closed", n)
-	return c.JSON(http.StatusOK, map[string]any{"closed": n})
+	return c.JSON(http.StatusOK, map[string]any{"closed": n, "risk": s.mgr.RiskSnapshot()})
 }
 
 func (s *Server) handleManualOrder(c echo.Context) error {
@@ -174,7 +208,7 @@ func queryLimit(c echo.Context, def int) int {
 }
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin:    func(r *http.Request) bool { return true },
+	CheckOrigin:    validOrigin,
 	ReadBufferSize: 1024, WriteBufferSize: 4096,
 }
 
@@ -215,7 +249,14 @@ func (s *Server) handleSwitchUniverse(c echo.Context) error {
 	if s.OnUniverseSwitch == nil {
 		return jsonErr(c, http.StatusInternalServerError, "universe switching not wired")
 	}
-	if err := s.OnUniverseSwitch(body.Universe); err != nil {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	if err := s.mgr.WithRoutingChange(func() (execution.Broker, error) {
+		if err := s.OnUniverseSwitch(body.Universe); err != nil {
+			return nil, err
+		}
+		return s.CurrentBroker(), nil
+	}); err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	return c.JSON(http.StatusOK, s.Status(c.Request().Context()))
@@ -252,3 +293,5 @@ func (s *Server) handleKlines(c echo.Context) error {
 	}
 	return c.JSON(http.StatusOK, candles)
 }
+
+func publicConfig(c config.Config) config.Config { c.Notify.WebhookURL = ""; return c }

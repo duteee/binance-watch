@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -43,11 +44,11 @@ func (b *mockRunnerBroker) getOrders() []string {
 	return out
 }
 func (b *mockRunnerBroker) PlaceTPSL(_ context.Context, _ model.Position) error { return nil }
-func (b *mockRunnerBroker) CancelOpenOrders(_ context.Context, _ string) error { return nil }
+func (b *mockRunnerBroker) CancelOpenOrders(_ context.Context, _ string) error  { return nil }
 func (b *mockRunnerBroker) FetchPositions(_ context.Context) ([]model.ExchangePosition, error) {
 	return nil, nil
 }
-func (b *mockRunnerBroker) BalanceUSDT(_ context.Context) (float64, error)     { return 100000, nil }
+func (b *mockRunnerBroker) BalanceUSDT(_ context.Context) (float64, error) { return 100000, nil }
 
 func setupTestRunner(t *testing.T, br execution.Broker) (*liveRunner, *market.Engine, *execution.Manager, strategyx.StrategyStore) {
 	t.Helper()
@@ -81,6 +82,7 @@ func setupTestRunner(t *testing.T, br execution.Broker) (*liveRunner, *market.En
 		}
 	})
 	runner = newLiveRunner(eng, mgr, st, hub, nil, cfgMgr, stratStore)
+	t.Cleanup(runner.orders.Wait)
 	return runner, eng, mgr, stratStore
 }
 
@@ -129,14 +131,8 @@ func TestLiveRunnerOnPositionClosedPreventsGhostReverse(t *testing.T) {
 	}
 	runner.tickSession(context.Background(), sess)
 
-	// 等待异步开仓完成
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(mgr.Positions()) == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// A visible position can still be awaiting protection and durable audit.
+	runner.orders.Wait()
 	if len(mgr.Positions()) != 1 {
 		t.Fatal("expected initial LONG position opened")
 	}
@@ -212,6 +208,43 @@ func TestLiveRunnerScaleOutFailureRollsBackDone(t *testing.T) {
 	sess.mu.Unlock()
 	if done {
 		t.Fatal("failed scaleOut must clear ScaleOutDone so next bar can retry")
+	}
+}
+
+func TestFrozenExitSurvivesStrategyRemoval(t *testing.T) {
+	r, eng, mgr, defs := setupTestRunner(t, &mockRunnerBroker{mode: "live"})
+	eng.SetUniverse([]model.SymbolMeta{{Symbol: "BTCUSDT", TickSize: .01, StepSize: .01}})
+	eng.OnTick(model.Tick{Symbol: "BTCUSDT", Price: 100, TS: time.Now()})
+	def := strategyx.DefaultStrategy(r.cfgMgr.Get())
+	def.ID = "frozen"
+	def.Enabled = true
+	def.Scope = strategyx.Scope{Type: "symbol", Symbols: []string{"BTCUSDT"}}
+	if err := defs.Save(def); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := model.Signal{Symbol: "BTCUSDT", Side: "LONG", Price: 100, StrategyID: def.ID, StrategyVersion: def.Version, ExitPolicy: raw}
+	if _, err := mgr.OpenFromSignalWithSize(context.Background(), sig, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := defs.Delete(def.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Recovery with neither an existing session nor a stored definition.
+	r.reload()
+	sess := r.sessions["frozen|BTCUSDT"]
+	if sess == nil || !sess.exitOnly || sess.state.Position == nil || sess.def.Version != def.Version {
+		t.Fatal("orphaned strategy position")
+	}
+	if _, _, err := mgr.ClosePosition(context.Background(), "BTCUSDT", "test"); err != nil {
+		t.Fatal(err)
+	}
+	r.reload()
+	if len(r.sessions) != 0 {
+		t.Fatal("deleted definition reactivated")
 	}
 }
 
@@ -371,14 +404,7 @@ func TestLiveRunnerActivationImmediateShortEntry(t *testing.T) {
 	runner.reload()
 	runner.tickAll(context.Background())
 
-	// executeEntry 在 goroutine 中落单：轮询等待信号与持仓确认落定
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(br.getOrders()) > 0 && len(runner.mgr.Positions()) > 0 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	runner.orders.Wait()
 	orders := br.getOrders()
 	if len(orders) != 1 || orders[0] != "SELL" {
 		t.Fatalf("expected immediate SELL market order on pool activation, got %+v", orders)

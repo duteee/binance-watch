@@ -39,6 +39,8 @@ function validateConfig(d: AppConfig): string[] {
   if (!(r.dailyLossLimitUsdt >= 0)) errs.push("当日亏损熔断不能为负");
   if ((r.dailyLossLimitPct ?? 0) < 0 || (r.dailyLossLimitPct ?? 0) > 100) errs.push("当日回撤比例熔断须在 0~100% 之间");
   if ((r.maxSpreadPct ?? 0) < 0) errs.push("异常价差上限不能为负");
+  if ([r.maxGrossPct??0,r.maxDrawdownPct??0].some(x=>!(x>=0&&x<=100))) errs.push("总敞口和回撤上限须在 0 至 100% 之间");
+  if (d.execution.orderType === "LIMIT_IOC" && !(Number(d.execution.maxSlippageBps) > 0)) errs.push("限价 IOC 必须明确填写正的滑点基点");
   if ((d.execution.maxSlippageBps ?? 0) < 0 || (d.execution.maxSlippageBps ?? 0) > 1000) errs.push("滑点上限须在 0~1000 bps");
   if (!(r.takeProfitPct >= 0)) errs.push("止盈不能为负（0 = 关闭）");
   if (!(r.stopLossPct >= 0)) errs.push("止损不能为负（0 = 关闭）");
@@ -213,13 +215,15 @@ export default function StrategyDrawer({
               <div className="flex-1 overflow-auto min-h-0 px-5 py-4 space-y-5">
                 {cat === "risk" ? (
                   <Section title="风控与执行">
-                    <NumRow label="单笔下单金额 (USDT)" value={d.risk.maxOrderUsdt} onChange={(v) => setR({ maxOrderUsdt: v })} step="100" />
+                    <NumRow label="单笔名义额上限 (USDT)" value={d.risk.maxOrderUsdt} onChange={(v) => setR({ maxOrderUsdt: v })} step="100" />
                     <NumRow label="最大同时持仓 (个)" value={d.risk.maxOpenPositions} onChange={(v) => setR({ maxOpenPositions: Math.round(v) })} step="1" />
+                    <NumRow label="组合总敞口上限 (%)" value={d.risk.maxGrossPct ?? 0} onChange={v=>setR({maxGrossPct:v})} step="1" hint="单市场下单前合计多空名义额，按权益限制，0 关闭" />
+                    <NumRow label="峰值回撤停开 (%)" value={d.risk.maxDrawdownPct ?? 0} onChange={v=>setR({maxDrawdownPct:v})} step="0.5" hint="跨日保留。单市场账户平仓并暂停后才能人工重置，0 关闭" />
                     <NumRow label="当日亏损熔断 (USDT)" value={d.risk.dailyLossLimitUsdt} onChange={(v) => setR({ dailyLossLimitUsdt: v })} step="100" hint="0 = 关闭固定金额熔断" />
-                    <NumRow label="当日权益回撤熔断 (%)" value={d.risk.dailyLossLimitPct ?? 0} onChange={(v) => setR({ dailyLossLimitPct: v })} step="0.5" hint="0 = 关闭；如 5 表示单日亏超总权益 5% 自动熔断" />
+                    <NumRow label="日初权益亏损熔断 (%)" value={d.risk.dailyLossLimitPct ?? 0} onChange={(v) => setR({ dailyLossLimitPct: v })} step="0.5" hint="按 UTC 日初影子权益计算，金额和比例取更严格的限制" />
                     <NumRow label="异常插针价差上限 (%)" value={d.risk.maxSpreadPct ?? 0} onChange={(v) => setR({ maxSpreadPct: v })} step="0.2" hint="0 = 关闭；盘口买卖价差超限则一票否决开仓" />
-                    <NumRow label="止盈 (%)" value={d.risk.takeProfitPct} onChange={(v) => setR({ takeProfitPct: v })} step="0.5" hint="对无策略退出规则的仓位（手动单等）生效" />
-                    <NumRow label="止损 (%)" value={d.risk.stopLossPct} onChange={(v) => setR({ stopLossPct: v })} step="0.5" hint="对无策略退出规则的仓位（手动单等）生效" />
+                    <NumRow label="止盈 (%)" value={d.risk.takeProfitPct} onChange={(v) => setR({ takeProfitPct: v })} step="0.5" hint="仅适用于手动单，策略仓由原策略负责退出" />
+                    <NumRow label="止损 (%)" value={d.risk.stopLossPct} onChange={(v) => setR({ stopLossPct: v })} step="0.5" hint="仅适用于手动单，策略仓由原策略负责退出" />
                     <NumRow label="移动止损 (%)" value={d.risk.trailingStopPct} onChange={(v) => setR({ trailingStopPct: v })} step="0.5" hint="0 = 关闭；峰值浮盈达阈值后回撤同幅度即离场" />
                     {rrRatio > 0 ? (
                       <p className="text-[10px] leading-relaxed text-faint">
@@ -227,7 +231,7 @@ export default function StrategyDrawer({
                         {rrRatio < 1 ? " — 止损幅度大于止盈幅度，胜率需高于 " + (100 / (1 + rrRatio)).toFixed(0) + "% 才不亏（未计手续费/滑点）" : ""}
                       </p>
                     ) : null}
-                    <NumRow label="初始资金 (USDT)" value={d.risk.capitalUsdt} onChange={(v) => setR({ capitalUsdt: v })} step="1000" hint="权益影子基线，重启后生效" />
+                    <NumRow label="初始资金 (USDT)" value={d.risk.capitalUsdt} onChange={(v) => setR({ capitalUsdt: v })} step="1000" hint="仅新建账本生效，已有状态优先恢复上次余额" />
                     <Row label="订单执行方式" hint="LIMIT_IOC 按参考价±滑点上限挂 IOC 限价单防小盘滑点">
                       <select
                         className="w-[128px] h-7 bg-input border border-line text-xs px-1.5 text-body cursor-pointer"
@@ -239,15 +243,14 @@ export default function StrategyDrawer({
                       </select>
                     </Row>
                     {d.execution.orderType === "LIMIT_IOC" ? (
-                      <NumRow label="最大滑点保护 (bps)" value={d.execution.maxSlippageBps ?? 50} onChange={(v) => setE({ maxSlippageBps: Math.round(v) })} step="10" hint="100 bps = 1%；如 50 表示最多承受 0.5% 滑点" />
+                      <NumRow label="最大滑点保护 (bps)" value={d.execution.maxSlippageBps ?? 0} onChange={(v) => setE({ maxSlippageBps: Math.round(v) })} step="10" hint="100 bps = 1%；如 50 表示最多承受 0.5% 滑点" />
                     ) : null}
                     <div>
                       <Label>执行通道</Label>
                       <div className="flex gap-2 text-[11px] leading-relaxed text-warn bg-warn/10 border border-warn/30 px-2.5 py-2">
                         <ShieldAlert className="w-4 h-4 shrink-0 mt-px" />
                         <span>
-                          恒为实盘通道：后端 liveTrading=true 且环境变量配有币安密钥（仅交易权限、禁用提现、绑定 IP 白名单）时真实下单；
-                          未启用时只记录信号、不下单。密钥不会出现在本页面。
+                          实盘需要配置交易凭据、控制令牌和 liveTrading。配置修改后请核对通道状态。
                         </span>
                       </div>
                     </div>

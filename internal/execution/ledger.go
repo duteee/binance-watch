@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"math/big"
 	"time"
 
 	"binance-trader/internal/model"
@@ -27,7 +28,7 @@ func NewLedger(capitalUSDT float64) *Ledger {
 	return &Ledger{cash: capitalUSDT, fees: map[string]feeRec{}, realizedDay: todayKey()}
 }
 
-func todayKey() string { return time.Now().Format("2006-01-02") }
+func todayKey() string { return time.Now().UTC().Format("2006-01-02") }
 
 // RollDayIfNeeded 跨日则清零当日已实现盈亏并返回 true（由 Manager 决定是否解除熔断）。
 func (l *Ledger) RollDayIfNeeded() bool {
@@ -123,10 +124,22 @@ func (l *Ledger) SettlePartial(symbol, side string, qty, entryPx, exitPx float64
 		l.cash += qty*exitPx - closeFee
 	}
 	l.realizedToday += realized
-	if rec.qty-qty <= 1e-12 {
+	if rec.qty <= qty {
 		delete(l.fees, symbol)
 	} else {
-		l.fees[symbol] = feeRec{amount: rec.amount - openFeeLeg, qty: rec.qty - qty}
+		l.fees[symbol] = feeRec{amount: rec.amount - openFeeLeg, qty: remainingQty(rec.qty, qty)}
 	}
 	return realized
+}
+
+// Exchange quantities are decimal strings. Keep 0.3 minus 0.1 equal to the
+// exchange's 0.2 without an epsilon that could erase a real small remainder.
+func remainingQty(before, fill float64) float64 {
+	a, okA := new(big.Rat).SetString(qtyStr(before))
+	b, okB := new(big.Rat).SetString(qtyStr(fill))
+	if !okA || !okB {
+		return before - fill
+	}
+	n, _ := a.Sub(a, b).Float64()
+	return n
 }

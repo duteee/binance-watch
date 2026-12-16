@@ -4,6 +4,14 @@ import type {
 } from "./types";
 import { clientLog } from "./logger";
 
+import type { RiskSnapshot } from "./risk";
+import type { Drill, WorkerReply } from "./supervision";
+
+// Memory only. Never put the token into query keys, persisted settings or URLs.
+let controlToken = "";
+export function setControlToken(token: string) { controlToken = token; }
+export function hasControlToken() { return !!controlToken; }
+
 const httpLogAt = new Map<string, number>();
 function logHttpFailure(path: string, status: number, msg: string): void {
   const key = path + "|" + status;
@@ -15,7 +23,7 @@ function logHttpFailure(path: string, status: number, msg: string): void {
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(controlToken ? { Authorization: "Bearer " + controlToken } : {}) },
     ...init
   });
   if (!r.ok) {
@@ -31,6 +39,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  pairWorker:()=>req<WorkerReply>("/api/pairs/worker"),
+  drill:(scenario:string)=>req<Drill>("/api/pairs/drill",{method:"POST",body:JSON.stringify({scenario})}),
+  workerCommand:(mode:string,action:string,symbol?:string,txId?:string,requestId?:string)=>req<WorkerReply>("/api/pairs/command",{method:"POST",body:JSON.stringify({action,symbol,txId,requestId,confirm:mode+"-"+action})}),
+  accountControl:(action:string,symbol?:string,orderId?:string)=>req<RiskSnapshot>("/api/risk/review",{method:"POST",body:JSON.stringify({action,symbol,orderId,confirm:"account-"+action})}),
+  risk: () => req<RiskSnapshot>("/api/risk"),
   status: () => req<Status>("/api/status"),
   symbols: () => req<Snapshot[]>("/api/symbols"),
   candles: (symbol: string, limit = 90) =>
@@ -55,7 +68,7 @@ export const api = {
       body: JSON.stringify({ reason })
     }),
   closeAll: () =>
-    req<{ closed: number }>("/api/positions/close-all", { method: "POST", body: "{}" }),
+    req<{ closed: number; risk: RiskSnapshot }>("/api/positions/close-all", { method: "POST", body: "{}" }),
   manualOrder: (symbol: string, side: string, usdt: number) =>
     req<Order>("/api/orders/manual", { method: "POST", body: JSON.stringify({ symbol, side, usdt }) }),
   orders: (limit = 100) => req<Order[]>("/api/orders?limit=" + limit),

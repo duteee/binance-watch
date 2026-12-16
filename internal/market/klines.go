@@ -40,13 +40,19 @@ func (f *BinanceFeed) Klines(ctx context.Context, symbol, interval string, limit
 		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
 			continue
 		}
+		var quote float64
+		if len(row) > 7 {
+			raw, _ := row[7].(string)
+			quote = util.ParseFloat(raw)
+		}
 		out = append(out, model.Candle{
-			TS:    int64(otF) / 1000,
-			Open:  util.ParseFloat(openS),
-			High:  util.ParseFloat(highS),
-			Low:   util.ParseFloat(lowS),
-			Close: util.ParseFloat(closeS),
-			Vol:   util.ParseFloat(volS),
+			QuoteVolume: quote,
+			TS:          int64(otF) / 1000,
+			Open:        util.ParseFloat(openS),
+			High:        util.ParseFloat(highS),
+			Low:         util.ParseFloat(lowS),
+			Close:       util.ParseFloat(closeS),
+			Vol:         util.ParseFloat(volS),
 		})
 	}
 	return out, nil
