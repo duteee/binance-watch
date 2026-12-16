@@ -13,7 +13,7 @@ import download
 import maintain
 from public_data import check_symbol
 from quality import atomic_write
-from transfers import normalize_proxy
+from data_proxy import normalize_proxy
 
 
 SETTINGS = download.HERE / ".ui-settings.json"
@@ -22,7 +22,7 @@ CHECKS = {"标准检查": [], "联网复核缺口": ["--verify-gaps"], "仅检�
 DEFAULTS = {
     "market": next(iter(MARKETS)), "days": "90", "workers": "16", "offline_workers": "4",
     "cache": str(download.HERE / "cache"), "output": str(download.HERE / "output"),
-    "dataset": "", "clock": "20:00", "check": next(iter(CHECKS)), "proxy": "",
+    "dataset": "", "clock": "20:00", "check": next(iter(CHECKS)), "proxy": "", "ca_file": "",
     "symbols": "", "min": "0", "max": "0", "end": "", "offline_days": "全部",
     "offline_symbols": "", "offline_end": "",
 }
@@ -127,8 +127,11 @@ def prepare(mode, values, preview=False):
             argv += ["--min-volume", str(low), "--max-volume", str(high)]
     else:
         raise ValueError("未知任务")
-    if "--offline" not in argv and values.get("proxy"):
-        argv += ["--proxy", normalize_proxy(values["proxy"])]
+    if "--offline" not in argv:
+        if values.get("proxy"):
+            argv += ["--proxy", normalize_proxy(values["proxy"])]
+        if values.get("ca_file"):
+            argv += ["--ca-file", values["ca_file"]]
     if preview:
         argv.append("--dry-run")
     return Job(mode, [*argv, "--output", str(dataset)], dataset, preview)

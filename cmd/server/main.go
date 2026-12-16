@@ -51,7 +51,7 @@ func run() error {
 		if *pairLive {
 			return fmt.Errorf("行情代理仅支持只读监控模式")
 		}
-		slog.Info("公开行情 REST 和 WebSocket 已配置 HTTP 代理")
+		slog.Info("公开行情和通知仅代理外网请求", "scheme", proxy.Scheme)
 	}
 	if *pairLive && (*pairFile == "" || cfg.Binance.LiveTrading || os.Getenv("BT_CONTROL_TOKEN") == "") {
 		return fmt.Errorf("存量实盘退出需原配置、控制令牌且单市场实盘关闭")
@@ -73,7 +73,7 @@ func run() error {
 
 	eng := market.NewEngine()
 	hub := api.NewHub()
-	nt := notify.New(cfg.Notify.WebhookURL)
+	nt := notify.New(cfg.Notify.WebhookURL, cfg.PublicTransport())
 
 	// 执行通道装配：按当前市场与密钥状态构建；市场切换时以 buildBroker 重建。
 	buildBroker := func() execution.Broker {

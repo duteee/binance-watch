@@ -24,20 +24,23 @@ go run ./cmd/review
 
 ## 配置
 
-后端读取 [configs/config.json](configs/config.json)，同名配置以[环境变量](.env.example)为准。仓库当前配置选择 `futures`，成交额上下限和监控数量上限均为 `0`，实盘开关关闭。
+后端读取 [configs/config.json](configs/config.json)，可通过[环境变量](.env.example)覆盖常规配置。代理优先使用手动指定的地址。仓库当前配置选择 `futures`，成交额上下限和监控数量上限均为 `0`，实盘开关关闭。
 
 | 配置项 | 含义 |
 | --- | --- |
 | `market.universe` / `BT_UNIVERSE` | 行情市场，可选 `spot`、`futures`、`coinm`、`options`、`margin` |
 | `market.minQuoteVolume24h`、`market.maxQuoteVolume24h`、`market.maxSymbols` | 24 小时成交额下限、上限和监控数量上限，`0` 关闭对应限制 |
-| `market.proxyUrl` / `BT_MARKET_PROXY` | 只读公开行情的 HTTP 代理，修改后重启后端 |
+| `market.proxyUrl` | 只读服务的外网代理，修改后重启后端 |
 | `scanner` / `risk` | 雷达指标窗口、告警阈值和风险限制 |
 
-### 公开行情代理
+### 外网代理
 
-地址示例为 `http://127.0.0.1:7890`。代理须支持 HTTP CONNECT，地址不能包含账号或密码。未指定时沿用原网络设置，指定后连接失败会报错，不回退直连。
+只读服务的公开行情 REST、WebSocket 和通知（Webhook、Telegram）按目标地址选择代理。连接失败不回退直连。前端访问后端、入站连接、Redis、私有账户和订单连接不使用这项配置。实盘和存量实盘退出模式不支持此配置。
 
-代理仅覆盖公开行情 REST 和 WebSocket，不影响账户、订单、通知或前端请求。实盘及存量实盘退出模式不支持该配置。前端配置接口不返回代理地址，也不接受修改。[数据助手的代理设置](binance_qlib/README.md#网络代理)独立保存。
+- 在 `market.proxyUrl` 填写 `socks5://127.0.0.1:1080` 或 `http://127.0.0.1:7890`。支持 `socks5h://`，两种 SOCKS5 写法均由代理解析目标域名。地址不接受账号和密码。
+- 地址为空时依次读取 `socks5_proxy`、`https_proxy`、`http_proxy`、`all_proxy`，取首个非空值，兼容大写。环境变量模式支持 `no_proxy` 排除指定域名、IP 和网段。
+- 回环、私有和链路本地 IP、单段主机名及 `.local`、`.lan`、`.internal` 等内网名称直连。自定义内网域名请在环境变量模式下加入 `no_proxy`。判断依据是请求目标，代理本身可以位于本机。
+- 前端配置接口不返回或修改代理地址。[数据助手](binance_qlib/README.md#网络代理)独立保存窗口设置，可复用上述环境变量。
 
 ## 项目结构
 
@@ -68,7 +71,7 @@ binance-trader/
 │   ├── model/model.go                  行情、信号与状态等共享类型
 │   ├── config/config.go                配置加载、校验与持久化
 │   ├── config/config_test.go           默认配置与热更新测试
-│   ├── config/market_proxy.go          公开行情代理配置
+│   ├── config/market_proxy.go          只读服务外网代理与内网判断
 │   ├── market/engine.go                行情滑动窗口与分钟 K 线聚合
 │   ├── market/engine_test.go           窗口指标测试
 │   ├── market/binance.go               公开行情 REST 接口与请求权重
@@ -152,7 +155,9 @@ binance-trader/
 │   ├── download.py                     下载与离线转换入口
 │   ├── maintain.py                     完整性检查、增量和定时更新
 │   ├── public_data.py                  公开行情与归档缓存
-│   ├── transfers.py                    下载线程池、代理与重试
+│   ├── transfers.py                    下载线程池与重试
+│   ├── data_proxy.py                   HTTP 和 SOCKS5 代理与内网判断
+│   ├── data_tls.py                     HTTPS 证书验证与可信 CA 配置
 │   ├── quality.py                      分钟覆盖率与缺口报告
 │   └── qlib_bin.py                     Qlib 二进制文件读写
 ├── data/                               本地运行数据，不入库

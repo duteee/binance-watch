@@ -182,6 +182,7 @@ class DownloadTests(unittest.TestCase):
             if file.is_file() and file.name != "report.json":
                 self.assertEqual(file.read_bytes(), (self.root / "True" / file.relative_to(serial)).read_bytes())
 
+    @patch("data_proxy.proxy_environment", new=lambda: ("", ""))
     def test_archive_connection_reused_and_closed(self):
         url = f"https://{transfers.ARCHIVE_HOST}/data/sample.zip"
         with patch("transfers.getproxies", return_value={}), patch("transfers.HTTPSConnection") as https:
@@ -196,6 +197,7 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(connection.request.call_count, 2)
             connection.close.assert_called_once()
 
+    @patch("data_proxy.proxy_environment", new=lambda: ("", ""))
     def test_host_backoff_and_retry(self):
         now = [0]
         def advance(seconds):
@@ -204,7 +206,7 @@ class DownloadTests(unittest.TestCase):
         url = "https://example.invalid/file"
         busy = HTTPError(url, 429, "rate limited", {"Retry-After": "3"}, None)
         with transfers.DownloadPool(2) as pool, patch("transfers.time.monotonic", lambda: now[0]), \
-                patch("transfers.time.sleep", advance), patch("transfers.read_url", side_effect=[busy, b"abc"]):
+                patch("transfers.time.sleep", advance), patch.object(pool, "_read_url", side_effect=[busy, b"abc"]):
             self.assertEqual(transfers.get(url, pool), b"abc")
             self.assertEqual(now[0], 3)
             self.assertEqual(pool.received, 3)

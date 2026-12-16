@@ -2,7 +2,6 @@
 
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -12,7 +11,8 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from maintain import BEIJING, next_run
 from quality import LABELS
-from transfers import PROXY_ENV, normalize_proxy
+from data_proxy import normalize_proxy, proxy_environment
+from data_tls import create_tls_context
 from ui_jobs import CHECKS, MARKETS, execute, folder, load_settings, prepare, save_settings
 from ui_platform import choose_font, reveal_folder
 
@@ -368,34 +368,60 @@ class Assistant:
                                           for k, v in edits.items()]).pack(side="left")
 
     def refresh_proxy(self):
-        status = "已指定" if self.v["proxy"].get() else "环境" if os.getenv(PROXY_ENV) else "默认"
+        status = "已指定" if self.v["proxy"].get() else "环境" if proxy_environment()[0] else "默认"
         self.proxy_btn.configure(text=f"网络代理  ·  {status}")
 
     def proxy_settings(self):
-        win = dialog(self.root, "网络代理", 470, 244)
+        win = dialog(self.root, "网络代理", 510, 385)
         body = tk.Frame(win, bg=WHITE)
         body.pack(fill="both", expand=True, padx=24, pady=20)
-        label(body, "HTTP 代理地址", 15, INK, True).pack(anchor="w")
+        label(body, "HTTP 或 SOCKS5 代理地址", 15, INK, True).pack(anchor="w")
         value = tk.StringVar(win, self.v["proxy"].get())
         field = entry(body, value)
         field.pack(fill="x", ipady=8, pady=(9, 8))
         field.focus_set()
-        label(body, "例如 http://127.0.0.1:7890，地址中请勿填写账号或密码。", 13, MUTED).pack(anchor="w")
-        default = f"环境变量 {PROXY_ENV}" if os.getenv(PROXY_ENV) else "系统网络设置"
+        label(body, "http://127.0.0.1:7890    或    socks5://127.0.0.1:1080", 13, MUTED).pack(anchor="w")
+        label(body, "仅代理外网请求，本机和内网直连。请勿填写账号密码。", 13, MUTED).pack(anchor="w", pady=3)
+        source = proxy_environment()[0]
+        default = f"环境变量 {source}" if source else "系统网络设置"
         label(body, f"留空使用{default}。", 13, MUTED).pack(anchor="w", pady=3)
+        label(body, "可信 CA 证书（可选）", 15, INK, True).pack(anchor="w", pady=(14, 7))
+        ca_file = tk.StringVar(win, self.v["ca_file"].get())
+        row = tk.Frame(body, bg=WHITE)
+        row.pack(fill="x")
+        cert = entry(row, ca_file)
+        cert.pack(side="left", expand=True, fill="x", ipady=8)
+
+        def browse_ca():
+            path = filedialog.askopenfilename(parent=win, title="选择可信 CA 证书",
+                                               filetypes=[("CA 证书", "*.pem *.crt *.cer *.der"), ("所有文件", "*")])
+            if path:
+                ca_file.set(path)
+                cert.xview_moveto(1)
+
+        button(row, "浏览…", browse_ca).pack(side="left", padx=(10, 0))
+        label(body, "仅选择已核实来源的 CA 证书。留空使用默认信任库。", 13, MUTED).pack(anchor="w", pady=(7, 3))
         label(body, "保存后从下一次联网任务起生效，包含定时更新。", 13, MUTED).pack(anchor="w")
 
         def apply():
             try:
                 proxy = normalize_proxy(value.get())
+                path = ca_file.get().strip()
+                if path:
+                    create_tls_context(path)
             except ValueError as exc:
                 return messagebox.showerror("网络代理", str(exc), parent=win)
             self.v["proxy"].set(proxy)
+            self.v["ca_file"].set(path)
             self.refresh_proxy()
             self.save()
             win.destroy()
 
-        button(body, "恢复默认", lambda: value.set("")).pack(side="left")
+        def reset():
+            value.set("")
+            ca_file.set("")
+
+        button(body, "恢复默认", reset).pack(side="left")
         button(body, "保存", apply, True).pack(side="right")
         win.bind("<Return>", lambda _: apply())
         win.bind("<Escape>", lambda _: win.destroy())
@@ -440,7 +466,8 @@ class Assistant:
             return
         try:
             if scheduled:
-                job = prepare("update", {**scheduled, "proxy": self.v["proxy"].get()})
+                network = {key: self.v[key].get() for key in ("proxy", "ca_file")}
+                job = prepare("update", {**scheduled, **network})
             else:
                 job = prepare(self.mode, self.values(), preview)
         except (ValueError, OSError) as exc:

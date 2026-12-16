@@ -1,19 +1,31 @@
 package config
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
+func clearProxyEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"socks5_proxy", "https_proxy", "http_proxy", "all_proxy", "no_proxy", "REQUEST_METHOD"} {
+		t.Setenv(key, "")
+		t.Setenv(strings.ToUpper(key), "")
+	}
+}
+
 func TestMarketProxyValidation(t *testing.T) {
+	clearProxyEnv(t)
 	cfg := Default()
 	for raw, want := range map[string]string{
-		"":                      "",
-		" localhost:8080 ":      "http://localhost:8080",
-		"http://[::1]:1234/":    "http://[::1]:1234",
-		"http://127.0.0.1:7890": "http://127.0.0.1:7890",
+		"":                         "",
+		" localhost:8080 ":         "http://localhost:8080",
+		"http://[::1]:1234/":       "http://[::1]:1234",
+		"http://127.0.0.1:7890":    "http://127.0.0.1:7890",
+		"socks5h://localhost:1080": "socks5://localhost:1080",
+		"socks5://[::1]:1080":      "socks5://[::1]:1080",
 	} {
 		cfg.Market.ProxyURL = raw
 		got, err := cfg.MarketProxy()
@@ -28,18 +40,19 @@ func TestMarketProxyValidation(t *testing.T) {
 			t.Fatal("invalid proxy accepted or echoed")
 		}
 	}
-	t.Setenv("BT_MARKET_PROXY", "invalid")
+	t.Setenv("socks5_proxy", "invalid")
 	if _, err := Load(""); err == nil {
 		t.Fatal("invalid proxy did not stop startup")
 	}
 }
 
 func TestMarketProxyEnvironmentDoesNotOverwriteFile(t *testing.T) {
+	clearProxyEnv(t)
 	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"market":{"proxyUrl":"localhost:8111"}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"market":{"proxyUrl":""}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("BT_MARKET_PROXY", "http://localhost:8222")
+	t.Setenv("http_proxy", "http://localhost:8222")
 	mgr, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -53,13 +66,54 @@ func TestMarketProxyEnvironmentDoesNotOverwriteFile(t *testing.T) {
 	if err != nil || proxy == nil || proxy.Host != "localhost:8222" {
 		t.Fatalf("runtime proxy: %v, %v", proxy, err)
 	}
-	t.Setenv("BT_MARKET_PROXY", "")
+	t.Setenv("http_proxy", "")
 	reloaded, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	proxy, err = reloaded.Get().MarketProxy()
-	if err != nil || proxy == nil || proxy.Host != "localhost:8111" {
+	if err != nil || proxy != nil {
 		t.Fatalf("file proxy: %v, %v", proxy, err)
+	}
+}
+
+func TestMarketProxyPriorityAndBypass(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("no_proxy", "corp.example,edge.example:8443,198.51.100.0/24")
+	for _, entry := range []struct{ key, value, want string }{
+		{"ALL_PROXY", "socks5h://localhost:1080", "socks5://localhost:1080"},
+		{"http_proxy", "localhost:7890", "http://localhost:7890"},
+		{"HTTPS_PROXY", "http://localhost:7891", "http://localhost:7891"},
+		{"socks5_proxy", "localhost:1081", "socks5://localhost:1081"},
+	} {
+		t.Setenv(entry.key, entry.value)
+		mgr, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := mgr.Get()
+		checkProxy := func(host, want string) {
+			t.Helper()
+			req, err := http.NewRequest("GET", "https://"+host+"/test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := cfg.PublicTransport().Proxy(req)
+			if err != nil || (got == nil) != (want == "") || (got != nil && got.String() != want) {
+				t.Fatalf("%s for %s got %v, %v, want %s", entry.key, host, got, err, want)
+			}
+		}
+		checkProxy("public.example", entry.want)
+		checkProxy("notcorp.example", entry.want)
+		checkProxy("edge.example", entry.want)
+		for _, local := range []string{"corp.example", "test.corp.example", "edge.example:8443", "198.51.100.4"} {
+			checkProxy(local, "")
+		}
+		cfg.Market.ProxyURL = "socks5://localhost:9999"
+		checkProxy("public.example", cfg.Market.ProxyURL)
+		for _, local := range []string{"localhost:1234", "127.0.0.2", "[::1]", "[fd00::1]", "[::ffff:10.1.1.1]",
+			"10.1.2.3", "192.168.4.1", "172.31.1.2", "169.254.1.2", "redis", "status.local", "host.internal"} {
+			checkProxy(local, "")
+		}
 	}
 }

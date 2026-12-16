@@ -24,12 +24,15 @@ type notifyMsg struct{ title, text string }
 
 const notifyQueueSize = 128
 
-func New(webhookFromConfig string) *Notifier {
+func New(webhookFromConfig string, transport *http.Transport) *Notifier {
 	wh := webhookFromConfig
 	if v := os.Getenv("BT_WEBHOOK_URL"); v != "" {
 		wh = v
 	}
 	n := &Notifier{webhook: wh, client: &http.Client{Timeout: 5 * time.Second}, queue: make(chan notifyMsg, notifyQueueSize)}
+	if transport != nil {
+		n.client.Transport = transport
+	}
 	go n.worker()
 	return n
 }

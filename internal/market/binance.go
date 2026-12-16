@@ -91,11 +91,8 @@ func NewBinanceFeed(cfg config.Config) *BinanceFeed {
 		cfg: cfg, http: &http.Client{Timeout: 15 * time.Second},
 		wt: NewWeightTracker(cfg.Binance.WeightLimitPerMin), cumVol: map[string]float64{},
 	}
-	if proxy, err := cfg.MarketProxy(); proxy != nil || err != nil {
-		// 仅读取启动配置。隔离到该行情实例，不改变其他客户端或进程级代理。
-		f.proxy = func(*http.Request) (*url.URL, error) { return proxy, err }
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = f.proxy
+	if transport := cfg.PublicTransport(); transport != nil {
+		f.proxy = transport.Proxy
 		f.http.Transport = transport
 	}
 	return f

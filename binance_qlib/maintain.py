@@ -16,7 +16,7 @@ from public_data import (MARKETS, cached_listings, check_symbol, exchange_info, 
                          public_minutes)
 from qlib_bin import blank_columns, calendar_minutes, day_start, read_columns
 from quality import atomic_write, coverage, describe, save_report
-from transfers import add_proxy_option, transfer_pool
+from transfers import add_network_options, transfer_pool
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -211,7 +211,7 @@ def next_run(now, at):
 
 def main(argv=None, *, cancel=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    add_proxy_option(parser)
+    add_network_options(parser)
     parser.add_argument("--output", type=Path, required=True, help="已有 Qlib 目录，必须包含 report.json")
     parser.add_argument("--cache", type=Path, default=HERE / "cache", help="原始行情缓存根目录")
     parser.add_argument("--workers", type=int, default=16)

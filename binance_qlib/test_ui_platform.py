@@ -90,19 +90,26 @@ class TkTests(unittest.TestCase):
         self.assertEqual(proxy_dialog.title(), "网络代理")
         body = proxy_dialog.winfo_children()[0]
         field, = [w for w in body.winfo_children() if isinstance(w, tk.Entry)]
-        field.insert(0, "127.0.0.1:7890")
-        with patch("desktop.save_settings") as save:
+        field.insert(0, "socks5://127.0.0.1:1080")
+        with patch("desktop.save_settings") as save, patch("desktop.create_tls_context") as validate, \
+                patch("desktop.filedialog.askopenfilename", return_value="local-test-ca.pem"):
+            row = next(w for w in body.winfo_children() if isinstance(w, tk.Frame))
+            next(w for w in row.winfo_children() if w.winfo_class() == "TButton").invoke()
             next(w for w in body.winfo_children() if w.winfo_class() == "TButton" and w["text"] == "保存").invoke()
-        self.assertEqual(save.call_args.args[0]["proxy"], "http://127.0.0.1:7890")
+        validate.assert_called_once_with("local-test-ca.pem")
+        self.assertEqual(save.call_args.args[0]["ca_file"], "local-test-ca.pem")
+        self.assertEqual(save.call_args.args[0]["proxy"], "socks5://127.0.0.1:1080")
         self.assertIn("已指定", app.proxy_btn["text"])
         with TemporaryDirectory() as tmp, patch("desktop.save_settings"), patch("desktop.Thread"):
             (Path(tmp) / "report.json").write_text("{}")
             app.v["dataset"].set(tmp)
             app.toggle_schedule()
             app.v["proxy"].set("localhost:8081")
+            app.v["ca_file"].set("new-ca.pem")
             app.start(scheduled=app.schedule)
             args = app.job.argv
             self.assertEqual(args[args.index("--proxy") + 1], "http://localhost:8081")
+            self.assertEqual(args[args.index("--ca-file") + 1], "new-ca.pem")
             self.assertTrue(app.proxy_btn.instate(["disabled"]))
             app.finish(0)
             app.toggle_schedule()

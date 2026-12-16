@@ -2,11 +2,17 @@ package market
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"binance-trader/internal/config"
 )
@@ -62,5 +68,106 @@ func TestNoMarketProxyKeepsOriginalClients(t *testing.T) {
 	f := NewBinanceFeed(config.Default())
 	if f.http.Transport != nil || f.proxy != nil {
 		t.Fatal("empty proxy changed default routing")
+	}
+}
+
+// 测试代理只记录目标地址，然后直接交给本机测试服务，绝不转发到外部。
+type socksProbe struct {
+	net.Listener
+	seen chan string
+}
+
+func (s *socksProbe) Accept() (net.Conn, error) {
+	conn, err := s.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	host, err := readSocksTarget(conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	s.seen <- host
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
+}
+
+func readSocksTarget(conn net.Conn) (string, error) {
+	buf := make([]byte, 257)
+	if _, err := io.ReadFull(conn, buf[:3]); err != nil || string(buf[:3]) != "\x05\x01\x00" {
+		return "", errors.New("expected SOCKS5 greeting")
+	}
+	if _, err := conn.Write([]byte{5, 0}); err != nil {
+		return "", err
+	}
+	if _, err := io.ReadFull(conn, buf[:5]); err != nil || string(buf[:4]) != "\x05\x01\x00\x03" {
+		return "", errors.New("expected SOCKS5 domain request")
+	}
+	n := int(buf[4])
+	if _, err := io.ReadFull(conn, buf[:n+2]); err != nil {
+		return "", err
+	}
+	target := fmt.Sprintf("%s:%d", buf[:n], binary.BigEndian.Uint16(buf[n:n+2]))
+	_, err := conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 80})
+	return target, err
+}
+
+func TestPublicFeedSOCKS5ProxyAndLoopback(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			up := websocket.Upgrader{}
+			conn, err := up.Upgrade(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		_, _ = io.WriteString(w, "{}")
+	})
+	server := httptest.NewUnstartedServer(handler)
+	probe := &socksProbe{Listener: server.Listener, seen: make(chan string, 8)}
+	server.Listener = probe
+	server.Start()
+	defer server.Close()
+
+	cfg := config.Default()
+	cfg.Market.ProxyURL = "socks5h://" + probe.Addr().String()
+	cfg.Binance.APIBase = "http://public.invalid"
+	f := NewBinanceFeed(cfg)
+	defer f.http.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := f.getJSON(ctx, "/example", 1, false, &struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		conn, err := f.dialWS(ctx, "ws://stream.invalid:9443/ws")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	local := httptest.NewServer(handler)
+	defer local.Close()
+	cfg.Binance.APIBase = local.URL
+	f.SetConfig(cfg)
+	if err := f.getJSON(ctx, "/local", 1, false, &struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"public.invalid:80", "stream.invalid:9443", "stream.invalid:9443"} {
+		select {
+		case got := <-probe.seen:
+			if got != want {
+				t.Fatalf("SOCKS5 target %s, want %s", got, want)
+			}
+		default:
+			t.Fatalf("missing SOCKS5 target %s", want)
+		}
+	}
+	if len(probe.seen) != 0 {
+		t.Fatal("loopback request went through proxy")
 	}
 }

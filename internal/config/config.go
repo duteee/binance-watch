@@ -110,9 +110,11 @@ func (c Config) VolatilityWindow() time.Duration {
 }
 
 type MarketConfig struct {
-	Feed               string   `json:"feed"`
-	ProxyURL           string   `json:"proxyUrl"`
-	proxyOverride      string   // 环境变量仅供当前进程使用，不能随配置热更新写回文件。
+	Feed               string `json:"feed"`
+	ProxyURL           string `json:"proxyUrl"`
+	proxyEnv           string // 环境变量仅供当前进程使用，不能随配置热更新写回文件。
+	proxySource        string
+	noProxy            string
 	Universe           string   `json:"universe"`
 	MaxQuoteVolume24h  float64  `json:"maxQuoteVolume24h"`
 	MinQuoteVolume24h  float64  `json:"minQuoteVolume24h"`
@@ -240,7 +242,7 @@ func Load(path string) (*Manager, error) {
 }
 
 func applyEnv(c *Config) {
-	c.Market.proxyOverride = os.Getenv("BT_MARKET_PROXY")
+	c.Market.loadProxyEnv()
 	if v := os.Getenv("BT_ADDR"); v != "" {
 		c.Server.Addr = v
 	}

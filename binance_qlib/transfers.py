@@ -3,75 +3,45 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from http.client import HTTPException, HTTPSConnection
-import os
 import ssl
 from threading import Lock, local
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import BaseHandler, ProxyHandler, build_opener, getproxies, urlopen
+from urllib.request import HTTPSHandler, ProxyHandler, build_opener, getproxies
+
+from data_proxy import DataHTTPSHandler, SecureRedirect, resolve_proxy
+from data_tls import certificate_error, create_tls_context
 
 
 ARCHIVE_HOST = "data.binance.vision"
-PROXY_ENV = "BT_MARKET_PROXY"
 
 
-def normalize_proxy(value):
-    """只允许不含账号密码的 HTTP 代理，避免凭据进入本地设置和任务日志。"""
-    value = value.strip()
-    if not value:
-        return ""
-    try:
-        parts = urlsplit(value if "://" in value else "http://" + value)
-        if (parts.scheme == "http" and parts.hostname and parts.port and parts.username is None
-                and parts.path in ("", "/") and not any(ch in value for ch in "?#\\%")
-                and all(32 < ord(ch) < 127 for ch in value)):
-            return "http://" + parts.netloc
-    except ValueError:
-        pass
-    raise ValueError("代理地址应为 http://主机:端口，不含账号、密码或路径")
-
-
-def add_proxy_option(parser):
-    parser.add_argument("--proxy", help=f"公开数据 HTTP 代理，例如 http://127.0.0.1:7890，默认读取 {PROXY_ENV}")
+def add_network_options(parser):
+    parser.add_argument("--proxy", help="公开数据代理，支持 http://主机:端口 和 socks5://主机:端口")
+    parser.add_argument("--ca-file", help="额外信任的 CA 证书文件（PEM 或 DER），仅本次任务生效")
 
 
 def transfer_pool(args):
     if args.offline:
         return nullcontext(None)
-    proxy = (args.proxy or "").strip() or os.getenv(PROXY_ENV, "").strip()
-    pool = DownloadPool(args.workers, proxy)
-    if proxy:
-        print("公开数据使用指定的 HTTP 代理", flush=True)
+    pool = DownloadPool(args.workers, args.proxy or "", args.ca_file)
+    if pool._proxy.scheme:
+        note = "，按 no_proxy 排除指定目标" if pool._bypass else ""
+        print(f"公开数据使用 {pool._proxy.scheme.upper()} 代理{note}", flush=True)
     return pool
 
 
-class _Tunnel(BaseHandler):
-    """为每个 HTTPS 请求设置 CONNECT，包括重定向。显式配置不受系统 NO_PROXY 影响。"""
-
-    def __init__(self, address):
-        self.address = address
-
-    def https_request(self, request):
-        request.set_proxy(self.address, "http")
-        return request
-
-    def http_request(self, request):
-        raise ValueError("拒绝将公开数据请求重定向到非 HTTPS 地址")
-
-    ftp_open = http_request
-
-
 class DownloadPool:
-    def __init__(self, workers, proxy=""):
-        self._proxy = urlsplit(normalize_proxy(proxy))
+    def __init__(self, workers, proxy="", ca_file=None):
+        self._proxy, self._bypass = resolve_proxy(proxy)
+        self._tls = create_tls_context(ca_file)
         self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="archive")
         self._thread = local()
         self._lock = Lock()
         self._connections = []
         self._resume_at = {}
         self._reuse = bool(self._proxy.netloc) or not getproxies().get("https")
-        self._tls = ssl.create_default_context()
         self.received = 0
 
     def __enter__(self):
@@ -95,24 +65,32 @@ class DownloadPool:
             self._resume_at[host] = max(self._resume_at.get(host, 0), time.monotonic() + delay)
 
     def _read_url(self, url):
-        if not self._proxy.netloc:
-            return read_url(url)
         opener = getattr(self._thread, "opener", None)
         if opener is None:
-            opener = build_opener(ProxyHandler({}), _Tunnel(self._proxy.netloc))
+            if self._proxy.netloc:
+                opener = build_opener(ProxyHandler({}), SecureRedirect(), self._handler())
+            else:
+                opener = build_opener(SecureRedirect(), HTTPSHandler(context=self._tls))
             self._thread.opener = opener
         with opener.open(url, timeout=30) as response:
             return response.read()
 
+    def _handler(self):
+        # urllib 的处理器持有所属 opener，每个线程使用独立实例。
+        if not hasattr(self._thread, "handler"):
+            self._thread.handler = DataHTTPSHandler(self._proxy, self._bypass, self._tls)
+        return self._thread.handler
+
     def read(self, url):
         parts = urlsplit(url)
+        if parts.scheme != "https":
+            raise ValueError("公开数据仅接受 HTTPS 目标")
         self.wait_for_host(parts.netloc)
         if self._reuse and parts.scheme == "https" and parts.netloc == ARCHIVE_HOST:
             connection = getattr(self._thread, "connection", None)
             if connection is None:
                 if self._proxy.netloc:
-                    connection = HTTPSConnection(self._proxy.hostname, self._proxy.port, timeout=30, context=self._tls)
-                    connection.set_tunnel(ARCHIVE_HOST, 443)
+                    connection = self._handler().connection(ARCHIVE_HOST)
                 else:
                     connection = HTTPSConnection(ARCHIVE_HOST, timeout=30, context=self._tls)
                 self._thread.connection = connection
@@ -137,25 +115,27 @@ class DownloadPool:
         return data
 
 
-def read_url(url):
-    with urlopen(url, timeout=30) as response:
-        return response.read()
-
-
 def get(url: str, pool: DownloadPool | None = None) -> bytes:
+    if pool is None:
+        with DownloadPool(1) as local_pool:
+            return get(url, local_pool)
     for attempt in range(4):
         delay = 2**attempt
         try:
-            return pool.read(url) if pool else read_url(url)
+            return pool.read(url)
         except HTTPError as exc:
             retry = (exc.headers or {}).get("Retry-After", "")
             if retry.isdigit():
                 delay = max(delay, int(retry))
-            if pool and exc.code in (429, 503):
+            if exc.code in (429, 503):
                 pool.pause_host(urlsplit(url).netloc, delay)
             if attempt == 3 or (exc.code != 429 and exc.code < 500):
                 raise
-        except (OSError, HTTPException):
+        except (OSError, HTTPException) as exc:
+            # urllib 会将证书错误包装在 URLError.reason，归档长连接直接抛出 SSL 异常。
+            cause = exc if isinstance(exc, ssl.SSLCertVerificationError) else getattr(exc, "reason", None)
+            if isinstance(cause, ssl.SSLCertVerificationError):
+                raise certificate_error(urlsplit(url).hostname, cause) from exc
             if attempt == 3:
                 raise
         time.sleep(delay)

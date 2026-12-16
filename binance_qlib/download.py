@@ -14,7 +14,7 @@ from public_data import (MARKETS, archive_plan, cached_files, cached_listings, c
                          check_symbol, discover, exchange_info, history, listing_times)
 from qlib_bin import MINUTES_PER_DAY, make_calendar, write_instruments, write_symbol
 from quality import atomic_write, describe, save_report
-from transfers import add_proxy_option, transfer_pool
+from transfers import add_network_options, transfer_pool
 
 
 HERE = Path(__file__).resolve().parent
@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 
 def parse_args(argv, today):
     parser = argparse.ArgumentParser(description=__doc__)
-    add_proxy_option(parser)
+    add_network_options(parser)
     parser.add_argument("--market", choices=MARKETS, default="spot", help="现货（默认）或 U 本位合约")
     parser.add_argument("--days", type=int, help="完整 UTC 天数，下载默认 30，离线默认全部缓存")
     parser.add_argument("--end", type=date.fromisoformat,
