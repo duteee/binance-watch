@@ -72,7 +72,8 @@ class MaintenanceTests(unittest.TestCase):
         old = self.root / "features/aaausdt/close.1min.bin"
         prefix = old.read_bytes()
         with patch("download.history", return_value=[bar(START + 1440 + i) for i in range(1440)]) as fetch:
-            self.assertEqual(maintain.main(self.update), 0)
+            self.assertEqual(maintain.main([*self.update, "--proxy", "127.0.0.1:8123"]), 0)
+            self.assertEqual(fetch.call_args.args[4]._proxy.netloc, "127.0.0.1:8123")
             self.assertEqual(list(fetch.call_args.args[3]), ["2025-01-02"])
             self.assertEqual(maintain.main(self.update), 0)
             fetch.assert_called_once()
@@ -116,8 +117,10 @@ class MaintenanceTests(unittest.TestCase):
     def test_only_gaps_are_queried(self):
         self.build(skip={12, 13, 14})
         with patch("maintain.public_minutes", return_value=[bar(START + 12)]) as source:
-            self.assertEqual(maintain.main([*self.args, "--verify-gaps"]), 2)
-        source.assert_called_once_with("spot", "AAAUSDT", START + 12, START + 15)
+            self.assertEqual(maintain.main([*self.args, "--verify-gaps", "--proxy", "localhost:8888"]), 2)
+        self.assertEqual(source.call_count, 1)
+        self.assertEqual(source.call_args.args, ("spot", "AAAUSDT", START + 12, START + 15))
+        self.assertEqual(source.call_args.kwargs["pool"]._proxy.netloc, "localhost:8888")
         result = json.loads((self.root / "audit.json").read_text(encoding="utf-8"))
         gap = result["symbols"][0]["gaps"][0]
         self.assertEqual((gap["found_at_source"], gap["absent_at_source"]), (1, 2))

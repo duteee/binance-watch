@@ -16,6 +16,7 @@ from public_data import (MARKETS, cached_listings, check_symbol, exchange_info, 
                          public_minutes)
 from qlib_bin import blank_columns, calendar_minutes, day_start, read_columns
 from quality import atomic_write, coverage, describe, save_report
+from transfers import add_proxy_option, transfer_pool
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -41,13 +42,13 @@ def read_dataset(root):
     return report, calendar
 
 
-def check_source(market, result):
+def check_source(market, result, downloads):
     """只核对时间戳，不用其他价格填充缺口。"""
     for gap in result["gaps"]:
         start = datetime.fromisoformat(gap["start_utc"]).replace(tzinfo=timezone.utc)
         first = int(start.timestamp()) // 60
         try:
-            rows = public_minutes(market, result["symbol"], first, first + gap["minutes"])
+            rows = public_minutes(market, result["symbol"], first, first + gap["minutes"], pool=downloads)
             found = sum(1 for _ in rows)
             gap.update(found_at_source=found, absent_at_source=gap["minutes"] - found)
         except Exception as exc:
@@ -56,7 +57,7 @@ def check_source(market, result):
             break
 
 
-def audit(root, report, calendar, listings, verify_gaps=False, staging=False, cancel=None):
+def audit(root, report, calendar, listings, verify_gaps=False, staging=False, cancel=None, downloads=None):
     origin = day_start(date.fromisoformat(report["start_utc"]))
     results = []
     total = len(report["symbols"])
@@ -74,7 +75,7 @@ def audit(root, report, calendar, listings, verify_gaps=False, staging=False, ca
             result = coverage(symbol, calendar, present, origin, listings.get(symbol))
             result["hash_verified"] = bool(item.get("sha256"))
             if verify_gaps:
-                check_source(report["market"], result)
+                check_source(report["market"], result, downloads)
         except (ValueError, KeyError, OSError, OverflowError) as exc:
             result = {"symbol": symbol, "status": "error", "error": str(exc)}
         if not staging and (result["status"] != "complete" or result.get("pre_listing_minutes")
@@ -124,7 +125,7 @@ def publish(root, stage, backup):
         raise
 
 
-def update(args, root, report, listings, now, end):
+def update(args, root, report, listings, now, end, downloads):
     start = date.fromisoformat(report["start_utc"])
     last = date.fromisoformat(report["end_utc"])
     symbols = [s["symbol"] for s in report["symbols"]]
@@ -134,7 +135,7 @@ def update(args, root, report, listings, now, end):
     committed = False
     try:
         code = build_dataset(args, stage, now, start, end, symbols, report["selection"],
-                             listings, previous=(root, report))
+                             listings, downloads, previous=(root, report))
         latest, calendar = read_dataset(stage)
         if code != 1:
             code = audit(stage, latest, calendar, listings, staging=True, cancel=args.cancel)
@@ -179,11 +180,12 @@ def run(args, now):
 
     listings = cached_listings(args.cache, args.market)
     listings.update({s["symbol"]: s["onboard_ms"] for s in report["symbols"] if s.get("onboard_ms")})
-    if args.market == "futures" and not args.offline:
-        listings.update(listing_times(exchange_info(args.market)))
-    if not args.update:
-        return audit(root, report, calendar, listings, args.verify_gaps, cancel=args.cancel)
-    return update(args, root, report, listings, now, end)
+    with transfer_pool(args) as downloads:
+        if args.market == "futures" and not args.offline:
+            listings.update(listing_times(exchange_info(args.market, pool=downloads)))
+        if not args.update:
+            return audit(root, report, calendar, listings, args.verify_gaps, cancel=args.cancel, downloads=downloads)
+        return update(args, root, report, listings, now, end, downloads)
 
 
 def once(args, now):
@@ -209,6 +211,7 @@ def next_run(now, at):
 
 def main(argv=None, *, cancel=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_proxy_option(parser)
     parser.add_argument("--output", type=Path, required=True, help="已有 Qlib 目录，必须包含 report.json")
     parser.add_argument("--cache", type=Path, default=HERE / "cache", help="原始行情缓存根目录")
     parser.add_argument("--workers", type=int, default=16)

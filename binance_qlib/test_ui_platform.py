@@ -85,6 +85,28 @@ class TkTests(unittest.TestCase):
             app.disable(app.form)
             self.assertTrue(app.go.instate(["disabled"]))
         app.show("download")
+        app.proxy_btn.invoke()
+        proxy_dialog, = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+        self.assertEqual(proxy_dialog.title(), "网络代理")
+        body = proxy_dialog.winfo_children()[0]
+        field, = [w for w in body.winfo_children() if isinstance(w, tk.Entry)]
+        field.insert(0, "127.0.0.1:7890")
+        with patch("desktop.save_settings") as save:
+            next(w for w in body.winfo_children() if w.winfo_class() == "TButton" and w["text"] == "保存").invoke()
+        self.assertEqual(save.call_args.args[0]["proxy"], "http://127.0.0.1:7890")
+        self.assertIn("已指定", app.proxy_btn["text"])
+        with TemporaryDirectory() as tmp, patch("desktop.save_settings"), patch("desktop.Thread"):
+            (Path(tmp) / "report.json").write_text("{}")
+            app.v["dataset"].set(tmp)
+            app.toggle_schedule()
+            app.v["proxy"].set("localhost:8081")
+            app.start(scheduled=app.schedule)
+            args = app.job.argv
+            self.assertEqual(args[args.index("--proxy") + 1], "http://localhost:8081")
+            self.assertTrue(app.proxy_btn.instate(["disabled"]))
+            app.finish(0)
+            app.toggle_schedule()
+        app.show("download")
         app.advanced()
         report_window(root, Path("report.json"), {"symbols": []})
         root.update_idletasks()

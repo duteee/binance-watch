@@ -111,6 +111,8 @@ func (c Config) VolatilityWindow() time.Duration {
 
 type MarketConfig struct {
 	Feed               string   `json:"feed"`
+	ProxyURL           string   `json:"proxyUrl"`
+	proxyOverride      string   // 环境变量仅供当前进程使用，不能随配置热更新写回文件。
 	Universe           string   `json:"universe"`
 	MaxQuoteVolume24h  float64  `json:"maxQuoteVolume24h"`
 	MinQuoteVolume24h  float64  `json:"minQuoteVolume24h"`
@@ -229,12 +231,16 @@ func Load(path string) (*Manager, error) {
 		}
 	}
 	applyEnv(&cfg)
+	if _, err := cfg.MarketProxy(); err != nil {
+		return nil, err
+	}
 	cfg.Market.Feed = "binance" // 行情恒为真实币安，旧配置里的 feed 值统一归一
 	cfg.Scanner = NormalizeScanner(cfg.Scanner)
 	return &Manager{cfg: cfg, path: path}, nil
 }
 
 func applyEnv(c *Config) {
+	c.Market.proxyOverride = os.Getenv("BT_MARKET_PROXY")
 	if v := os.Getenv("BT_ADDR"); v != "" {
 		c.Server.Addr = v
 	}
@@ -376,6 +382,9 @@ func (m *Manager) SetUniverseRuntime(u string) error {
 }
 
 func (c Config) Validate() error {
+	if _, err := c.MarketProxy(); err != nil {
+		return err
+	}
 	if c.Risk.CapitalUSDT <= 0 {
 		return fmt.Errorf("capitalUsdt must be > 0")
 	}

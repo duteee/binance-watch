@@ -77,6 +77,7 @@ type BinanceFeed struct {
 	cfgMu  sync.RWMutex // 保护 cfg 热更新与并发读
 	cfg    config.Config
 	http   *http.Client
+	proxy  func(*http.Request) (*url.URL, error)
 	wt     *WeightTracker
 	mu     sync.Mutex
 	cumVol map[string]float64
@@ -86,10 +87,18 @@ type BinanceFeed struct {
 }
 
 func NewBinanceFeed(cfg config.Config) *BinanceFeed {
-	return &BinanceFeed{
+	f := &BinanceFeed{
 		cfg: cfg, http: &http.Client{Timeout: 15 * time.Second},
 		wt: NewWeightTracker(cfg.Binance.WeightLimitPerMin), cumVol: map[string]float64{},
 	}
+	if proxy, err := cfg.MarketProxy(); proxy != nil || err != nil {
+		// 仅读取启动配置。隔离到该行情实例，不改变其他客户端或进程级代理。
+		f.proxy = func(*http.Request) (*url.URL, error) { return proxy, err }
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = f.proxy
+		f.http.Transport = transport
+	}
+	return f
 }
 
 func (f *BinanceFeed) Weight() *WeightTracker { return f.wt }

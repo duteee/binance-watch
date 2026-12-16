@@ -29,7 +29,7 @@ func (f *BinanceFeed) combinedURL(parts []string) string {
 // 服务端下行帧压缩传输（gorilla 自动解压），省流量；服务端拒绝则自动回退明文，行为不变。
 func (f *BinanceFeed) dialWS(ctx context.Context, url string) (*websocket.Conn, error) {
 	compression := f.getCfg().Market.WsCompression
-	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, EnableCompression: compression}
+	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, EnableCompression: compression, Proxy: f.proxy}
 	c, resp, err := d.DialContext(ctx, url, nil)
 	if err != nil {
 		return nil, err

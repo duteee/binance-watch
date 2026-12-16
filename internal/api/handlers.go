@@ -294,4 +294,8 @@ func (s *Server) handleKlines(c echo.Context) error {
 	return c.JSON(http.StatusOK, candles)
 }
 
-func publicConfig(c config.Config) config.Config { c.Notify.WebhookURL = ""; return c }
+func publicConfig(c config.Config) config.Config {
+	c.Notify.WebhookURL = ""
+	c.Market.ProxyURL = ""
+	return c
+}

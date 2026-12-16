@@ -14,7 +14,7 @@ from public_data import (MARKETS, archive_plan, cached_files, cached_listings, c
                          check_symbol, discover, exchange_info, history, listing_times)
 from qlib_bin import MINUTES_PER_DAY, make_calendar, write_instruments, write_symbol
 from quality import atomic_write, describe, save_report
-from transfers import DownloadPool
+from transfers import add_proxy_option, transfer_pool
 
 
 HERE = Path(__file__).resolve().parent
@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 
 def parse_args(argv, today):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_proxy_option(parser)
     parser.add_argument("--market", choices=MARKETS, default="spot", help="现货（默认）或 U 本位合约")
     parser.add_argument("--days", type=int, help="完整 UTC 天数，下载默认 30，离线默认全部缓存")
     parser.add_argument("--end", type=date.fromisoformat,
@@ -77,6 +78,11 @@ def main(argv=None, *, cancel=None):
     now = datetime.now(timezone.utc)
     args = parse_args(argv, now.date())
     args.cancel = cancel
+    with transfer_pool(args) as downloads:
+        return run(args, now, downloads)
+
+
+def run(args, now, downloads):
     listings = cached_listings(args.cache, args.market)
     sources = None
     if args.offline:
@@ -88,24 +94,24 @@ def main(argv=None, *, cancel=None):
         start = end - timedelta(days=args.days - 1)
         pairs = None
         if not args.symbols or (args.market == "futures" and not args.dry_run):
-            pairs = exchange_info(args.market)
+            pairs = exchange_info(args.market, pool=downloads)
             listings.update(listing_times(pairs))
         if args.symbols:
             symbols = sorted(set(args.symbols))
             selection = "explicit"
         else:
-            symbols = discover(args.market, args.min_volume, args.max_volume, pairs)
+            symbols = discover(args.market, args.min_volume, args.max_volume, pairs, pool=downloads)
             selection = {"min_quote_volume_24h": args.min_volume, "max_quote_volume_24h": args.max_volume}
     if not symbols:
         raise ValueError("未找到符合条件的交易对")
     root = args.output or HERE / "output" / f"{args.market}_{start}_{end}_{now:%Y%m%dT%H%M%SZ}"
-    code = build_dataset(args, root, now, start, end, symbols, selection, listings, sources)
+    code = build_dataset(args, root, now, start, end, symbols, selection, listings, downloads, sources)
     if code == 2 and not args.strict:
         return 0
     return code
 
 
-def build_dataset(args, root, now, start, end, symbols, selection, listings, sources=None, previous=None):
+def build_dataset(args, root, now, start, end, symbols, selection, listings, downloads, sources=None, previous=None):
     old_items = {}
     old_size = 0
     resume = start
@@ -156,9 +162,9 @@ def build_dataset(args, root, now, start, end, symbols, selection, listings, sou
         return write_symbol(root, symbol, rows, start, calendar, onboard, base)
 
     results = []
+    initial_bytes = downloads.received if downloads else 0
     started = time.monotonic()
     with ExitStack() as stack:
-        downloads = None if args.offline else stack.enter_context(DownloadPool(args.workers))
         pool = ThreadPoolExecutor(max_workers=converters, thread_name_prefix="qlib")
         # 中断时取消尚未开始的交易对，等待当前转换完成后再关闭下载池。
         stack.callback(pool.shutdown, cancel_futures=True)
@@ -175,7 +181,7 @@ def build_dataset(args, root, now, start, end, symbols, selection, listings, sou
             status = describe(result)
             results.append(result)
             if downloads:
-                mib = downloads.received / (1024 * 1024)
+                mib = (downloads.received - initial_bytes) / (1024 * 1024)
                 elapsed = max(time.monotonic() - started, 0.001)
                 status += f" | 累计下载 {mib:.1f} MiB，平均 {mib / elapsed:.2f} MiB/s"
             print(f"[{len(results)}/{len(symbols)}] {symbol} {status}", flush=True)

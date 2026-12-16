@@ -36,10 +36,10 @@ def check_symbol(symbol: str) -> str:
     return symbol
 
 
-def exchange_info(market):
+def exchange_info(market, *, pool=None):
     api = MARKETS[market][1]
     query = "?permissions=SPOT&showPermissionSets=false" if market == "spot" else ""
-    return json.loads(get(api + "/exchangeInfo" + query))["symbols"]
+    return json.loads(get(api + "/exchangeInfo" + query, pool))["symbols"]
 
 
 def listing_times(pairs):
@@ -52,13 +52,13 @@ def cached_listings(cache, market):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
-def discover(market: str, minimum: float, maximum: float, pairs=None) -> list[str]:
+def discover(market: str, minimum: float, maximum: float, pairs=None, *, pool=None) -> list[str]:
     """与工程默认的小盘口径一致，保留全部符合条件的交易对。"""
     api = MARKETS[market][1]
     if pairs is None:
-        pairs = exchange_info(market)
+        pairs = exchange_info(market, pool=pool)
     query = "?type=MINI" if market == "spot" else ""
-    tickers = json.loads(get(api + "/ticker/24hr" + query))
+    tickers = json.loads(get(api + "/ticker/24hr" + query, pool))
     volumes = {t["symbol"]: float(t["quoteVolume"]) for t in tickers}
     symbols = set()
     for pair in pairs:

@@ -45,6 +45,14 @@ func run() error {
 		return err
 	}
 	cfg := cfgMgr.Get()
+	if proxy, err := cfg.MarketProxy(); err != nil {
+		return err
+	} else if proxy != nil {
+		if *pairLive {
+			return fmt.Errorf("行情代理仅支持只读监控模式")
+		}
+		slog.Info("公开行情 REST 和 WebSocket 已配置 HTTP 代理")
+	}
 	if *pairLive && (*pairFile == "" || cfg.Binance.LiveTrading || os.Getenv("BT_CONTROL_TOKEN") == "") {
 		return fmt.Errorf("存量实盘退出需原配置、控制令牌且单市场实盘关闭")
 	}

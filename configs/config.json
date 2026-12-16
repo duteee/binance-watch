@@ -4,6 +4,7 @@
   },
   "market": {
     "feed": "binance",
+    "proxyUrl": "",
     "universe": "futures",
     "maxQuoteVolume24h": 0,
     "minQuoteVolume24h": 0,

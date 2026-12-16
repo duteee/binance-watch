@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -11,6 +12,7 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from maintain import BEIJING, next_run
 from quality import LABELS
+from transfers import PROXY_ENV, normalize_proxy
 from ui_jobs import CHECKS, MARKETS, execute, folder, load_settings, prepare, save_settings
 from ui_platform import choose_font, reveal_folder
 
@@ -191,6 +193,9 @@ class Assistant:
                 widget.bind("<Button-1>", lambda _, page=name: self.show(page))
         footer = tk.Frame(side, bg=NAV)
         footer.pack(side="bottom", fill="x", padx=22, pady=22)
+        self.proxy_btn = button(footer, "", self.proxy_settings)
+        self.proxy_btn.pack(fill="x", pady=(0, 5))
+        self.refresh_proxy()
         self.plan_label = label(footer, "●  定时更新未开启", 12, "#9AB1C4")
         self.plan_label.pack(anchor="w", pady=(10, 0))
         self.clock = label(footer, "", 13, "#D5E2EC")
@@ -266,7 +271,7 @@ class Assistant:
             if self.schedule:
                 action = "关闭定时"
                 label(body, f"下次运行    {self.due:%Y-%m-%d %H:%M}  北京时间", 16, ACCENT, True).pack(anchor="w")
-                label(body, str(self.schedule.dataset), 13, INK, wraplength=540, justify="left").pack(anchor="w", pady=12)
+                label(body, self.schedule["dataset"], 13, INK, wraplength=540, justify="left").pack(anchor="w", pady=12)
                 label(body, "如需更换数据集或运行时间，请先关闭定时。", 13, MUTED).pack(anchor="w")
             else:
                 row = tk.Frame(body, bg=WHITE)
@@ -362,6 +367,39 @@ class Assistant:
         button(body, "恢复默认", lambda: [v.set("0" if k in ("min", "max") else "")
                                           for k, v in edits.items()]).pack(side="left")
 
+    def refresh_proxy(self):
+        status = "已指定" if self.v["proxy"].get() else "环境" if os.getenv(PROXY_ENV) else "默认"
+        self.proxy_btn.configure(text=f"网络代理  ·  {status}")
+
+    def proxy_settings(self):
+        win = dialog(self.root, "网络代理", 470, 244)
+        body = tk.Frame(win, bg=WHITE)
+        body.pack(fill="both", expand=True, padx=24, pady=20)
+        label(body, "HTTP 代理地址", 15, INK, True).pack(anchor="w")
+        value = tk.StringVar(win, self.v["proxy"].get())
+        field = entry(body, value)
+        field.pack(fill="x", ipady=8, pady=(9, 8))
+        field.focus_set()
+        label(body, "例如 http://127.0.0.1:7890，地址中请勿填写账号或密码。", 13, MUTED).pack(anchor="w")
+        default = f"环境变量 {PROXY_ENV}" if os.getenv(PROXY_ENV) else "系统网络设置"
+        label(body, f"留空使用{default}。", 13, MUTED).pack(anchor="w", pady=3)
+        label(body, "保存后从下一次联网任务起生效，包含定时更新。", 13, MUTED).pack(anchor="w")
+
+        def apply():
+            try:
+                proxy = normalize_proxy(value.get())
+            except ValueError as exc:
+                return messagebox.showerror("网络代理", str(exc), parent=win)
+            self.v["proxy"].set(proxy)
+            self.refresh_proxy()
+            self.save()
+            win.destroy()
+
+        button(body, "恢复默认", lambda: value.set("")).pack(side="left")
+        button(body, "保存", apply, True).pack(side="right")
+        win.bind("<Return>", lambda _: apply())
+        win.bind("<Escape>", lambda _: win.destroy())
+
     def log(self, line, clear=False):
         self.logs.configure(state="normal")
         if clear:
@@ -382,14 +420,15 @@ class Assistant:
             self.log("已关闭定时更新。")
         else:
             try:
-                job = prepare("update", self.values())
+                scheduled = self.values()
+                prepare("update", scheduled)
                 try:
                     at = datetime.strptime(self.v["clock"].get().strip(), "%H:%M").time()
                 except ValueError:
                     raise ValueError("请输入 24 小时制时间，例如 20:00。") from None
             except (ValueError, OSError) as exc:
                 return self.fail(exc)
-            self.schedule = job
+            self.schedule = scheduled
             self.due = next_run(datetime.now(BEIJING), at)
             self.plan_label.configure(text=f"●  每天 {at:%H:%M} 更新", fg=MINT)
             self.log(f"已开启定时更新，下次运行 {self.due:%Y-%m-%d %H:%M}（北京时间）。")
@@ -400,10 +439,14 @@ class Assistant:
         if self.job:
             return
         try:
-            job = scheduled or prepare(self.mode, self.values(), preview)
+            if scheduled:
+                job = prepare("update", {**scheduled, "proxy": self.v["proxy"].get()})
+            else:
+                job = prepare(self.mode, self.values(), preview)
         except (ValueError, OSError) as exc:
             return self.fail(exc)
         self.job = job
+        self.proxy_btn.configure(state="disabled")
         self.cancel = Event()
         self.save()
         for widget in self.form.winfo_children():
@@ -433,6 +476,7 @@ class Assistant:
 
     def finish(self, code):
         job, self.job = self.job, None
+        self.proxy_btn.configure(state="normal")
         self.bar.stop()
         self.stop_btn.pack_forget()
         self.report_btn.configure(state="normal")
