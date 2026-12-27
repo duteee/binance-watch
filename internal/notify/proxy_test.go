@@ -3,6 +3,7 @@ package notify
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"binance-trader/internal/config"
@@ -32,5 +33,15 @@ func TestNotificationProxyOnlyExternal(t *testing.T) {
 	}
 	if len(hits) != 2 || <-hits != "proxy status.invalid" || <-hits != "local" {
 		t.Fatal("unexpected routing for external and loopback HTTP requests")
+	}
+}
+
+func TestNotificationErrorHidesEndpoint(t *testing.T) {
+	n := New("", nil)
+	defer close(n.queue)
+	for _, url := range []string{"https://%/secret", "unknown://example.invalid/botsecret/sendMessage"} {
+		if err := n.postJSON(url, struct{}{}); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("unsafe error: %v", err)
+		}
 	}
 }

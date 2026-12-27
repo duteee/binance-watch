@@ -1,4 +1,5 @@
 export interface Snapshot {
+  exitOnly?: boolean;
   symbol: string;
   price: number;
   changes?: { windowSec: number; pct: number }[];
@@ -65,6 +66,7 @@ export interface Order {
 }
 
 export interface Position {
+  entryClientId?: string;
   protection?: string;
   universe?: string;
   symbol: string;
@@ -116,8 +118,8 @@ export interface MarketConfig {
   minQuoteVolume24h: number;
   maxSymbols: number;
   excludeStable: boolean;
-  excludeSymbols?: string[];
-  includeSymbols?: string[];
+  excludeSymbols: string[];
+  includeSymbols: string[];
   refreshIntervalSec: number;
 }
 
@@ -132,14 +134,14 @@ export interface StrategyConfig {
 }
 
 export interface RiskConfig {
-  maxGrossPct?:number;
-  maxDrawdownPct?:number;
+  maxGrossPct: number;
+  maxDrawdownPct: number;
   capitalUsdt: number;
   maxOrderUsdt: number;
   maxOpenPositions: number;
   dailyLossLimitUsdt: number;
-  dailyLossLimitPct?: number;
-  maxSpreadPct?: number;
+  dailyLossLimitPct: number;
+  maxSpreadPct: number;
   takeProfitPct: number;
   stopLossPct: number;
   trailingStopPct: number;
@@ -148,21 +150,21 @@ export interface RiskConfig {
 export interface ScannerConfig {
   changeWindowsSec: number[];
   volatilityWindowSec: number;
-  volumeSurgeWindowMin?: number;
-  alertChange1mPct?: number;
-  alertDrop5mPct?: number;
-  alertVolumeRatio?: number;
-  alertSpreadPct?: number;
-  showChange24h?: boolean;
+  volumeSurgeWindowMin: number;
+  alertChange1mPct: number;
+  alertDrop5mPct: number;
+  alertVolumeRatio: number;
+  alertSpreadPct: number;
+  showChange24h: boolean;
 }
 
 export interface AppConfig {
   server: { addr: string };
   market: MarketConfig;
-  scanner?: ScannerConfig;
+  scanner: ScannerConfig;
   strategy: StrategyConfig;
   risk: RiskConfig;
-  execution: { mode: string; orderType: string; maxSlippageBps?: number };
+  execution: { mode: string; orderType: string; maxSlippageBps: number };
   binance: {
     liveTrading: boolean;
     apiKeyEnv: string;
@@ -174,6 +176,12 @@ export interface AppConfig {
   notify: { webhookUrl: string };
   feedModeEffective?: string;
   universeType?: string;
+}
+
+export interface TerminalFrame {
+  symbols: Snapshot[];
+  status: Status;
+  positions: Position[];
 }
 
 export interface WsMessage {

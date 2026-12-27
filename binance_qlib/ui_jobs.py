@@ -14,17 +14,22 @@ import maintain
 from public_data import check_symbol
 from quality import atomic_write
 from data_proxy import normalize_proxy
+from checkpoints import MANIFEST
 
 
 SETTINGS = download.HERE / ".ui-settings.json"
 MARKETS = {"U 本位合约  ·  USDT": "futures", "现货  ·  USDT": "spot"}
 CHECKS = {"标准检查": [], "联网复核缺口": ["--verify-gaps"], "仅检查本地文件": ["--offline"]}
+YEARS = {f"{n} 年": str(n) for n in (1, 2, 3, 5)}
+CUSTOM = "自定义日期"
+RANGES = ["7", "30", "60", "90", "180", "365", *YEARS, "全部历史", CUSTOM]
 DEFAULTS = {
     "market": next(iter(MARKETS)), "days": "90", "workers": "16", "offline_workers": "4",
     "cache": str(download.HERE / "cache"), "output": str(download.HERE / "output"),
     "dataset": "", "clock": "20:00", "check": next(iter(CHECKS)), "proxy": "", "ca_file": "",
     "symbols": "", "min": "0", "max": "0", "end": "", "offline_days": "全部",
-    "offline_symbols": "", "offline_end": "",
+    "offline_symbols": "", "offline_end": "", "start": "", "offline_start": "",
+    "include_delisted": "0", "pending": "",
 }
 
 
@@ -40,7 +45,7 @@ def load_settings(path=SETTINGS):
         if values[key] not in choices:
             values[key] = DEFAULTS[key]
     # 复制工具到另一系统时，不把原电脑的盘符或根路径当作相对路径使用。
-    for key in ("cache", "output", "dataset"):
+    for key in ("cache", "output", "dataset", "pending"):
         try:
             if not Path(values[key]).expanduser().is_absolute():
                 values[key] = DEFAULTS[key]
@@ -65,10 +70,39 @@ def folder(value, label):
     return result.resolve()
 
 
-def integer(value, label, limit):
-    if not value.isdecimal() or not 1 <= int(value) <= limit:
-        raise ValueError(f"{label}应为 1 到 {limit} 的整数")
+def integer(value, label, limit=None):
+    if not value.isdecimal() or int(value) < 1 or (limit and int(value) > limit):
+        raise ValueError(f"{label}应为 1 到 {limit} 的整数" if limit else f"{label}应为正整数")
     return str(int(value))
+
+
+def date_options(values, prefix):
+    span = values[prefix + "days"]
+    argv = []
+    if span in YEARS:
+        argv += ["--years", YEARS[span]]
+    elif span == CUSTOM:
+        if not values[prefix + "start"]:
+            raise ValueError("请在「更多选项」中填写开始日")
+    elif span in ("全部历史", "全部"):
+        if not prefix:
+            argv.append("--all-history")
+    else:
+        argv += ["--days", integer(span, "天数")]
+    dates = {}
+    for key in (("start", "end") if span == CUSTOM else ("end",)):
+        if raw := values[prefix + key]:
+            try:
+                day = date.fromisoformat(raw)
+            except ValueError:
+                raise ValueError("请使用 YYYY-MM-DD 格式填写日期。") from None
+            if day >= datetime.now(timezone.utc).date() or day.year < 2017:
+                raise ValueError("请选择自 2017 年起已经结束的 UTC 日期")
+            dates[key] = day
+            argv += ["--" + key, day.isoformat()]
+    if len(dates) == 2 and dates["start"] > dates["end"]:
+        raise ValueError("开始日不能晚于结束日")
+    return argv
 
 
 @dataclass(frozen=True)
@@ -79,10 +113,16 @@ class Job:
     preview: bool = False
 
 
-def prepare(mode, values, preview=False):
-    cache = folder(values["cache"], "原始数据目录")
-    argv = ["--cache", str(cache)]
-    if mode in ("audit", "update"):
+def prepare(mode, values, preview=False, resume=None):
+    if resume is None:
+        cache = folder(values["cache"], "原始数据目录")
+        argv = ["--cache", str(cache)]
+    if resume is not None:
+        dataset = folder(str(resume), "未完成的下载任务")
+        if mode != "download" or not (dataset / MANIFEST).is_file():
+            raise ValueError(f"请选择包含 {MANIFEST} 的未完成下载目录。")
+        argv = ["--resume", str(dataset), "--workers", integer(values["workers"], "下载线程数", 32), "--strict"]
+    elif mode in ("audit", "update"):
         dataset = folder(values["dataset"], "已有数据集")
         if not (dataset / "report.json").is_file():
             raise ValueError("请选中包含 report.json 的 Qlib 数据集文件夹，首次下载完成后才能使用。")
@@ -102,22 +142,14 @@ def prepare(mode, values, preview=False):
                  "--strict"]
         if offline:
             argv.append("--offline")
-        days = values[prefix + "days"]
-        if not (offline and days == "全部"):
-            argv += ["--days", integer(days, "天数", 366)]
-        end = values[prefix + "end"]
-        if end:
-            try:
-                day = date.fromisoformat(end)
-            except ValueError:
-                raise ValueError("结束日请使用 YYYY-MM-DD 格式，留空使用默认值。") from None
-            if day >= datetime.now(timezone.utc).date():
-                raise ValueError("请选择已经结束的 UTC 日期")
-            argv += ["--end", day.isoformat()]
+        argv += date_options(values, prefix)
+        historical = not offline and market == "futures" and values["include_delisted"] == "1"
+        if historical:
+            argv.append("--include-delisted")
         symbols = [check_symbol(s) for s in re.split(r"[\s,，]+", values[prefix + "symbols"]) if s]
         if symbols:
             argv += ["--symbols", *symbols]
-        elif not offline:
+        elif not offline and not historical:
             try:
                 low, high = float(values["min"]), float(values["max"])
             except ValueError:
@@ -134,7 +166,9 @@ def prepare(mode, values, preview=False):
             argv += ["--ca-file", values["ca_file"]]
     if preview:
         argv.append("--dry-run")
-    return Job(mode, [*argv, "--output", str(dataset)], dataset, preview)
+    if resume is None:
+        argv += ["--output", str(dataset)]
+    return Job(mode, argv, dataset, preview)
 
 
 class LogStream:

@@ -11,12 +11,17 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from urllib.request import urlopen
 
 import websocket
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
 root = Path("bin/review-evidence")
 root.mkdir(parents=True, exist_ok=True)
@@ -88,8 +93,6 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             deviceScaleFactor=1,
             mobile=False,
         )
-        call("Page.navigate", url=addr + "/#risk")
-        time.sleep(0.9)
 
         def js(src):
             event = call("Runtime.evaluate", expression=src, returnByValue=True)
@@ -117,14 +120,73 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         def text():
             return js('document.querySelector(".risk-screen")?.innerText') or ""
 
-        def click(label):
-            assert js(
-                "(()=>{const b=Array.from(document.querySelectorAll('.risk-screen button')).find(b=>b.innerText.trim()==="
-                + json.dumps(label)
+        def click(label, selector=".risk-screen button"):
+            action = (
+                "(()=>{const b=Array.from(document.querySelectorAll(" + json.dumps(selector)
+                + ")).find(b=>b.innerText.trim()===" + json.dumps(label)
                 + "&&!b.disabled); if(!b)return false; b.click();return true})()"
-            ), (label, text()[:300])
-            time.sleep(0.25)
+            )
+            for _ in range(40):
+                if js(action):
+                    time.sleep(0.25)
+                    return
+                time.sleep(0.1)
+            raise AssertionError((label, text()[:300]))
 
+        # Build two drafts and verify that the weekly backtest interval
+        # switches off the live control. Only disabled definitions are saved
+        # to cmd/review's temporary strategy directory.
+        # A distinct URL ensures the later /#risk visit mounts a fresh app.
+        call("Page.navigate", url=addr + "/?view=drafts")
+        # The offline server owns an in-memory configuration. A blank loss
+        # limit must not become an explicit zero when the form is saved.
+        click("设置", "header button")
+        def set_loss_limit(value):
+            assert js("""(() => {
+                const el = document.querySelector('aside input[aria-label="当日亏损熔断 (USDT)"]');
+                if (!el) return false;
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, """
+                      + json.dumps(value) + """);
+                el.dispatchEvent(new Event("input", {bubbles: true}));
+                return true;
+            })()""")
+        set_loss_limit("")
+        assert js("""[...document.querySelectorAll('aside button')].some(b =>
+                     b.innerText.trim() === '保存并热更新' && b.disabled)""")
+        set_loss_limit("2600")
+        click("保存并热更新", "aside button")
+        with urlopen(addr + "/api/config", timeout=2) as response:
+            saved = json.load(response)
+        assert saved["risk"]["dailyLossLimitUsdt"] == 2600 and saved["execution"]["mode"] == "off"
+        print("settings rejected blank loss limit and saved complete offline form OK")
+        click("策略库", "header button")
+        click("新建", "button")
+        assert js("document.body.innerText.includes('新建策略') && document.body.innerText.includes('条件组')")
+        click("异动模板", "button")
+        assert js("""[...document.querySelectorAll("aside input")].some(e => e.value === "小盘异动 5m 双均线反手")""")
+        assert js("""(() => {
+            const period = [...document.querySelectorAll('select')].find(s => s.querySelector('option[value="1w"]'));
+            if (!period || period.value !== '5m') return false;
+            period.value = '1w';
+            period.dispatchEvent(new Event('change', {bubbles: true}));
+            return true;
+        })()""")
+        time.sleep(0.15)
+        assert js("""[...document.querySelectorAll('[role="switch"]')].some(s =>
+            s.parentElement.innerText.includes("实盘启用") && s.disabled && s.getAttribute("aria-checked") === "false")""")
+        click("创建策略", "aside button")
+        click("", 'aside button[title="复制策略"]')
+        copied = """[...document.querySelectorAll("aside input")].some(e =>
+                    e.value === "小盘异动 5m 双均线反手 副本")"""
+        for _ in range(40):
+            if js(copied):
+                break
+            time.sleep(0.1)
+        assert js(copied), js("document.querySelector('aside').innerText.slice(0, 400)")
+        click("关闭", "aside button")
+        print("new draft, strategy template, weekly interval and clone selection OK")
+        call("Page.navigate", url=addr + "/#risk")
+        time.sleep(0.9)
         for _ in range(40):
             if "影子权益" in text():
                 break

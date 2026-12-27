@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/model"
 )
@@ -39,7 +40,39 @@ func (b *balanceCache) balance(ctx context.Context, broker execution.Broker, fal
 
 // Status 组装全局状态投影（前端 Header 与 WS status 消息同源）。
 func (s *Server) Status(ctx context.Context) model.Status {
-	cfg := s.cfg.Get()
+	for {
+		s.changeMu.Lock()
+		src := s.statusSourceLocked()
+		s.changeMu.Unlock()
+		st, _ := s.statusAndPositions(ctx, src)
+		s.changeMu.Lock()
+		current := s.sourceCurrentLocked(src)
+		s.changeMu.Unlock()
+		if current || ctx.Err() != nil {
+			return st
+		}
+	}
+}
+
+// Capture the channel together with the configuration. Its balance cache is
+// replaced on every broker swap, including swaps without a version bump.
+type statusSource struct {
+	started time.Time
+	version int
+	cfg     config.Config
+	channel brokerBox
+}
+
+func (s *Server) statusSourceLocked() statusSource {
+	return statusSource{time.Now(), s.cfg.Version(), s.cfg.Get(), s.brokerVal.Load().(brokerBox)}
+}
+
+func (s *Server) sourceCurrentLocked(src statusSource) bool {
+	return src.version == s.cfg.Version() && src.channel.bal == s.brokerVal.Load().(brokerBox).bal
+}
+
+func (s *Server) statusAndPositions(ctx context.Context, src statusSource) (model.Status, []model.Position) {
+	cfg, channel := src.cfg, src.channel
 	weightUsed, weightLimit := 0, cfg.Binance.WeightLimitPerMin
 	if v := s.weightUsed.Load(); v != nil {
 		weightUsed = v.(func() int)()
@@ -48,20 +81,19 @@ func (s *Server) Status(ctx context.Context) model.Status {
 		weightLimit = v.(func() int)()
 	}
 	execMode := cfg.Execution.Mode
-	if b := s.CurrentBroker(); b != nil {
-		execMode = b.Mode()
+	if channel.broker != nil {
+		execMode = channel.broker.Mode()
 	}
 	activeStrategies := 0
 	if s.stratStore != nil {
-		if list, err := s.stratStore.List(); err == nil {
-			for _, def := range list {
-				if def.Enabled {
-					activeStrategies++
-				}
+		list, _ := s.stratStore.List()
+		for _, def := range list {
+			if def.Enabled && def.ValidateLiveTimeframe() == nil {
+				activeStrategies++
 			}
 		}
 	}
-	balance, source := s.bal.balance(ctx, s.CurrentBroker(), s.mgr.Cash)
+	balance, source := channel.bal.balance(ctx, channel.broker, s.mgr.Cash)
 	snapshot := s.mgr.RiskSnapshot()
 	var pairMode string
 	if s.pair != nil {
@@ -75,6 +107,36 @@ func (s *Server) Status(ctx context.Context) model.Status {
 		DailyPnL: snapshot.DailyPnL, DailyLossLimit: snapshot.DailyLimit,
 		OpenPositions: len(snapshot.Positions), ActiveStrategies: activeStrategies, Monitored: len(s.engine.Metas()),
 		Universe: cfg.Market.Universe, ExecMode: execMode,
-		ConfigVersion: s.cfg.Version(), TS: time.Now(),
+		ConfigVersion: src.version, TS: src.started,
+	}, snapshot.Positions
+}
+
+type terminalFrame struct {
+	Symbols   []model.Snapshot `json:"symbols"`
+	Status    model.Status     `json:"status"`
+	Positions []model.Position `json:"positions"`
+}
+
+// Discard a frame if its market changed during collection.
+func (s *Server) terminalSnapshot(ctx context.Context) (terminalFrame, bool) {
+	if !s.changeMu.TryLock() {
+		return terminalFrame{}, false
 	}
+	src := s.statusSourceLocked()
+	s.changeMu.Unlock()
+	status, positions := s.statusAndPositions(ctx, src)
+	cfg := src.cfg
+	held := make(map[string]bool, len(positions))
+	for _, p := range positions {
+		held[p.Symbol] = true
+	}
+	symbols := s.engine.Snapshots(time.Now(), cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), held)
+	if !s.changeMu.TryLock() {
+		return terminalFrame{}, false
+	}
+	defer s.changeMu.Unlock()
+	if !s.sourceCurrentLocked(src) {
+		return terminalFrame{}, false
+	}
+	return terminalFrame{Symbols: symbols, Status: status, Positions: positions}, true
 }

@@ -1,6 +1,19 @@
 package strategyx
 
-import "binance-trader/internal/model"
+import (
+	"fmt"
+
+	"binance-trader/internal/model"
+)
+
+// ValidateLiveTimeframe applies only to enabled definitions. Historical backtests
+// use exchange candles directly and do not share the minute ring's limit.
+func (s *Strategy) ValidateLiveTimeframe() error {
+	if s.Enabled && IntervalMinutes(s.Timeframe) > model.MinuteHistoryLimit {
+		return fmt.Errorf("%s 仅支持回测，实时行情最多保留 %d 根分钟线", s.Timeframe, model.MinuteHistoryLimit)
+	}
+	return nil
+}
 
 // IntervalMinutes 时间周期对应的分钟数（不支持返回 0）。
 func IntervalMinutes(tf string) int {

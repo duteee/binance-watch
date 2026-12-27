@@ -1,79 +1,484 @@
 openapi: 3.0.3
 info:
   title: Binance Trader API
-  description: 小盘币种实时监控与自动化交易系统 HTTP 接口（Echo）。行情恒为真实币安，执行通道恒为实盘（未启用时拒单）。
-  version: 1.0.0
+  version: 2.0.0
+  description: |
+    终端 API，HTTP 与 WebSocket 都校验浏览器来源。
+    除健康检查外，非回环请求必须携带控制令牌。本地启用实盘或设置令牌后，非 GET 请求同样需要令牌。
+    手动开仓须携带确认时的市场。单仓平仓须原样传回持仓的 entryTs。
 servers:
-  - url: http://127.0.0.1:8080
+  - url: /
+security:
+  - bearer: []
+  - {}
 paths:
   /api/health:
     get:
       summary: 健康检查
-      responses: { "200": { description: OK } }
+      security: []
+      responses:
+        '200': { description: 成功 }
   /api/status:
     get:
-      summary: 全局状态（熔断/延迟/权重/余额/今日盈亏/监控池规模）
-      responses: { "200": { description: Status } }
+      summary: 当前市场、执行通道、连接和余额来源
+      responses:
+        '200': { description: 成功 }
+  /api/snapshot:
+    get:
+      summary: 终端全量快照，与 WebSocket 的 snapshot.data 共用格式
+      responses:
+        '200':
+          description: 终端快照
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalFrame' }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
   /api/symbols:
     get:
-      summary: 监控池扫描快照数组（1m/5m/15m 涨跌、量比、价差、波动率）
-      responses: { "200": { description: Snapshot[] } }
+      summary: 监控池行情，exitOnly 为真表示只跟踪退出
+      responses:
+        '200': { description: 成功 }
   /api/symbols/{symbol}/candles:
     get:
-      summary: 1m K 线（窗口聚合，含启动回填的真实历史）
+      summary: 本地一分钟 K 线
       parameters:
         - { name: symbol, in: path, required: true, schema: { type: string } }
-        - { name: limit, in: query, schema: { type: integer, default: 60, maximum: 300 } }
-      responses: { "200": { description: Candle[] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 60, maximum: 300 } }
+      responses:
+        '200': { description: 成功 }
+  /api/symbols/{symbol}/klines:
+    get:
+      summary: 以当前行情源查询历史 K 线，endTime 单位为毫秒
+      parameters:
+        - { name: symbol, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 96, maximum: 1000 } }
+        - { name: universe, in: query, schema: { $ref: '#/components/schemas/Universe' } }
+        - { name: interval, in: query, schema: { type: string, default: 15m } }
+        - { name: endTime, in: query, schema: { type: integer, format: int64 } }
+      responses:
+        '200': { description: 成功 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '503': { description: 依赖尚未就绪 }
+        '502': { description: 上游行情查询失败 }
   /api/config:
     get:
-      summary: 读取当前生效配置
-      responses: { "200": { description: Config } }
-    put:
-      summary: 热更新策略/风控/过滤阈值（密钥与基址字段不可经 HTTP 修改）
-      requestBody: { content: { application/json: { schema: { type: object } } } }
+      summary: 读取生效配置，隐藏通知与代理地址
       responses:
-        { "200": { description: Updated Config }, "400": { description: Validation error } }
-  /api/strategy/toggle:
+        '200': { description: 成功 }
+    put:
+      summary: 提交完整的风险、筛选、扫描和执行设置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Config' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+  /api/universe:
     post:
-      summary: 启停策略引擎
-      requestBody: { content: { application/json: { schema: { type: object, properties: { enabled: { type: boolean } } } } } }
-      responses: { "200": { description: Updated Config } }
+      summary: 切换行情市场和执行通道，持仓或待查委托会阻止切换
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MarketChange' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
   /api/killswitch:
     post:
-      summary: 熔断开关（true 暂停新开仓）
-      requestBody: { content: { application/json: { schema: { type: object, properties: { halted: { type: boolean } } } } } }
-      responses: { "200": { description: Status } }
+      summary: 暂停新仓或在复核后恢复
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Halt' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
+  /api/risk:
+    get:
+      summary: 读取账本、锁、待查委托与账户状态
+      responses:
+        '200': { description: 成功 }
+  /api/risk/review:
+    post:
+      summary: 账户复核，confirm 必须等于 account- 加 action
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccountControl' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
   /api/positions:
     get:
-      summary: 当前持仓列表
-      responses: { "200": { description: Position[] } }
+      summary: 当前持仓，保留 entryTs 原始精度以便确认平仓
+      responses:
+        '200': { description: 成功 }
   /api/positions/{symbol}/close:
     post:
-      summary: 平仓指定币种
-      parameters: [{ name: symbol, in: path, required: true, schema: { type: string } }]
-      requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
-      responses: { "200": { description: "{order, realizedPnlUsdt}" }, "400": { description: Error } }
+      summary: 退出指定持仓，返回 order 和 realizedPnlUsdt
+      parameters:
+        - { name: symbol, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClosePosition' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
   /api/positions/close-all:
     post:
-      summary: 紧急全平所有持仓
-      responses: { "200": { description: "{closed: n}" } }
+      summary: 锁定新仓并尝试紧急全平，返回 closed 和 risk
+      responses:
+        '200': { description: 成功 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
   /api/orders/manual:
     post:
-      summary: 手动下单（LONG/SHORT，金额受风控上限约束）
-      requestBody: { content: { application/json: { schema: { type: object, required: [symbol], properties: { symbol: { type: string }, side: { type: string }, usdt: { type: number } } } } } }
-      responses: { "200": { description: Order }, "400": { description: Error } }
+      summary: 按确认市场与金额提交手动订单
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ManualOrder' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
   /api/orders:
     get:
-      summary: 历史订单（最新在前）
-      parameters: [{ name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }]
-      responses: { "200": { description: Order[] } }
+      summary: 最近订单，最新在前
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 100, maximum: 1000 } }
+      responses:
+        '200': { description: 成功 }
   /api/signals:
     get:
-      summary: 历史信号（最新在前）
-      parameters: [{ name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }]
-      responses: { "200": { description: Signal[] } }
+      summary: 最近信号，最新在前
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 100, maximum: 1000 } }
+      responses:
+        '200': { description: 成功 }
+  /api/trades:
+    get:
+      summary: 平仓与分批成交流水
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 200, maximum: 1000 } }
+      responses:
+        '200': { description: 成功 }
+  /api/audit:
+    get:
+      summary: 决策与操作审计
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 300, maximum: 1000 } }
+      responses:
+        '200': { description: 成功 }
+  /api/logs:
+    get:
+      summary: 内存系统日志
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 300, maximum: 1000 } }
+        - { name: level, in: query, schema: { type: string } }
+        - { name: source, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+      responses:
+        '200': { description: 成功 }
+  /api/strategies:
+    get:
+      summary: 策略定义列表
+      responses:
+        '200': { description: 成功 }
+        '503': { description: 依赖尚未就绪 }
+    post:
+      summary: 创建策略，已存在的 ID 不可覆盖
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Strategy' }
+      responses:
+        '201': { description: 已创建 }
+        '400': { description: 参数或业务校验失败 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '503': { description: 依赖尚未就绪 }
+  /api/strategies/active:
+    get:
+      summary: 已激活、观察中和持仓中的目标
+      responses:
+        '200': { description: 成功 }
+  /api/strategies/{id}:
+    get:
+      summary: 读取指定策略
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: 成功 }
+        '404': { description: 记录不存在 }
+        '503': { description: 依赖尚未就绪 }
+    put:
+      summary: 按路径 ID 保存策略，存储层维护版本
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Strategy' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+        '503': { description: 依赖尚未就绪 }
+    delete:
+      summary: 删除定义，已持仓保留开仓时冻结的退出规则
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+        '503': { description: 依赖尚未就绪 }
+  /api/strategies/{id}/clone:
+    post:
+      summary: 复制策略，新副本默认禁用
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Clone' }
+      responses:
+        '201': { description: 已创建 }
+        '404': { description: 记录不存在 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '503': { description: 依赖尚未就绪 }
+  /api/strategies/validate:
+    post:
+      summary: 校验定义与启用条件，HTTP 200 的 ok 字段表示校验结果
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Strategy' }
+      responses:
+        '200': { description: 成功 }
+  /api/indicators:
+    get:
+      summary: 指标定义及可用输出
+      responses:
+        '200': { description: 成功 }
+  /api/backtests:
+    post:
+      summary: 使用历史 K 线回测，startTime 和 endTime 单位为秒
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Backtest' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+        '404': { description: 记录不存在 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '502': { description: 上游行情查询失败 }
+        '503': { description: 依赖尚未就绪 }
+  /api/pairs/worker:
+    get:
+      summary: 存量配对退出服务与账户状态
+      responses:
+        '200': { description: 成功 }
+        '503': { description: 依赖尚未就绪 }
+  /api/pairs/command:
+    post:
+      summary: 向已加载的存量账本提交退出或核对指令
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PairControl' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '410': { description: 指令已退役 }
+  /api/pairs/drill:
+    post:
+      summary: 使用隔离数据执行退出故障演练
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Drill' }
+      responses:
+        '200': { description: 成功 }
+        '400': { description: 参数或业务校验失败 }
+        '422': { description: 未知演练场景 }
   /ws:
     get:
-      summary: WebSocket 实时推送（snapshot/signal/order/positions/status/config 事件）
-      responses: { "101": { description: Switching Protocols } }
+      summary: WebSocket 升级，推送 snapshot、positions、status、activeTargets、signal、order、trade、audit 和 log 等事件
+      responses:
+        '101': { description: Switching Protocols }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  schemas:
+    Universe:
+      type: string
+      enum: [spot, futures, coinm, options, margin]
+    MarketChange:
+      type: object
+      required: [universe]
+      properties:
+        universe: { $ref: '#/components/schemas/Universe' }
+    Halt:
+      type: object
+      required: [halted]
+      properties:
+        halted: { type: boolean }
+    ManualOrder:
+      type: object
+      required: [universe, symbol, side, usdt]
+      properties:
+        universe: { $ref: '#/components/schemas/Universe' }
+        symbol: { type: string }
+        side: { type: string, enum: [LONG, SHORT, BUY, SELL] }
+        usdt: { type: number, minimum: 0, exclusiveMinimum: true }
+    ClosePosition:
+      type: object
+      required: [entryTs]
+      properties:
+        entryTs: { type: string, format: date-time, description: 从持仓原样复制，勿截断小数秒 }
+        entryClientId: { type: string, description: 持仓有开仓编号时一并传入 }
+        reason: { type: string }
+    TerminalFrame:
+      type: object
+      required: [status, symbols, positions]
+      properties:
+        status:
+          type: object
+          properties:
+            universe: { $ref: '#/components/schemas/Universe' }
+            ts: { type: string, format: date-time }
+            configVersion: { type: integer }
+        symbols:
+          type: array
+          items:
+            type: object
+            properties:
+              symbol: { type: string }
+              exitOnly: { type: boolean }
+        positions:
+          type: array
+          items:
+            type: object
+            properties:
+              symbol: { type: string }
+              entryTs: { type: string, format: date-time }
+              entryClientId: { type: string }
+              scaleOutSteps: { type: array, items: { type: integer, minimum: 1 } }
+    Config:
+      type: object
+      description: 需要四段全部可写字段。停用限制请显式传入零值，清空名单请传入空数组。
+      required: [risk, market, scanner, execution]
+      properties:
+        risk:
+          type: object
+          required: [capitalUsdt, maxOrderUsdt, maxOpenPositions, dailyLossLimitUsdt, dailyLossLimitPct, maxGrossPct, maxDrawdownPct, maxSpreadPct, takeProfitPct, stopLossPct, trailingStopPct]
+          properties:
+            capitalUsdt: { type: number }
+            maxOrderUsdt: { type: number }
+            maxOpenPositions: { type: integer }
+            dailyLossLimitUsdt: { type: number }
+            dailyLossLimitPct: { type: number }
+            maxGrossPct: { type: number }
+            maxDrawdownPct: { type: number }
+            maxSpreadPct: { type: number }
+            takeProfitPct: { type: number }
+            stopLossPct: { type: number }
+            trailingStopPct: { type: number }
+        market:
+          type: object
+          required: [maxQuoteVolume24h, minQuoteVolume24h, maxSymbols, excludeStable, excludeSymbols, includeSymbols]
+          properties:
+            maxQuoteVolume24h: { type: number, minimum: 0 }
+            minQuoteVolume24h: { type: number, minimum: 0 }
+            maxSymbols: { type: integer, minimum: 0 }
+            excludeStable: { type: boolean }
+            excludeSymbols: { type: array, items: { type: string } }
+            includeSymbols: { type: array, items: { type: string } }
+        scanner:
+          type: object
+          required: [changeWindowsSec, volatilityWindowSec, volumeSurgeWindowMin, alertChange1mPct, alertDrop5mPct, alertVolumeRatio, alertSpreadPct, showChange24h]
+          properties:
+            changeWindowsSec: { type: array, items: { type: integer } }
+            volatilityWindowSec: { type: integer }
+            volumeSurgeWindowMin: { type: integer }
+            alertChange1mPct: { type: number }
+            alertDrop5mPct: { type: number }
+            alertVolumeRatio: { type: number }
+            alertSpreadPct: { type: number }
+            showChange24h: { type: boolean }
+        execution:
+          type: object
+          required: [mode, orderType, maxSlippageBps]
+          properties:
+            mode: { type: string }
+            orderType: { type: string }
+            maxSlippageBps: { type: integer }
+    Strategy:
+      type: object
+      properties:
+        id: { type: string }
+        enabled: { type: boolean }
+        timeframe: { type: string, description: 1w 只能停用保存或用于历史回测 }
+        entryRules: { type: array, items: { type: object } }
+        exits: { type: object }
+    Clone:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+    Backtest:
+      type: object
+      required: [symbol]
+      anyOf:
+        - required: [strategyId]
+        - required: [strategy]
+      properties:
+        universe: { $ref: '#/components/schemas/Universe' }
+        symbol: { type: string }
+        strategyId: { type: string }
+        strategy: { $ref: '#/components/schemas/Strategy' }
+        interval: { type: string }
+        startTime: { type: integer, format: int64 }
+        endTime: { type: integer, format: int64 }
+        capital: { type: number }
+        feeRate: { type: number }
+        slippageBps: { type: number }
+        includeCandles: { type: boolean }
+    AccountControl:
+      type: object
+      required: [action, confirm]
+      properties:
+        action: { type: string, enum: [ack, reset-drawdown, import-exit] }
+        confirm: { type: string }
+        symbol: { type: string }
+        orderId: { type: string }
+    PairControl:
+      type: object
+      required: [action, confirm]
+      properties:
+        action: { type: string }
+        confirm: { type: string }
+        symbol: { type: string }
+        txId: { type: string }
+        requestId: { type: string }
+    Drill:
+      type: object
+      required: [scenario]
+      properties:
+        scenario: { type: string }

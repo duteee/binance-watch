@@ -139,7 +139,7 @@ func TestOpenSignalStrategySkipsGlobalTPSL(t *testing.T) {
 	}
 
 	// 2) 手动单（StrategyID 为空）走全局 TP/SL 并挂交易所条件单
-	_, err = mgr.OpenManual(context.Background(), "ETHUSDT", "LONG", 1000)
+	_, err = mgr.OpenManual(context.Background(), mgr.cfg().Market.Universe, "ETHUSDT", "LONG", 1000)
 	if err != nil {
 		t.Fatalf("open manual: %v", err)
 	}
@@ -164,11 +164,11 @@ func TestOpenSignalChecksCashAndZeroTPSL(t *testing.T) {
 	mgr := NewManager(func() config.Config { return cfg }, mkt, br, nil, nil, nil)
 
 	// 超出可用资金 500 必须被拒
-	if _, err := mgr.OpenManual(context.Background(), "BTCUSDT", "LONG", 1000); err == nil {
+	if _, err := mgr.OpenManual(context.Background(), mgr.cfg().Market.Universe, "BTCUSDT", "LONG", 1000); err == nil {
 		t.Fatal("expected insufficient cash rejection")
 	}
 	// TakeProfitPct=0 / StopLossPct=0 时 TPPrice/SLPrice 必须为 0（而非等于 filledPx）
-	if _, err := mgr.OpenManual(context.Background(), "BTCUSDT", "LONG", 200); err != nil {
+	if _, err := mgr.OpenManual(context.Background(), mgr.cfg().Market.Universe, "BTCUSDT", "LONG", 200); err != nil {
 		t.Fatalf("open manual within cash: %v", err)
 	}
 	p := mgr.Positions()[0]
@@ -386,7 +386,7 @@ func TestBinanceBrokerLimitIOCClientOrderIDAndFetchPositions(t *testing.T) {
 		case "/fapi/v1/order":
 			_ = r.ParseForm()
 			gotForm = r.PostForm
-			_, _ = w.Write([]byte(`{"orderId":123,"symbol":"BTCUSDT","status":"FILLED","executedQty":"1","avgPrice":"100.2"}`))
+			fmt.Fprintf(w, `{"orderId":123,"symbol":"BTCUSDT","side":"BUY","clientOrderId":%q,"status":"FILLED","executedQty":"1","avgPrice":"100.2"}`, gotForm.Get("newClientOrderId"))
 		case "/fapi/v2/positionRisk":
 			_, _ = w.Write([]byte(`[{"symbol":"BTCUSDT","positionAmt":"2.5","entryPrice":"100"},{"symbol":"ETHUSDT","positionAmt":"0","entryPrice":"0"}]`))
 		default:
@@ -460,7 +460,7 @@ func TestTradeRecordMfeMaeAndAuditTrail(t *testing.T) {
 	mkt.prices["BTCUSDT"] = 95
 	mgr.MonitorTick(context.Background())
 	mkt.prices["BTCUSDT"] = 105
-	if _, _, err := mgr.ClosePositionWithMetrics(context.Background(), "BTCUSDT", "MA5下穿MA10", map[string]float64{"ma5": 104, "ma10": 105}); err != nil {
+	if _, _, err := mgr.ExitPosition(context.Background(), ExitRequest{Symbol: "BTCUSDT", Reason: "MA5下穿MA10", Fraction: 1, Metrics: map[string]float64{"ma5": 104, "ma10": 105}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -477,7 +477,7 @@ func TestTradeRecordMfeMaeAndAuditTrail(t *testing.T) {
 
 	// 3) 验证风控拒单也会进入决策留痕
 	cfg.Risk.MaxOrderUSDT = 50000
-	_, _ = mgr.OpenManual(context.Background(), "BTCUSDT", "LONG", 50000) // 超出现金 -> ENTRY_REJECTED
+	_, _ = mgr.OpenManual(context.Background(), mgr.cfg().Market.Universe, "BTCUSDT", "LONG", 50000) // 超出现金 -> ENTRY_REJECTED
 	audits := st.LoadRecentAudits(20)
 	var hasEntry, hasExit, hasReject bool
 	for _, a := range audits {

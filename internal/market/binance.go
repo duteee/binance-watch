@@ -60,7 +60,11 @@ func (w *WeightTracker) Used() int {
 	return w.used
 }
 
-func (w *WeightTracker) Limit() int { return w.limit }
+func (w *WeightTracker) Limit() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.limit
+}
 
 // Allow 按预留边际判断是否可发请求：核心请求保留到 95%，非核心到 75% 即停发，
 // 给突发流量与重试留额度，避免触发 429/418。
@@ -69,18 +73,19 @@ func (w *WeightTracker) Allow(est int, core bool) bool {
 	if !core {
 		frac = 0.75
 	}
-	return float64(w.Used()+est) < float64(w.limit)*frac
+	return float64(w.Used()+est) < float64(w.Limit())*frac
 }
 
 // BinanceFeed 真实行情：exchangeInfo 发现 + 全市场完整 ticker/bookTicker 双连接热备。
 type BinanceFeed struct {
-	cfgMu  sync.RWMutex // 保护 cfg 热更新与并发读
-	cfg    config.Config
-	http   *http.Client
-	proxy  func(*http.Request) (*url.URL, error)
-	wt     *WeightTracker
-	mu     sync.Mutex
-	cumVol map[string]float64
+	cfgMu   sync.RWMutex // 保护 cfg 热更新与并发读
+	cfg     config.Config
+	http    *http.Client
+	proxy   func(*http.Request) (*url.URL, error)
+	wt      *WeightTracker
+	mu      sync.Mutex
+	cumVol  map[string]float64
+	poolSet bool
 	// ws 压缩协商结果只打一次日志（进程级），避免重连风暴刷屏。
 	wsCompLogged atomic.Bool
 	wsCompWarned atomic.Bool
@@ -136,10 +141,11 @@ type exchangeInfoResp struct {
 		Status      string   `json:"status"`
 		Permissions []string `json:"permissions"`
 		Filters     []struct {
-			FilterType string `json:"filterType"`
-			TickSize   string `json:"tickSize"`
-			StepSize   string `json:"stepSize"`
-			Notional   string `json:"notional"`
+			FilterType  string `json:"filterType"`
+			TickSize    string `json:"tickSize"`
+			StepSize    string `json:"stepSize"`
+			Notional    string `json:"notional"`
+			MinNotional string `json:"minNotional"`
 		} `json:"filters"`
 	} `json:"symbols"`
 }
@@ -176,9 +182,9 @@ func parallel2[A, B any](fa func() (A, error), fb func() (B, error)) (A, B, erro
 	return ra.v, rb.v, ra.err, rb.err
 }
 
-// Discover 合并 exchangeInfo（状态与精度过滤器）与 24h ticker（成交额/涨跌幅），
-// 再经 FilterSmallCaps 得到监控池。两个端点无依赖，并发拉取省一半等待。
-func (f *BinanceFeed) Discover(ctx context.Context) ([]model.SymbolMeta, error) {
+// DiscoverAll 合并 exchangeInfo（状态与精度过滤器）与 24h ticker（成交额/涨跌幅），
+// 返回完整交易规则，便于在过滤开仓范围后仍能恢复存量仓位的数量步长。
+func (f *BinanceFeed) DiscoverAll(ctx context.Context) ([]model.SymbolMeta, error) {
 	if f.getCfg().Market.Universe == "options" {
 		return f.discoverOptions(ctx)
 	}
@@ -210,8 +216,8 @@ func (f *BinanceFeed) Discover(ctx context.Context) ([]model.SymbolMeta, error) 
 				m.TickSize = util.ParseFloat(fl.TickSize)
 			case "LOT_SIZE":
 				m.StepSize = util.ParseFloat(fl.StepSize)
-			case "MIN_NOTIONAL":
-				m.MinNotional = util.ParseFloat(fl.Notional)
+			case "MIN_NOTIONAL", "NOTIONAL":
+				m.MinNotional = max(m.MinNotional, util.ParseFloat(firstNonEmpty(fl.MinNotional, fl.Notional)))
 			}
 		}
 		if t, ok := bySym[s.Symbol]; ok {
@@ -221,19 +227,19 @@ func (f *BinanceFeed) Discover(ctx context.Context) ([]model.SymbolMeta, error) 
 		}
 		metas = append(metas, m)
 	}
-	filtered := FilterSmallCaps(metas, f.getCfg())
-	keep := make(map[string]bool, len(filtered))
-	for _, m := range filtered {
-		keep[m.Symbol] = true
-	}
+	return metas, nil
+}
+
+// SetTrackedSymbols preserves volume baselines only across continuous
+// subscriptions, including positions kept solely for exits.
+func (f *BinanceFeed) SetTrackedSymbols(metas []model.SymbolMeta) {
+	next := make(map[string]float64, len(metas))
 	f.mu.Lock()
-	for s := range f.cumVol {
-		if !keep[s] {
-			delete(f.cumVol, s)
-		}
+	defer f.mu.Unlock()
+	for _, m := range metas {
+		next[m.Symbol] = f.cumVol[m.Symbol]
 	}
-	f.mu.Unlock()
-	return filtered, nil
+	f.cumVol, f.poolSet = next, true
 }
 
 // 权重拦截/限流日志节流（30s）：轮询类调用失败时避免刷爆日志缓冲与 stdout。

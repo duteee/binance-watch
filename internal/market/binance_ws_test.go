@@ -1,7 +1,12 @@
 package market
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"binance-trader/internal/config"
 	"binance-trader/internal/model"
@@ -59,5 +64,57 @@ func TestEmitTickerFuturesPayload(t *testing.T) {
 	}
 	if ticks[1].VolDelta != 30 {
 		t.Fatalf("cumVol delta = %v, want 30", ticks[1].VolDelta)
+	}
+}
+
+func TestVolumeBaselineFollowsTrackedPool(t *testing.T) {
+	f := NewBinanceFeed(config.Default())
+	a, b := model.SymbolMeta{Symbol: "AAA"}, model.SymbolMeta{Symbol: "BBB"}
+	f.SetTrackedSymbols([]model.SymbolMeta{a, b})
+	var got []float64
+	emit := func(sym, volume string) {
+		f.emitTicker(tickerMsg{Symbol: sym, LastPrice: "1", Volume: volume}, time.Now(), func(tick model.Tick) { got = append(got, tick.VolDelta) })
+	}
+	emit("AAA", "100")
+	emit("BBB", "100")
+	b.ExitOnly = true
+	f.SetTrackedSymbols([]model.SymbolMeta{b})
+	emit("AAA", "200") // Late message from the previous subscription.
+	f.SetTrackedSymbols([]model.SymbolMeta{a, b})
+	emit("AAA", "500")
+	emit("AAA", "505")
+	emit("BBB", "120")
+	if len(got) != 5 || got[2] != 0 || got[3] != 5 || got[4] != 20 {
+		t.Fatal(got)
+	}
+}
+
+func TestDiscoveryPreservesMinimumNotional(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/exchangeInfo":
+			fmt.Fprint(w, `{"symbols":[
+				{"symbol":"AAA","filters":[{"filterType":"NOTIONAL","minNotional":"5"}]},
+				{"symbol":"BBB","filters":[{"filterType":"MIN_NOTIONAL","minNotional":"6"}]},
+				{"symbol":"CCC","filters":[{"filterType":"MIN_NOTIONAL","notional":"7"}]}
+			]}`)
+		case "/api/v3/ticker/24hr":
+			fmt.Fprint(w, `[]`)
+		default:
+			t.Error(r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := config.Default()
+	c.Binance.APIBase = srv.URL
+	metas, err := NewBinanceFeed(c).DiscoverAll(context.Background())
+	if err != nil || len(metas) != 3 {
+		t.Fatal(metas, err)
+	}
+	for i, m := range metas {
+		if m.MinNotional != float64(5+i) {
+			t.Errorf("wrong minimum for %s: %g", m.Symbol, m.MinNotional)
+		}
 	}
 }

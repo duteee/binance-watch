@@ -51,8 +51,8 @@ export const useLogStore = create<LogState>((set, get) => ({
     set((s) => ({ entries: trim([...s.entries, { ...e, id }]) }));
   },
   hydrateBackend: (list) => {
-    const frontend = get().entries.filter((e) => e.origin !== "backend");
-    const merged = [...frontend];
+    // A delayed REST response must preserve WS events received in the meantime.
+    const merged = [...get().entries];
     for (const raw of list) {
       const e: LogEntry = { ...raw, id: backendKeyOf(raw), origin: "backend" };
       const eid = e.id ?? "";

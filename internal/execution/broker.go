@@ -20,6 +20,7 @@ import (
 
 	"binance-trader/internal/config"
 	"binance-trader/internal/model"
+	"binance-trader/internal/orderreport"
 	"binance-trader/internal/util"
 )
 
@@ -172,11 +173,10 @@ func (b *BinanceBroker) signedDo(ctx context.Context, method, path string, param
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var detail struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
+			Code int `json:"code"`
 		}
 		_ = json.Unmarshal(body, &detail)
-		return nil, &exchangeError{resp.StatusCode, detail.Code, util.Trunc(detail.Msg, 240)}
+		return nil, &exchangeError{status: resp.StatusCode, code: detail.Code}
 	}
 	return body, nil
 }
@@ -217,6 +217,12 @@ func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model
 	if !b.enabled {
 		return model.Order{}, fmt.Errorf("live trading disabled")
 	}
+	if err := b.cfg.Execution.Validate(); err != nil {
+		return model.Order{}, err
+	}
+	if in.OrderType != "" && in.OrderType != b.cfg.Execution.OrderType && !(in.OrderType == "MARKET" && b.cfg.Execution.OrderType == "") {
+		return model.Order{}, fmt.Errorf("委托类型与通道配置不一致")
+	}
 	symbol, side, qty, refPrice, tickSize := in.Symbol, in.Side, in.Qty, in.RefPrice, in.TickSize
 	p := url.Values{}
 	p.Set("symbol", symbol)
@@ -231,33 +237,28 @@ func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model
 	} else {
 		p.Set("newOrderRespType", "FULL")
 	}
-	if b.cfg.Execution.OrderType == "LIMIT_IOC" && (b.cfg.Execution.MaxSlippageBps <= 0 || !positive(refPrice) || !positive(tickSize)) {
-		return model.Order{}, fmt.Errorf("IOC 缺少有效的滑点或价格参数")
-	}
-
-	useIOC := b.cfg.Execution.OrderType == "LIMIT_IOC" && b.cfg.Execution.MaxSlippageBps > 0 && refPrice > 0
-	if useIOC {
+	if b.cfg.Execution.OrderType == "LIMIT_IOC" {
+		if !positive(refPrice) || !positive(tickSize) {
+			return model.Order{}, fmt.Errorf("IOC 缺少有效的价格参数")
+		}
 		bps := float64(b.cfg.Execution.MaxSlippageBps) / 10000
 		limitPx := refPrice * (1 + bps)
 		if side == "SELL" {
 			limitPx = refPrice * (1 - bps)
 		}
-		if tickSize > 0 {
-			if side == "SELL" {
-				limitPx = snapStep(math.Ceil(limitPx/tickSize-1e-9)*tickSize, tickSize)
-			} else {
-				limitPx = RoundPrice(limitPx, tickSize)
-			}
+		if side == "SELL" {
+			limitPx = snapStep(math.Ceil(limitPx/tickSize-1e-9)*tickSize, tickSize)
+		} else {
+			limitPx = RoundPrice(limitPx, tickSize)
 		}
-		if limitPx > 0 {
+		if positive(limitPx) {
 			p.Set("type", "LIMIT")
 			p.Set("timeInForce", "IOC")
 			p.Set("price", strconv.FormatFloat(limitPx, 'f', -1, 64))
 		} else {
 			return model.Order{}, fmt.Errorf("无效 IOC 价格")
 		}
-	}
-	if !useIOC {
+	} else {
 		p.Set("type", "MARKET")
 	}
 
@@ -267,7 +268,7 @@ func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model
 	}
 	body, err := b.signedDo(ctx, http.MethodPost, path, p)
 	if err != nil {
-		if e, ok := err.(*exchangeError); ok && e.status >= 400 && e.status < 500 && e.status != 408 && e.code != 0 && e.code != -1006 && e.code != -1007 {
+		if e, ok := err.(*exchangeError); ok && orderreport.DefinitiveRejection(e.status, e.code) {
 			return model.Order{}, e
 		}
 		return model.Order{}, fmt.Errorf("%w，等待查单", errUnknown)

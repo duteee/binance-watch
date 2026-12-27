@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -25,11 +26,7 @@ type notifyMsg struct{ title, text string }
 const notifyQueueSize = 128
 
 func New(webhookFromConfig string, transport *http.Transport) *Notifier {
-	wh := webhookFromConfig
-	if v := os.Getenv("BT_WEBHOOK_URL"); v != "" {
-		wh = v
-	}
-	n := &Notifier{webhook: wh, client: &http.Client{Timeout: 5 * time.Second}, queue: make(chan notifyMsg, notifyQueueSize)}
+	n := &Notifier{webhook: webhookFromConfig, client: &http.Client{Timeout: 5 * time.Second}, queue: make(chan notifyMsg, notifyQueueSize)}
 	if transport != nil {
 		n.client.Transport = transport
 	}
@@ -87,12 +84,13 @@ func (n *Notifier) postJSON(url string, v any) error {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return errors.New("invalid notification endpoint")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := n.client.Do(req)
 	if err != nil {
-		return err
+		// A wrapped url.Error includes the Telegram token or webhook secret.
+		return errors.New("notification request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {

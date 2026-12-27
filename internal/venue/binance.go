@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"binance-trader/internal/orderreport"
 )
 
 const (
@@ -89,21 +91,6 @@ func (b *binance) backoff(retry string) {
 	if resume.After(b.pauseUntil) {
 		b.pauseUntil = resume
 	}
-}
-
-// The exchange may accept an order even when the HTTP response is lost.
-// Only well-defined validation or risk rejections are conclusive.
-func definitiveRejection(status, code int) bool {
-	if status < 400 || status >= 500 || status == 408 || status == 429 || status == 418 {
-		return false
-	}
-	switch code {
-	case -1013, -1021, -1022, -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1114, -1115, -1116, -1117, -1121, -1130,
-		-2014, -2015, -2018, -2019, -2021, -2022, -2024, -2025, -2027, -3006, -3007, -3012, -3015, -3045, -4002, -4004, -4005, -4013, -4014, -4023, -4164:
-		return true
-	}
-	// In particular, -2010 might indicate a duplicate client identifier.
-	return false
 }
 
 func (b *binance) get(ctx context.Context, path string, params url.Values, out any) error {
@@ -182,7 +169,7 @@ func (b *binance) do(ctx context.Context, method, path string, params url.Values
 	if response.StatusCode != http.StatusOK {
 		var detail struct{ Code int }
 		_ = json.Unmarshal(raw, &detail)
-		if write && !definitiveRejection(response.StatusCode, detail.Code) {
+		if write && !orderreport.DefinitiveRejection(response.StatusCode, detail.Code) {
 			return ErrUnknown
 		}
 		return fmt.Errorf("%s 请求失败 (HTTP %d, code %d)", path, response.StatusCode, detail.Code)

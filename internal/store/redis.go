@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,56 +30,78 @@ func NewRedisPublisher(addr string) *RedisPublisher {
 	return &RedisPublisher{addr: addr}
 }
 
-func (p *RedisPublisher) enabled() bool { return p != nil && p.addr != "" }
-
-func (p *RedisPublisher) dialLocked() error {
-	conn, err := net.DialTimeout("tcp", p.addr, 3*time.Second)
-	if err != nil {
-		return err
+func (p *RedisPublisher) resetLocked() {
+	if p.conn != nil {
+		_ = p.conn.Close()
+		p.conn, p.r = nil, nil
 	}
-	p.conn = conn
-	p.r = bufio.NewReader(conn)
-	return nil
 }
 
-// callLocked 以 RESP 数组编码发送并读一行回复；任一步失败即置空连接，下次调用自动重连。
-func (p *RedisPublisher) callLocked(args ...string) error {
-	if p.conn == nil {
-		if err := p.dialLocked(); err != nil {
-			return err
-		}
+func (p *RedisPublisher) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetLocked()
+}
+
+// Both supported commands have one short, single-line RESP reply.
+func (p *RedisPublisher) callLocked(ctx context.Context, cmd, key, payload string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "*%d`B`r`B`n", len(args))
-	for _, a := range args {
-		fmt.Fprintf(&b, "$%d`B`r`B`n%s`B`r`B`n", len(a), a)
+	b.WriteString("*3\r\n")
+	for _, arg := range []string{cmd, key, payload} {
+		fmt.Fprintf(&b, "$%d\r\n%s\r\n", len(arg), arg)
 	}
-	_ = p.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	if _, err := p.conn.Write([]byte(b.String())); err != nil {
-		p.conn = nil
+	if _, err := io.WriteString(p.conn, b.String()); err != nil {
 		return err
 	}
-	_ = p.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	_, err := p.r.ReadString(10)
+	reply, err := p.r.ReadSlice('\n')
 	if err != nil {
-		p.conn = nil
+		return err
 	}
-	return err
+	line := string(reply)
+	if cmd == "SET" && line == "+OK\r\n" {
+		return nil
+	}
+	if cmd == "PUBLISH" && strings.HasPrefix(line, ":") && strings.HasSuffix(line, "\r\n") {
+		if _, err := strconv.ParseUint(line[1:len(line)-2], 10, 64); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("unexpected Redis %s reply", cmd)
 }
 
-// Publish 发布快照 JSON 到 Redis（失败仅日志，绝不阻塞主链路）。
+func (p *RedisPublisher) publishLocked(ctx context.Context, payload string) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if p.conn == nil {
+		var dialer net.Dialer
+		conn, err := dialer.DialContext(ctx, "tcp", p.addr)
+		if err != nil {
+			return err
+		}
+		p.conn, p.r = conn, bufio.NewReader(conn)
+	}
+	deadline, _ := ctx.Deadline()
+	if err := p.conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if err := p.callLocked(ctx, "SET", "bt:latest", payload); err != nil {
+		return err
+	}
+	return p.callLocked(ctx, "PUBLISH", "bt:snapshots", payload)
+}
+
+// Publish runs in the snapshot worker, independently of the trading ledger.
 func (p *RedisPublisher) Publish(ctx context.Context, payload []byte) {
-	if !p.enabled() {
+	if p == nil || ctx.Err() != nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_ = ctx
-	if err := p.callLocked("SET", "bt:latest", string(payload)); err != nil {
-		slog.Debug("redis SET failed", "err", err)
-		return
-	}
-	if err := p.callLocked("PUBLISH", "bt:snapshots", string(payload)); err != nil {
-		slog.Debug("redis PUBLISH failed", "err", err)
+	if err := p.publishLocked(ctx, string(payload)); err != nil {
+		p.resetLocked()
+		slog.Debug("redis snapshot failed", "err", err)
 	}
 }

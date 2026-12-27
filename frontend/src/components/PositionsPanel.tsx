@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Wallet, X } from "lucide-react";
-import { api, fmtBase, fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtUsdt } from "../lib/api";
+import { api } from "../lib/api";
+import { fmtBase, fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtUsdt } from "../lib/format";
 import type { Position } from "../lib/types";
 import { useStore } from "../lib/store";
 import { Badge } from "./ui/badge";
@@ -43,7 +44,7 @@ export default function PositionsPanel({ embedded = false }: { embedded?: boolea
   const [pendingClose, setPendingClose] = useState<Position | null>(null);
 
   const closeMut = useMutation({
-    mutationFn: (symbol: string) => api.closePosition(symbol, "手动平仓"),
+    mutationFn: (position: Position) => api.closePosition(position),
     onError: (e) => setErrMsg(e instanceof Error ? e.message : String(e))
   });
 
@@ -153,7 +154,7 @@ export default function PositionsPanel({ embedded = false }: { embedded?: boolea
         loading={closeMut.isPending}
         onClose={() => setPendingClose(null)}
         onConfirm={() => {
-          if (pendingClose) closeMut.mutate(pendingClose.symbol);
+          if (pendingClose) closeMut.mutate(pendingClose);
           setPendingClose(null);
         }}
       />

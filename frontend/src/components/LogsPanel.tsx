@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Download, ScrollText } from "lucide-react";
-import { fmtPct, fmtPrice, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTime, fmtUsdt } from "../lib/api";
+import { fmtPct, fmtPrice, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTime, fmtUsdt } from "../lib/format";
 import { useStore } from "../lib/store";
 import { Badge } from "./ui/badge";
 import { Card, CardHeader, CardTitle } from "./ui/card";

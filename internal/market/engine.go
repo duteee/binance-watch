@@ -301,6 +301,7 @@ func (s *Series) spanSeconds() int64 {
 // mu 只保护 map 结构本身；点位序列的读写在 Series 粒度上并行（见包注释）。
 type Engine struct {
 	mu            sync.RWMutex
+	poolSet       bool // 显式空池也拒绝市场全量推送
 	metas         map[string]model.SymbolMeta
 	series        map[string]*Series
 	bars          map[string]*barRing // 长窗口（>70min）1m K 线缓冲，与 tick 序列并行
@@ -335,6 +336,15 @@ func (e *Engine) SetUniverse(metas []model.SymbolMeta) {
 		}
 	}
 	e.metas = newMetas
+	e.poolSet = true
+	if len(metas) == 0 {
+		clear(e.bars)
+		clear(e.bids)
+		clear(e.asks)
+		clear(e.cooldownUntil)
+		clear(e.lastSignal)
+		e.lastTick, e.startedAt = time.Time{}, time.Now()
+	}
 	// 清理已下架币种的序列与伴随状态
 	for s := range e.series {
 		if _, ok := newMetas[s]; !ok {
@@ -378,8 +388,7 @@ func (e *Engine) seriesOf(symbol string) *Series {
 // map 临界区仅查表/更新盘口，点位追加在锁外完成，不阻塞其他币种。
 func (e *Engine) OnTick(t model.Tick) {
 	e.mu.Lock()
-	// 全市场流会推送池外币种：监控池已建立时只接受池内币种（种子期 metas 为空才放行）。
-	if len(e.metas) > 0 {
+	if e.poolSet || len(e.metas) > 0 {
 		if _, ok := e.metas[t.Symbol]; !ok {
 			e.mu.Unlock()
 			return
@@ -424,6 +433,10 @@ func (e *Engine) barRingOf(symbol string) *barRing {
 func (e *Engine) SeedCandle(symbol string, c model.Candle) {
 	e.mu.Lock()
 	ring := e.bars[symbol]
+	if ring == nil && e.poolSet {
+		e.mu.Unlock()
+		return
+	}
 	if ring == nil {
 		ring = &barRing{}
 		e.bars[symbol] = ring
@@ -436,6 +449,10 @@ func (e *Engine) SeedCandle(symbol string, c model.Candle) {
 func (e *Engine) SeedPoint(symbol string, p model.Point) {
 	e.mu.Lock()
 	s := e.series[symbol]
+	if s == nil && e.poolSet {
+		e.mu.Unlock()
+		return
+	}
 	if s == nil {
 		s = NewSeries()
 		e.series[symbol] = s
@@ -459,6 +476,9 @@ func (e *Engine) OnBook(symbol string, bid, ask float64) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.poolSet && e.series[symbol] == nil {
+		return
+	}
 	e.bids[symbol] = bid
 	e.asks[symbol] = ask
 }
@@ -596,7 +616,7 @@ func (e *Engine) Snapshot(symbol string, now time.Time, volWindowMin int, window
 		remain = int64(coolUntil.Sub(now).Seconds())
 	}
 	return model.Snapshot{
-		Symbol: symbol, Price: st.last,
+		Symbol: symbol, Price: st.last, ExitOnly: meta.ExitOnly,
 		Changes:             changes,
 		Change1mPct:         ch1m,
 		Change5mPct:         ch5m,

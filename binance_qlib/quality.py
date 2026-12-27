@@ -10,12 +10,12 @@ from tempfile import NamedTemporaryFile
 
 
 LABELS = {
-    "complete": "完整", "not_listed": "区间内尚未上线", "unverified": "起点待核实",
-    "gaps": "有缺口", "empty": "无数据", "error": "失败",
+    "complete": "完整", "not_listed": "区间内尚未上线", "unverified": "边界待核实",
+    "delivered": "区间前已交割", "gaps": "有缺口", "empty": "无数据", "error": "失败",
 }
 
 
-def coverage(symbol, calendar, present, origin, onboard_ms=None):
+def coverage(symbol, calendar, present, origin, onboard_ms=None, archive_end=None, delivery_ms=None):
     """present 中的 1 表示这一分钟有真实记录，成交量为零也算有记录。"""
     size = len(calendar)
     count = present.count(1)
@@ -24,14 +24,25 @@ def coverage(symbol, calendar, present, origin, onboard_ms=None):
     before = max(0, min(size, onboard_ms // 60_000 - origin)) if known else 0
     if count and first < before:
         raise ValueError(f"数据早于目录中的上线时间，需核对 {symbol} 的历史记录")
-    unknown = 0 if known else (first if count else size)
-    expected = size - before - unknown
+    stop = size
+    if delivery_ms:
+        stop = min(size, max(0, (delivery_ms + 59_999) // 60_000 - origin))
+        if last >= stop:
+            raise ValueError(f"发现交割后的数据，请按最新合约信息重建 {symbol}")
+    after = size - stop
+    unknown = 0 if known else (first if count else stop)
+    # 归档终止只能说明最后可见的数据，不能用它推断精确退市时间。
+    tail = 0
+    if not delivery_ms and archive_end and count and calendar[-1][:10] >= archive_end:
+        tail = size - last - 1
+    stop -= tail
+    expected = stop - before - unknown
     gaps = []
     cursor = before + unknown
-    while (left := present.find(0, cursor)) >= 0:
+    while (left := present.find(0, cursor, stop)) >= 0:
         right = present.find(1, left)
         if right < 0:
-            right = size
+            right = stop
         kind = "internal"
         if not count:
             kind = "empty"
@@ -45,11 +56,13 @@ def coverage(symbol, calendar, present, origin, onboard_ms=None):
 
     if before == size:
         status = "not_listed"
+    elif after == size:
+        status = "delivered"
     elif not count:
         status = "empty"
     elif gaps:
         status = "gaps"
-    elif unknown:
+    elif unknown or tail:
         status = "unverified"
     else:
         status = "complete"
@@ -62,6 +75,11 @@ def coverage(symbol, calendar, present, origin, onboard_ms=None):
     if known:
         result["onboard_ms"] = onboard_ms
         result["onboard_utc"] = datetime.fromtimestamp(onboard_ms / 1000, timezone.utc).isoformat()
+    if delivery_ms:
+        result.update(delivery_ms=delivery_ms, post_delivery_minutes=after,
+                      delivery_utc=datetime.fromtimestamp(delivery_ms / 1000, timezone.utc).isoformat())
+    elif archive_end:
+        result.update(archive_end=archive_end, unverified_tail_minutes=tail)
     if count:
         result.update(first=calendar[first], last=calendar[last])
     return result
@@ -72,8 +90,10 @@ def describe(item):
         return f"失败 {item['error']}"
     text = f"{LABELS[item['status']]}，{item['rows']} 条"
     for field, label in [("pre_listing_minutes", "上线前"), ("unverified_minutes", "起点待核实"),
+                         ("post_delivery_minutes", "交割后"),
+                         ("unverified_tail_minutes", "终点待核实"),
                          ("missing_minutes", "缺口")]:
-        if item[field]:
+        if item.get(field):
             text += f"，{label} {item[field]} 分钟"
     return text
 

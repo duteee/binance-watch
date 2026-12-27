@@ -262,7 +262,7 @@ class DownloadTests(unittest.TestCase):
             qlib_bin.minute_of([START * 60_000 + 1])
 
     def test_failures_are_reported_and_excluded(self):
-        with patch("download.history", side_effect=[[], OSError("unavailable"), [bar(START)]]):
+        with patch("dataset_builder.history", side_effect=[[], OSError("unavailable"), [bar(START)]]):
             with redirect_stdout(io.StringIO()):
                 result = download.main(["--symbols", "AAAUSDT", "BBBUSDT", "CCCUSDT",
                                         "--days", "1", "--end", str(DAY), "--workers", "1",

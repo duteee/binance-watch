@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"binance-trader/internal/model"
+	"binance-trader/internal/orderreport"
 	"binance-trader/internal/util"
 )
 
@@ -18,11 +19,10 @@ var errUnknown = errors.New("委托结果未知")
 
 type exchangeError struct {
 	status, code int
-	msg          string
 }
 
 func (e *exchangeError) Error() string {
-	return fmt.Sprintf("交易所 HTTP %d (%d) %s", e.status, e.code, e.msg)
+	return fmt.Sprintf("交易所 HTTP %d (%d)", e.status, e.code)
 }
 
 func (b *BinanceBroker) tradeEndpoint() (string, error) {
@@ -50,26 +50,29 @@ func (b *BinanceBroker) Query(ctx context.Context, in model.OrderIntent) (model.
 func parseExecution(body []byte, in model.OrderIntent) (model.Order, error) {
 	var r struct {
 		orderResp
-		Side     string
-		ClientID string                        `json:"clientOrderId"`
-		Quote    string                        `json:"cummulativeQuoteQty"`
-		Fills    []struct{ Price, Qty string } `json:"fills"`
+		Side, OrigQty string
+		ClientID      string                        `json:"clientOrderId"`
+		Quote         string                        `json:"cummulativeQuoteQty"`
+		Fills         []struct{ Price, Qty string } `json:"fills"`
 	}
-	if json.Unmarshal(body, &r) != nil || r.Symbol != in.Symbol || (r.ClientID != "" && r.ClientID != in.ClientID) || (r.Side != "" && r.Side != in.Side) || r.OrderID <= 0 {
+	if json.Unmarshal(body, &r) != nil || r.Symbol != in.Symbol || r.ClientID == "" || r.ClientID != in.ClientID || r.Side == "" || r.Side != in.Side || r.OrderID <= 0 {
 		return model.Order{}, errUnknown
 	}
+	if r.OrigQty != "" {
+		if original, err := strconv.ParseFloat(r.OrigQty, 64); err != nil || original != in.Qty {
+			return model.Order{}, errUnknown
+		}
+	}
 	o := model.Order{ExchangeID: r.OrderID, ClientID: in.ClientID, Status: r.Status}
-	switch r.Status {
-	case "FILLED", "EXPIRED", "CANCELED", "REJECTED", "EXPIRED_IN_MATCH":
-	default:
+	qty, final := orderreport.TerminalQuantity(r.Status, r.ExecutedQty, in.Qty)
+	if !final {
 		return o, errUnknown
 	}
-	qty := util.ParseFloat(r.ExecutedQty)
-	if !positive(qty) {
-		if r.Status != "FILLED" && r.ExecutedQty != "" && isZero(r.ExecutedQty) {
-			return o, fmt.Errorf("委托已终止且未成交 (%s)", r.Status)
+	if qty == 0 {
+		if !orderreport.ConsistentZero(len(r.Fills), r.AvgPrice, r.CumQuote, r.Quote) {
+			return o, errUnknown
 		}
-		return o, errUnknown
+		return o, fmt.Errorf("委托已终止且未成交 (%s)", r.Status)
 	}
 	px := util.ParseFloat(r.AvgPrice)
 	if !positive(px) {
@@ -92,7 +95,7 @@ func parseExecution(body []byte, in model.OrderIntent) (model.Order, error) {
 			px = cash / volume
 		}
 	}
-	if !positive(px) || qty > in.Qty {
+	if !positive(px) {
 		return o, errUnknown
 	}
 	o.FilledQty = qty

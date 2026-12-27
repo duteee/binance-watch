@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/url"
 	"time"
+
+	"binance-trader/internal/orderreport"
 )
 
 type order struct {
@@ -37,23 +39,15 @@ func (b *binance) settlement(ctx context.Context, r Request, o order) (Result, e
 	if l, e := nonnegative(o.Price); e != nil || l != r.Limit {
 		return result, ErrUnknown
 	}
-	switch o.Status {
-	case "FILLED", "EXPIRED", "CANCELED", "REJECTED", "EXPIRED_IN_MATCH":
-	default:
-		return result, ErrUnknown
-	}
-	q, err := nonnegative(o.ExecutedQty)
-	if err != nil || q > r.Qty {
+	q, final := orderreport.TerminalQuantity(o.Status, o.ExecutedQty, r.Qty)
+	if !final {
 		return result, ErrUnknown
 	}
 	if q == 0 {
-		if o.Status == "FILLED" {
+		if !orderreport.ConsistentZero(len(o.Fills), o.AvgPrice, o.CumQuote, o.CummulativeQuoteQty) {
 			return result, ErrUnknown
 		}
 		return result, errors.New("交易所确认委托终止且未成交")
-	}
-	if o.Status == "REJECTED" {
-		return result, ErrUnknown
 	}
 	px, _ := nonnegative(o.AvgPrice)
 	quote := o.CumQuote

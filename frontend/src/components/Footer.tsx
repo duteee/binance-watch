@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Terminal } from "lucide-react";
 import { useStore } from "../lib/store";
 import { useLogStore } from "../lib/logStore";
-import { fmtTaipeiTime } from "../lib/api";
+import { fmtTaipeiTime } from "../lib/format";
 import { Tooltip } from "./ui/tooltip";
 import SystemLogDrawer from "./SystemLogDrawer";
 import { cn } from "../lib/utils";

@@ -97,7 +97,7 @@ func (f *BinanceFeed) discoverOptions(ctx context.Context) ([]model.SymbolMeta, 
 		}
 		metas = append(metas, m)
 	}
-	return FilterSmallCaps(metas, f.getCfg()), nil
+	return metas, nil
 }
 
 // pollOptionsOnce 期权断流补数：拉全量期权 ticker 并以最新价/买卖一生成 Tick。

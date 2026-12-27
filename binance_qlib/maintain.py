@@ -4,25 +4,32 @@ import argparse
 from concurrent.futures import CancelledError
 from datetime import date, datetime, timedelta, timezone
 import json
-import os
+from itertools import zip_longest
 from pathlib import Path
 import shutil
 import sys
 from tempfile import mkdtemp
 import time
 
-from download import HERE, build_dataset
-from public_data import (MARKETS, cached_listings, check_symbol, exchange_info, listing_times,
-                         public_minutes)
+import archive_index
+from checkpoints import MANIFEST
+from dataset_builder import build_dataset
+from dataset_files import publish, writer
+from planning import DatasetPlan
+from public_data import (MARKETS, cached_ends, cached_listings, check_symbol, exchange_info, listing_times,
+                         public_minutes, settlements)
 from qlib_bin import blank_columns, calendar_minutes, day_start, read_columns
 from quality import atomic_write, coverage, describe, save_report
 from transfers import add_network_options, transfer_pool
 
 
+HERE = Path(__file__).resolve().parent
 BEIJING = timezone(timedelta(hours=8))
 
 
 def read_dataset(root):
+    if (root / MANIFEST).exists():
+        raise ValueError("下载未完成，请先继续下载此目录")
     report = json.loads((root / "report.json").read_text(encoding="utf-8"))
     if report["market"] not in MARKETS or report["frequency"] != "1min":
         raise ValueError("仅支持本工具生成的 1min 数据集")
@@ -34,8 +41,9 @@ def read_dataset(root):
     if not symbols or len(set(symbols)) != len(symbols) or any(check_symbol(s) != s for s in symbols):
         raise ValueError("报告中的交易对为空、重复或不合法")
     calendar = calendar_minutes(start, end)
-    if (root / "calendars/1min.txt").read_text(encoding="ascii").splitlines() != calendar:
-        raise ValueError("1min 日历与报告区间不一致，可能缺少或重复时间戳")
+    with (root / "calendars/1min.txt").open(encoding="ascii") as f:
+        if any(a != b for a, b in zip_longest((line.rstrip("\n") for line in f), calendar)):
+            raise ValueError("1min 日历与报告区间不一致，可能缺少或重复时间戳")
     expected = [f"{s['symbol']}\t{s['first']}\t{s['last']}" for s in report["symbols"] if s.get("rows")]
     if (root / "instruments/all.txt").read_text(encoding="utf-8").splitlines() != expected:
         raise ValueError("交易对清单与报告不一致")
@@ -72,7 +80,8 @@ def audit(root, report, calendar, listings, verify_gaps=False, staging=False, ca
                 present, _ = read_columns(root, item, calendar, len(calendar), blank_columns(len(calendar)))
             else:
                 present = bytearray(len(calendar))
-            result = coverage(symbol, calendar, present, origin, listings.get(symbol))
+            result = coverage(symbol, calendar, present, origin, listings.get(symbol), item.get("archive_end"),
+                              item.get("delivery_ms"))
             result["hash_verified"] = bool(item.get("sha256"))
             if verify_gaps:
                 check_source(report["market"], result, downloads)
@@ -93,49 +102,28 @@ def audit(root, report, calendar, listings, verify_gaps=False, staging=False, ca
                        show_paths=not staging)
 
 
-def publish(root, stage, backup):
-    """逐文件替换，只触及本次生成的文件。报告最后提交，失败时回滚。"""
-    files = [path.relative_to(stage) for path in stage.rglob("*") if path.is_file()]
-    files.sort(key=lambda f: f.name == "report.json")
-    changed = []
-    backup.mkdir()
-    try:
-        for relative in files:
-            dest = root / relative
-            if not dest.resolve().is_relative_to(root) or dest.is_symlink():
-                raise ValueError(f"拒绝写入链接路径 {dest}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            old = None
-            if dest.exists():
-                if not dest.is_file():
-                    raise ValueError(f"目标不是文件 {dest}")
-                old = backup / relative
-                old.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(dest, old)
-            changed.append((dest, old))
-            os.replace(stage / relative, dest)
-    except BaseException:
-        for dest, old in reversed(changed):
-            if old is not None:
-                os.replace(old, dest)
-            else:
-                dest.unlink(missing_ok=True)
-        if backup.resolve().parent == stage.resolve().parent and backup.name == "backup":
-            shutil.rmtree(backup)
-        raise
-
-
-def update(args, root, report, listings, now, end, downloads):
+def update(args, root, report, listings, now, end, downloads, inactive, settled):
     start = date.fromisoformat(report["start_utc"])
     last = date.fromisoformat(report["end_utc"])
     symbols = [s["symbol"] for s in report["symbols"]]
     print(f"追加 UTC {last + timedelta(days=1)} 至 {end}，沿用原名单 {len(symbols)} 个交易对")
+    catalog = {s: settled[s] for s in inactive & settled.keys()}
+    for item in report["symbols"]:
+        symbol = item["symbol"]
+        if symbol not in inactive or symbol in catalog:
+            continue
+        if not item.get("delivery_ms") and item.get("archive_end") and item["archive_end"] <= str(last):
+            catalog[symbol] = dict(inactive=True, first=str(start), last=item["archive_end"], files={})
+    refresh = inactive - catalog.keys()
+    catalog.update(archive_index.lookup(args.market, sorted(refresh), inactive, downloads))
+    if missing := inactive - catalog.keys():
+        raise ValueError(f"无法确认非在市合约的归档范围，原数据保留 {sorted(missing)}")
     work = Path(mkdtemp(prefix=".qlib-update-", dir=root))
     stage, backup = work / "new", work / "backup"
     committed = False
     try:
-        code = build_dataset(args, stage, now, start, end, symbols, report["selection"],
-                             listings, downloads, previous=(root, report))
+        plan = DatasetPlan(start, end, symbols, report["selection"], listings, catalog)
+        code = build_dataset(args, stage, now, plan, downloads, previous=(root, report))
         latest, calendar = read_dataset(stage)
         if code != 1:
             code = audit(stage, latest, calendar, listings, staging=True, cancel=args.cancel)
@@ -181,26 +169,31 @@ def run(args, now):
     listings = cached_listings(args.cache, args.market)
     listings.update({s["symbol"]: s["onboard_ms"] for s in report["symbols"] if s.get("onboard_ms")})
     with transfer_pool(args) as downloads:
+        inactive = set()
+        settled = {}
         if args.market == "futures" and not args.offline:
-            listings.update(listing_times(exchange_info(args.market, pool=downloads)))
+            pairs = exchange_info(args.market, pool=downloads)
+            listings.update(listing_times(pairs))
+            active = {p["symbol"] for p in pairs if p["status"] == "TRADING"}
+            inactive = {s["symbol"] for s in report["symbols"]} - active
+            cached = cached_ends(args.cache, args.market)
+            for item in report["symbols"]:
+                if item.get("delivery_ms") and not cached.get(item["symbol"], {}).get("delivery_ms"):
+                    cached[item["symbol"]] = {"delivery_ms": item["delivery_ms"]}
+            settled = settlements(pairs, inactive=inactive, listings=listings, cached=cached)
+            for item in report["symbols"]:
+                if item["symbol"] in settled:
+                    item["delivery_ms"] = settled[item["symbol"]]["delivery_ms"]
         if not args.update:
             return audit(root, report, calendar, listings, args.verify_gaps, cancel=args.cancel, downloads=downloads)
-        return update(args, root, report, listings, now, end, downloads)
+        return update(args, root, report, listings, now, end, downloads, inactive, settled)
 
 
 def once(args, now):
-    lock = args.output / ".maintenance.lock"
     if args.dry_run:
         return run(args, now)
-    try:
-        with lock.open("x", encoding="ascii") as f:
-            f.write(str(os.getpid()))
-    except FileExistsError:
-        raise ValueError(f"数据集正在维护，锁文件 {lock}") from None
-    try:
+    with writer(args.output):
         return run(args, now)
-    finally:
-        lock.unlink(missing_ok=True)
 
 
 def next_run(now, at):

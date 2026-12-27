@@ -139,6 +139,8 @@ func TestInvalidResponseNeverUnlocksUnknown(t *testing.T) {
 		{Status: "FILLED", ExecutedQty: "0.30001"},
 		{Status: "FILLED", ExecutedQty: ".3", AvgPrice: "101"},
 		{Status: "FILLED", ExecutedQty: "0"},
+		{Status: "EXPIRED", ExecutedQty: "0", CumQuote: "10"},
+		{Status: "CANCELED", ExecutedQty: "0", Fills: []fill{{Price: "99", Qty: "0.1"}}},
 	} {
 		if o.ClientOrderID == "" {
 			o.ClientOrderID = r.ID

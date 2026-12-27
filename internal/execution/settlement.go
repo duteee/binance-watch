@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"binance-trader/internal/config"
 	"binance-trader/internal/model"
 )
 
@@ -16,8 +18,7 @@ func (m *Manager) finishFlight(sym string) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) execute(ctx context.Context, in model.OrderIntent, metrics map[string]float64) (*model.Order, float64, error) {
-	cfg := m.cfg()
+func (m *Manager) reserveLocked(in *model.OrderIntent, cfg config.Config) error {
 	in.ClientID = newClientID()
 	in.TS = time.Now()
 	in.Universe = cfg.Market.Universe
@@ -26,31 +27,17 @@ func (m *Manager) execute(ctx context.Context, in model.OrderIntent, metrics map
 	if in.OrderType == "" {
 		in.OrderType = "MARKET"
 	}
-	m.mu.Lock()
-	m.rollDayLocked()
-	if in.Kind == "OPEN" {
-		m.checkLimitsLocked(cfg)
-		if err := m.grossLimitLocked(cfg, in.Qty*in.RefPrice); err != nil {
-			m.mu.Unlock()
-			return nil, 0, err
-		}
-		if m.blockedLocked() || m.closing[in.Symbol] || m.positions[in.Symbol] != nil {
-			m.mu.Unlock()
-			return nil, 0, fmt.Errorf("订单提交前复核未通过")
-		}
-		m.closing[in.Symbol] = true
-		defer m.finishFlight(in.Symbol)
-	}
-	m.pending[in.Symbol] = in
+	m.pending[in.Symbol] = *in
 	m.rememberOrder(in.Symbol, in.ClientID, 0)
 	m.revision++
 	if err := m.persistStateLocked(); err != nil {
 		delete(m.pending, in.Symbol)
-		m.mu.Unlock()
-		return nil, 0, fmt.Errorf("委托预留写入失败: %w", err)
+		return fmt.Errorf("委托预留写入失败: %w", err)
 	}
-	m.mu.Unlock()
+	return nil
+}
 
+func (m *Manager) submitReserved(ctx context.Context, in model.OrderIntent, metrics map[string]float64) (*model.Order, float64, error) {
 	var o model.Order
 	var err error
 	if b, ok := m.broker.(*BinanceBroker); ok {
@@ -151,6 +138,10 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 		} else {
 			realized = m.ledger.SettlePartial(sym, pos.Side, q, pos.EntryPrice, px)
 			pos.Qty = remainingQty(pos.Qty, q)
+			if in.ScaleOutStep > 0 {
+				// Publish a fresh slice: Positions and RiskSnapshot hand out value copies.
+				pos.ScaleOutSteps = append(slices.Clone(pos.ScaleOutSteps), in.ScaleOutStep)
+			}
 			refreshPosition(pos, pos.CurrentPrice)
 			if in.Kind == "CLOSE" {
 				m.locks["residual:"+sym] = fmt.Sprintf("全平仍剩 %g，需处理", pos.Qty)
@@ -190,7 +181,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	}
 	if m.st != nil {
 		if writeErr := m.st.AppendOrder(o); writeErr != nil {
-			m.setLock("storage", "订单记录写入失败")
+			m.storageFailure("订单记录", writeErr)
 		}
 	}
 	m.emit("order", o)

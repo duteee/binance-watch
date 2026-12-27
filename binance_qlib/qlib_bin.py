@@ -1,13 +1,14 @@
 """把公开的 1m K 线按 UTC 对齐，写入 Qlib 的本地 FileStorage。"""
 
 from array import array
-from datetime import date, datetime, time, timedelta
+from datetime import date, timedelta
 import hashlib
 import math
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 
-from quality import coverage
+from quality import atomic_write, coverage
 
 
 FIELDS = ("open", "high", "low", "close", "volume", "amount", "vwap")
@@ -28,18 +29,48 @@ def day_start(day: date) -> int:
     return (day - date(1970, 1, 1)).days * MINUTES_PER_DAY
 
 
+class MinuteCalendar:
+    """支持按分钟访问和逐日输出，无需为每分钟长期保存一个字符串。"""
+
+    clocks = tuple(f"{m // 60:02}:{m % 60:02}:00" for m in range(MINUTES_PER_DAY))
+
+    def __init__(self, start, end):
+        self.start = start
+        self.days = (end - start).days + 1
+
+    def __len__(self):
+        return self.days * MINUTES_PER_DAY
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        day, minute = divmod(index, MINUTES_PER_DAY)
+        return f"{self.start + timedelta(days=day)} {self.clocks[minute]}"
+
+    def __iter__(self):
+        for day in range(self.days):
+            prefix = str(self.start + timedelta(days=day)) + " "
+            for clock in self.clocks:
+                yield prefix + clock
+
+
 def calendar_minutes(start: date, end: date):
-    first = datetime.combine(start, time())
-    count = ((end - start).days + 1) * MINUTES_PER_DAY
-    return [str(first + timedelta(minutes=i)) for i in range(count)]
+    return MinuteCalendar(start, end)
 
 
 def make_calendar(root: Path, start: date, end: date):
     calendar = calendar_minutes(start, end)
-    (root / "calendars").mkdir()
-    (root / "calendars" / "1min.txt").write_text(
-        "\n".join(calendar) + "\n", encoding="ascii", newline="\n"
-    )
+    (root / "calendars").mkdir(exist_ok=True)
+    target = root / "calendars" / "1min.txt"
+    tmp = NamedTemporaryFile("w", dir=target.parent, encoding="ascii", newline="\n", delete=False)
+    try:
+        with tmp:
+            tmp.writelines(stamp + "\n" for stamp in calendar)
+        Path(tmp.name).replace(target)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
     return calendar
 
 
@@ -89,11 +120,12 @@ def blank_columns(size):
     return [array("f", [math.nan]) * size for _ in FIELDS]
 
 
-def write_symbol(root: Path, symbol: str, rows, start: date, calendar: list[str],
-                 onboard_ms=None, previous=None):
+def write_symbol(root: Path, symbol: str, rows, start: date, calendar,
+                 onboard_ms=None, previous=None, archive_end=None, delivery_ms=None):
     """每次仅保留一个交易对的列，按绝对分钟定位，缺口不做前向填充。"""
     origin = day_start(start)
     size = len(calendar)
+    stop = min(size, (delivery_ms + 59_999) // 60_000 - origin) if delivery_ms else size
     columns = blank_columns(size)
     present = bytearray(size)
     if previous:
@@ -101,7 +133,7 @@ def write_symbol(root: Path, symbol: str, rows, start: date, calendar: list[str]
         present, _ = read_columns(old_root, item, calendar, old_size, columns)
     for row in rows:
         index = minute_of(row) - origin
-        if not 0 <= index < size:  # 月包可能超出所需区间
+        if not 0 <= index < stop:  # 月包可能超出所需区间，交割后可能仍有占位记录
             continue
         if previous and index < old_size:
             continue
@@ -120,12 +152,12 @@ def write_symbol(root: Path, symbol: str, rows, start: date, calendar: list[str]
             column[index] = value
         present[index] = 1
 
-    result = coverage(symbol, calendar, present, origin, onboard_ms)
+    result = coverage(symbol, calendar, present, origin, onboard_ms, archive_end, delivery_ms)
     if not result["rows"]:
         return result
     first, last = present.find(1), present.rfind(1)
     folder = root / "features" / symbol.lower()
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     result["sha256"] = {}
     for field, column in zip(FIELDS, columns):
         # Qlib 的首个 float32 是首条记录在共享日历中的下标。
@@ -136,14 +168,12 @@ def write_symbol(root: Path, symbol: str, rows, start: date, calendar: list[str]
         if sys.byteorder == "big":
             data.byteswap()
         raw = data.tobytes()
-        (folder / f"{field}.1min.bin").write_bytes(raw)
+        atomic_write(folder / f"{field}.1min.bin", raw)
         result["sha256"][field] = hashlib.sha256(raw).hexdigest()
     return result
 
 
 def write_instruments(root: Path, results):
-    (root / "instruments").mkdir()
-    with (root / "instruments" / "all.txt").open("w", encoding="utf-8", newline="\n") as f:
-        for item in results:
-            if item.get("rows"):
-                f.write(f"{item['symbol']}\t{item['first']}\t{item['last']}\n")
+    (root / "instruments").mkdir(exist_ok=True)
+    lines = (f"{item['symbol']}\t{item['first']}\t{item['last']}\n" for item in results if item.get("rows"))
+    atomic_write(root / "instruments" / "all.txt", "".join(lines).encode())

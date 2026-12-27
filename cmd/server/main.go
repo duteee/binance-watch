@@ -17,7 +17,6 @@ import (
 	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/market"
-	"binance-trader/internal/model"
 	"binance-trader/internal/notify"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
@@ -113,14 +112,15 @@ func run() error {
 	srv.Echo().Use(api.ControlAccess(os.Getenv("BT_CONTROL_TOKEN"), cfg.Binance.LiveTrading || *pairLive))
 	cfgMgr.SetRuntime("binance")
 
-	// 策略定义存储（JSON 文件）；目录为空时播种内置兼容策略（现行全局规则等价迁移），
-	// 之后目录非空不再播种（用户删除内置策略即尊重其意愿）。
+	// 只在策略目录读取成功且没有定义时播种。损坏的文件留待人工检查。
 	stratStore, err := strategyx.NewFileStore("configs/strategies")
 	if err != nil {
 		return err
 	}
-	if existing, _ := stratStore.List(); len(existing) == 0 {
-		if err := stratStore.Save(strategyx.DefaultStrategy(cfg)); err != nil {
+	if existing, err := stratStore.List(); err != nil {
+		slog.Warn("strategy files need attention", "err", err)
+	} else if len(existing) == 0 {
+		if err := stratStore.Create(strategyx.DefaultStrategy(cfg)); err != nil {
 			slog.Warn("seed builtin strategy failed", "err", err)
 		} else {
 			slog.Info("builtin strategy seeded", "id", strategyx.DefaultStrategyID)
@@ -153,231 +153,34 @@ func run() error {
 		cancel()
 	}()
 
-	var feedMu sync.RWMutex
-	var bf *market.BinanceFeed
-	var bfCancel context.CancelFunc
-	// Old REST responses, seeds or WS callbacks can arrive after switching
-	// markets. Only the feed still registered here may update the engine.
-	guard := func(feed *market.BinanceFeed) activeFeed {
-		return activeFeed{Engine: eng, apply: func(f func()) {
-			feedMu.RLock()
-			defer feedMu.RUnlock()
-			if feed == bf {
-				f()
-			}
-		}}
-	}
-
-	startBinance := func(feed *market.BinanceFeed, metas []model.SymbolMeta, universe string) {
-		feedMu.Lock()
-		if bf != nil || cfgMgr.Get().Market.Universe != universe {
-			feedMu.Unlock()
-			slog.Warn("duplicate binance feed start ignored")
-			return
-		}
-		bf = feed
-		bctx, bc := context.WithCancel(ctx)
-		bfCancel = bc
-		target := guard(feed)
-		eng.SetUniverse(keepHeld(metas, eng, mgr))
-		srv.SetFeed("binance", "connecting")
-		srv.SetKlinesFetcher(feed)
-		srv.SetWeightFuncs(feed.Weight().Used, feed.Weight().Limit)
-		feedMu.Unlock()
-		slog.Info("binance feed starting", "symbols", len(metas), "universe", cfgMgr.Get().Market.Universe, "apiBase", cfgMgr.Get().Binance.APIBase, "wsBase", cfgMgr.Get().Binance.WSBase)
-		// 先回填 65 分钟真实 K 线历史，再接实时流：5m/15m 与量比开箱即有真实数据。
-		syms := symbolsOf(metas)
-		seedCtx, seedCancel := context.WithTimeout(bctx, 90*time.Second)
-		feed.SeedHistory(seedCtx, target, syms)
-		seedCancel()
-		if bctx.Err() != nil {
-			return
-		}
-		// 期权（bookmid）：无独立 ticker 流，以组合盘口中间价按 900ms 节流派生 Tick 保证价格序列连续；
-		// U 本位期货已改走组合 @miniTicker（累计量可差分、流量约为全量 ticker 一半，不再经盘口派生；无买卖一，价差无数据）；
-		// 现货/币本位同样有完整 ticker，不走此路（避免点位洪泛稀释成交量窗口）。
-		bookMidLast := map[string]time.Time{}
-		var bookMidMu sync.Mutex
-		onBookFeed := func(sym string, bid, ask float64) {
-			eng.OnBook(sym, bid, ask)
-			u := cfgMgr.Get().Market.Universe
-			if u != "options" {
-				return
-			}
-			if bid <= 0 || ask <= 0 {
-				return
-			}
-			now := time.Now()
-			bookMidMu.Lock()
-			if last, ok := bookMidLast[sym]; ok && now.Sub(last) < 900*time.Millisecond {
-				bookMidMu.Unlock()
-				return
-			}
-			bookMidLast[sym] = now
-			bookMidMu.Unlock()
-			eng.OnTick(model.Tick{Symbol: sym, Price: (bid + ask) / 2, Bid: bid, Ask: ask, TS: now})
-		}
-
-		go feed.RunWS(bctx, target.OnTick, func(sym string, bid, ask float64) { target.apply(func() { onBookFeed(sym, bid, ask) }) }, func() []string {
-			return symbolsOf(eng.Metas())
-		}, func(s string) { target.apply(func() { srv.SetFeed("binance", s) }) })
-	}
-
-	// 真实行情启动：发现失败则每 5 秒重试（状态显示 reconnecting），不回退任何模拟源。
-	var startWithRetry func()
-	startWithRetry = func() {
-		go func() {
-			for ctx.Err() == nil {
-				feedMu.Lock()
-				alive := bf != nil
-				feedMu.Unlock()
-				if alive {
-					return
-				}
-				source := cfgMgr.Get()
-				probe := market.NewBinanceFeed(source)
-				dctx, cancel2 := context.WithTimeout(ctx, 15*time.Second)
-				metas, derr := probe.Discover(dctx)
-				cancel2()
-				if derr == nil && len(metas) > 0 {
-					startBinance(probe, metas, source.Market.Universe)
-					return
-				}
-				srv.SetFeed("binance", "reconnecting")
-				slog.Warn("binance discover failed, will retry (real feed only, no simulation)", "err", derr)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(5 * time.Second):
-				}
-			}
-		}()
-	}
-
-	refreshUniverse := func(rctx context.Context) {
-		feedMu.Lock()
-		cur := bf
-		if cur != nil {
-			cur.SetConfig(cfgMgr.Get())
-		}
-		feedMu.Unlock()
-		if cur == nil {
-			return
-		}
-		target := guard(cur)
-		dctx, cancel2 := context.WithTimeout(rctx, 15*time.Second)
-		defer cancel2()
-		if metas, err := cur.Discover(dctx); err == nil {
-			target.apply(func() { eng.SetUniverse(keepHeld(metas, eng, mgr)) })
-			syms := symbolsOf(metas)
-			seedCtx, seedCancel := context.WithTimeout(rctx, 90*time.Second)
-			cur.SeedHistory(seedCtx, target, syms)
-			seedCancel()
-			slog.Info("binance universe refreshed", "symbols", len(metas))
-		} else {
-			slog.Warn("universe refresh failed, keeping old pool", "err", err)
-		}
+	feeds := newFeedRunner(cfgMgr, eng, mgr, srv)
+	rebuildBroker := func() {
+		nb := buildBroker()
+		wallet.replace(ctx, mgr, cfgMgr.Get(), nb)
+		srv.SetBroker(nb)
 	}
 	srv.OnUniverseSwitch = func(u string) error {
-		if !config.ValidUniverse(u) {
-			return fmt.Errorf("unsupported universe %q", u)
-		}
-		feedMu.Lock()
-		if err := cfgMgr.SetUniverseRuntime(u); err != nil {
-			feedMu.Unlock()
+		if err := feeds.switchUniverse(u); err != nil {
 			return err
 		}
-		cancelOld := bfCancel
-		bf = nil
-		bfCancel = nil
-		eng.SetUniverse(nil)
-		srv.SetKlinesFetcher(nil)
-		feedMu.Unlock()
-		if cancelOld != nil {
-			cancelOld()
-		}
+		rebuildBroker()
 		slog.Info("universe switching", "universe", u)
-		nb := buildBroker()
-		wallet.replace(ctx, mgr, cfgMgr.Get(), nb)
-		srv.SetBroker(nb)
-		srv.SetFeed("binance", "connecting")
-		startWithRetry()
 		return nil
 	}
-	srv.OnUniverseRefresh = refreshUniverse
-	srv.OnExecutionSwitch = func() {
-		nb := buildBroker()
-		wallet.replace(ctx, mgr, cfgMgr.Get(), nb)
-		srv.SetBroker(nb)
-		slog.Info("execution broker rebuilt after config change", "mode", nb.Mode())
-	}
+	srv.OnUniverseRefresh = feeds.requestRefresh
+	srv.OnExecutionSwitch = rebuildBroker
 
-	startWithRetry()
-
-	// 看门狗：WS 无 tick 超 25 秒用 REST 低频补数（全量最新价）；超 90 秒仍无数据判定连接假死，
-	// 取消并重新发现重连。阈值留足正常抖动缓冲（全市场流正常每秒到达）。
-	go func() {
-		t := time.NewTicker(5 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				feedMu.Lock()
-				cfeed := bf
-				cancelBin := bfCancel
-				feedMu.Unlock()
-				if cfeed == nil {
-					continue
-				}
-				age := eng.LastTickAge()
-				if age > 25*time.Second {
-					slog.Warn("binance ws stale, polling REST prices", "age", age)
-					cfeed.PollPricesOnce(ctx, nil, guard(cfeed).OnTick)
-				}
-				if age > 90*time.Second {
-					slog.Error("binance feed dead >90s, restarting real feed discovery")
-					if cancelBin != nil {
-						cancelBin()
-					}
-					feedMu.Lock()
-					if bf != cfeed {
-						feedMu.Unlock()
-						continue
-					}
-					bf = nil
-					bfCancel = nil
-					feedMu.Unlock()
-					startWithRetry()
-				}
-			}
-		}
-	}()
-
-	// 监控池定期刷新（exchangeInfo 轮询节奏由配置控制）。
-	go func() {
-		for {
-			secs := cfgMgr.Get().Market.RefreshIntervalSec
-			if secs <= 0 {
-				secs = 300
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Duration(secs) * time.Second):
-				refreshUniverse(ctx)
-			}
-		}
-	}()
-
+	var writers sync.WaitGroup
 	var redisPub *store.RedisPublisher
 	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
 		redisPub = store.NewRedisPublisher(addr)
 		slog.Info("redis snapshot publisher enabled", "addr", addr)
 	}
 	if redisPub != nil {
+		writers.Add(1)
 		go func() {
+			defer writers.Done()
+			defer redisPub.Close()
 			t := time.NewTicker(2 * time.Second)
 			defer t.Stop()
 			for {
@@ -386,8 +189,10 @@ func run() error {
 					return
 				case <-t.C:
 					cur := cfgMgr.Get()
-					payload, _ := json.Marshal(eng.Snapshots(time.Now(), cur.Scanner.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), mgr.HasPositionMap()))
-					redisPub.Publish(ctx, payload)
+					payload, err := json.Marshal(eng.Snapshots(time.Now(), cur.Scanner.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), mgr.HasPositionMap()))
+					if err == nil {
+						redisPub.Publish(ctx, payload)
+					}
 				}
 			}
 		}()
@@ -395,8 +200,8 @@ func run() error {
 
 	// 策略运行器：装载已启用策略在已收盘 bar 上评估（回测/实盘共用 strategyx 状态机），
 	// 取代旧内联规则循环；内置默认策略行为与改造前等价。
-	var writers sync.WaitGroup
-	writers.Add(3)
+	writers.Add(4)
+	go func() { defer writers.Done(); feeds.run(ctx) }()
 	go func() { defer writers.Done(); runnerRef.run(ctx) }()
 
 	go func() {
@@ -453,50 +258,9 @@ func run() error {
 	return nil
 }
 
-type activeFeed struct {
-	*market.Engine
-	apply func(func())
-}
-
-func (a activeFeed) SeedCandle(sym string, c model.Candle) {
-	a.apply(func() { a.Engine.SeedCandle(sym, c) })
-}
-func (a activeFeed) SeedPoint(sym string, p model.Point) {
-	a.apply(func() { a.Engine.SeedPoint(sym, p) })
-}
-func (a activeFeed) OnTick(t model.Tick) { a.apply(func() { a.Engine.OnTick(t) }) }
-
-// symbolsOf 提取元数据列表的币种代码（启动/刷新/订阅指纹共用，原三处手写循环）。
-func symbolsOf(metas []model.SymbolMeta) []string {
-	out := make([]string, len(metas))
-	for i, m := range metas {
-		out[i] = m.Symbol
-	}
-	return out
-}
-
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return def
-}
-
-// Watch positions even when a volume-band or whitelist change removes a symbol.
-func keepHeld(metas []model.SymbolMeta, eng *market.Engine, mgr *execution.Manager) []model.SymbolMeta {
-	seen := map[string]bool{}
-	for _, m := range metas {
-		seen[m.Symbol] = true
-	}
-	for _, p := range mgr.Positions() {
-		if seen[p.Symbol] {
-			continue
-		}
-		meta, ok := eng.Meta(p.Symbol)
-		if !ok {
-			meta = model.SymbolMeta{Symbol: p.Symbol, TickSize: p.TickSize}
-		}
-		metas = append(metas, meta)
-	}
-	return metas
 }

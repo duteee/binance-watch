@@ -2,8 +2,11 @@ import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Download, Plus, Trash2, Upload, X } from "lucide-react";
 import { api } from "../lib/api";
+import { ConditionEditor, num, selCls } from "./ConditionEditor";
+import { defaultAtom, templateStrategy, hotPoolMaStrategy } from "../lib/strategyTemplates";
+import { strategyIntervals, supportsLive } from "../lib/timeframes";
 import type {
-  AtomCond, Condition, EntryRule, IndicatorMeta, ParamValue, StrategyDef,
+  Condition, EntryRule, IndicatorMeta, StrategyDef,
 } from "../lib/types";
 import { Button } from "./ui/button";
 import { ExprInput } from "./ExprInput";
@@ -40,12 +43,6 @@ export class StrategyErrorBoundary extends Component<
   }
 }
 
-const selCls = "bg-input border border-line text-[11px] px-1.5 py-1 text-body cursor-pointer";
-const OPS: [string, string][] = [
-  ["gt", "大于 >"], ["ge", "大于等于 ≥"], ["lt", "小于 <"], ["le", "小于等于 ≤"],
-  ["eq", "等于 ="], ["ne", "不等于 ≠"], ["crossUp", "上穿"], ["crossDown", "下穿"],
-];
-const TFS = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w"];
 
 // 指标接口未就绪时的兜底元数据（与后端注册表常用指标对齐）。
 const FALLBACK_INDICATORS: IndicatorMeta[] = [
@@ -69,287 +66,6 @@ const FALLBACK_INDICATORS: IndicatorMeta[] = [
   { name: "spreadPct", label: "价差%（仅实盘）", params: [], outputs: ["value"], liveOnly: true },
 ];
 
-function defaultAtom(): AtomCond {
-  return { indicator: "close", params: {}, op: "ge", value: { const: 0 } };
-}
-
-function firstAtom(c: Condition): AtomCond {
-  if (c.atom) return c.atom;
-  if (c.not) return firstAtom(c.not);
-  const kids = c.all ?? c.any ?? [];
-  return kids.length ? firstAtom(kids[0]) : defaultAtom();
-}
-
-function condKind(c: Condition): "atom" | "all" | "any" | "not" {
-  if (c.atom) return "atom";
-  if (c.not) return "not";
-  if (c.any) return "any";
-  return "all";
-}
-
-function num(v: string): number {
-  const n = parseFloat(v);
-  return isNaN(n) ? 0 : n;
-}
-
-// ParamValue 输入：数字解析为数，以 $ 开头视为参数引用原样保留字符串。
-function parseParam(text: string): ParamValue {
-  const t = text.trim();
-  if (t.startsWith("$")) return t;
-  const n = parseFloat(t);
-  return isNaN(n) ? t : n;
-}
-
-function ParamInputs({
-  meta, params, onChange,
-}: {
-  meta?: IndicatorMeta;
-  params?: Record<string, ParamValue>;
-  onChange: (p: Record<string, ParamValue>) => void;
-}) {
-  if (!meta || !(meta.params?.length)) return null;
-  return (
-    <>
-      {meta.params.map((pd) => (
-        <label key={pd.name} className="inline-flex items-center gap-1 text-[10px] text-faint">
-          {pd.label}
-          <Input
-            className="w-16 h-6 text-[11px] px-1.5"
-            value={String(params?.[pd.name] ?? pd.default)}
-            onChange={(e) => onChange({ ...(params ?? {}), [pd.name]: parseParam(e.target.value) })}
-            title={`${pd.name}：数值或 $参数名`}
-          />
-        </label>
-      ))}
-    </>
-  );
-}
-
-function AtomEditor({
-  atom, metas, onChange,
-}: {
-  atom: AtomCond;
-  metas: IndicatorMeta[];
-  onChange: (a: AtomCond) => void;
-}) {
-  const meta = metas.find((m) => m.name === atom.indicator);
-  const rightInd = atom.value.indicator;
-  const rightMeta = rightInd ? metas.find((m) => m.name === rightInd.indicator) : undefined;
-  const set = (patch: Partial<AtomCond>) => onChange({ ...atom, ...patch });
-  return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      <select className={selCls} value={atom.indicator}
-        onChange={(e) => set({ indicator: e.target.value, params: {}, output: undefined })}>
-        {metas.map((m) => (
-          <option key={m.name} value={m.name}>{m.label}{m.liveOnly ? "（仅实盘）" : ""}</option>
-        ))}
-      </select>
-      <ParamInputs meta={meta} params={atom.params} onChange={(p) => set({ params: p })} />
-      {meta && (meta.outputs?.length ?? 0) > 1 ? (
-        <select className={selCls} value={atom.output ?? meta.outputs![0]}
-          onChange={(e) => set({ output: e.target.value })}>
-          {meta.outputs!.map((o) => <option key={o} value={o}>{o}</option>)}
-        </select>
-      ) : null}
-      <select className={selCls} value={atom.op} onChange={(e) => set({ op: e.target.value })}>
-        {OPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-      </select>
-      <span className="inline-flex items-center gap-1">
-        <Button size="xs" variant={!rightInd ? "default" : "ghost"}
-          onClick={() => set({ value: { const: atom.value.const ?? 0 } })}>常数</Button>
-        <Button size="xs" variant={rightInd ? "default" : "ghost"}
-          onClick={() => set({ value: { indicator: { indicator: "close", params: {} } } })}>指标</Button>
-      </span>
-      {!rightInd ? (
-        <Input
-          className="w-24 h-6 text-[11px] px-1.5"
-          value={String(atom.value.const ?? (atom.value.param ? "$" + atom.value.param : ""))}
-          placeholder="数值或 $参数"
-          onChange={(e) => {
-            const t = e.target.value.trim();
-            if (t.startsWith("$")) set({ value: { param: t.slice(1) } });
-            else set({ value: { const: num(t) } });
-          }}
-        />
-      ) : (
-        <>
-          <select className={selCls} value={rightInd.indicator}
-            onChange={(e) => set({ value: { indicator: { indicator: e.target.value, params: {} } } })}>
-            {metas.map((m) => <option key={m.name} value={m.name}>{m.label}</option>)}
-          </select>
-          <ParamInputs meta={rightMeta} params={rightInd.params}
-            onChange={(p) => set({ value: { indicator: { ...rightInd, params: p } } })} />
-          {rightMeta && (rightMeta.outputs?.length ?? 0) > 1 ? (
-            <select className={selCls} value={rightInd.output ?? rightMeta.outputs![0]}
-              onChange={(e) => set({ value: { indicator: { ...rightInd, output: e.target.value } } })}>
-              {rightMeta.outputs!.map((o) => <option key={o} value={o}>{o}</option>)}
-            </select>
-          ) : null}
-        </>
-      )}
-      <label className="inline-flex items-center gap-1 text-[10px] text-faint"
-        title="与往前 N 根 K 线的同一指标值比较（0 = 当前根）。例：现价 > 往前 3 根的收盘价；按策略周期计根数（1m 周期 1 根 = 1 分钟）">
-        往前
-        <Input className="w-12 h-6 text-[11px] px-1.5" type="number" min="0"
-          value={String(atom.barsAgo ?? 0)}
-          onChange={(e) => set({ barsAgo: Math.max(0, Math.round(num(e.target.value))) })} />
-        根
-      </label>
-    </div>
-  );
-}
-
-export function ConditionEditor({
-  value, metas, onChange, depth = 0,
-}: {
-  value: Condition;
-  metas: IndicatorMeta[];
-  onChange: (c: Condition) => void;
-  depth?: number;
-}) {
-  const kind = condKind(value);
-  const toKind = (k: typeof kind) => {
-    if (k === kind) return;
-    if (k === "atom") onChange({ atom: firstAtom(value) });
-    else if (k === "not") onChange({ not: value });
-    else {
-      const kids = kind === "all" || kind === "any" ? (value.all ?? value.any ?? []) : [value];
-      onChange(k === "all" ? { all: kids } : { any: kids });
-    }
-  };
-  const kids = value.all ?? value.any ?? [];
-  return (
-    <div className={cn("border border-line2 bg-base/60 p-2 space-y-2", depth > 0 && "ml-3")}>
-      <div className="flex items-center gap-1">
-        {([["atom", "单条件"], ["all", "全部满足"], ["any", "任一满足"], ["not", "非 NOT"]] as const).map(([k, l]) => (
-          <Button key={k} size="xs" variant={kind === k ? "default" : "ghost"} onClick={() => toKind(k)}>{l}</Button>
-        ))}
-      </div>
-      {kind === "atom" && value.atom ? (
-        <AtomEditor atom={value.atom} metas={metas} onChange={(a) => onChange({ atom: a })} />
-      ) : null}
-      {kind === "not" && value.not ? (
-        <ConditionEditor value={value.not} metas={metas} depth={depth + 1}
-          onChange={(c) => onChange({ not: c })} />
-      ) : null}
-      {(kind === "all" || kind === "any") ? (
-        <>
-          <div className="space-y-2">
-            {kids.map((ch, i) => (
-              <div key={i} className="flex items-start gap-1">
-                <div className="flex-1 min-w-0">
-                  <ConditionEditor value={ch} metas={metas} depth={depth + 1}
-                    onChange={(c) => {
-                      const next = [...kids];
-                      next[i] = c;
-                      onChange(kind === "all" ? { all: next } : { any: next });
-                    }} />
-                </div>
-                <Button size="icon" variant="ghost" className="shrink-0 mt-1"
-                  onClick={() => {
-                    const next = kids.filter((_, x) => x !== i);
-                    onChange(kind === "all" ? { all: next } : { any: next });
-                  }}>
-                  <Trash2 className="w-3.5 h-3.5" />
-                </Button>
-              </div>
-            ))}
-          </div>
-          <div className="flex gap-1">
-            <Button size="xs" variant="outline"
-              onClick={() => onChange(kind === "all" ? { all: [...kids, { atom: defaultAtom() }] } : { any: [...kids, { atom: defaultAtom() }] })}>
-              <Plus className="w-3 h-3" /> 加条件
-            </Button>
-            <Button size="xs" variant="outline"
-              onClick={() => onChange(kind === "all"
-                ? { all: [...kids, { all: [{ atom: defaultAtom() }] }] }
-                : { any: [...kids, { all: [{ atom: defaultAtom() }] }] })}>
-              <Plus className="w-3 h-3" /> 加分组
-            </Button>
-          </div>
-        </>
-      ) : null}
-    </div>
-  );
-}
-
-function templateStrategy(): StrategyDef {
-  const id = "my-strategy-" + Date.now().toString(36);
-  return {
-    id, name: "新策略", version: 1, description: "", enabled: false, timeframe: "1m",
-    scope: { type: "universe" },
-    params: {},
-    entryRules: [{
-      id: "rule-1", name: "入场1", side: "LONG", priority: 10, cooldownMin: 10,
-      when: { atom: defaultAtom() },
-    }],
-    exits: {
-      takeProfit: { mode: "percent", value: 5 },
-      stopLoss: { mode: "percent", value: 2 },
-    },
-    position: { sizing: { mode: "fixedUsdt", value: 2000 }, allowPyramid: false, reverseOnOpposite: false },
-    filters: {},
-  };
-}
-
-function hotPoolMaStrategy(): StrategyDef {
-  const id = "hotpool-ma-" + Date.now().toString(36);
-  return {
-    id,
-    name: "小盘异动 5m 双均线反手",
-    version: 1,
-    description: "日常横盘票休眠过滤；仅突然拉升/暴跌或高振幅才激活进入活跃目标池 48 根 5m（4小时），期内按 MA5/MA10 金叉做多、死叉平多反手做空循环。",
-    enabled: false,
-    timeframe: "5m",
-    scope: { type: "universe" },
-    activation: {
-      holdBars: 48,
-      when: {
-        any: [
-          { atom: { indicator: "volatility", params: { window: 12 }, op: "ge", value: { const: 5 } } },
-          { atom: { indicator: "changePct", params: { window: 1 }, op: "ge", value: { const: 3 } } },
-          { atom: { indicator: "changePct", params: { window: 1 }, op: "le", value: { const: -3 } } },
-        ],
-      },
-    },
-    params: {},
-    entryRules: [
-      {
-        id: "ma-golden-cross",
-        name: "MA5上穿MA10做多",
-        side: "LONG",
-        priority: 10,
-        cooldownMin: 0,
-        when: {
-          atom: {
-            indicator: "ma", params: { period: 5 }, op: "crossUp",
-            value: { indicator: { indicator: "ma", params: { period: 10 } } },
-          },
-        },
-      },
-      {
-        id: "ma-death-cross",
-        name: "MA5下穿MA10做空",
-        side: "SHORT",
-        priority: 10,
-        cooldownMin: 0,
-        when: {
-          atom: {
-            indicator: "ma", params: { period: 5 }, op: "crossDown",
-            value: { indicator: { indicator: "ma", params: { period: 10 } } },
-          },
-        },
-      },
-    ],
-    exits: {
-      stopLoss: { mode: "percent", value: 3 },
-      trailing: { activationPct: 4, retracePct: 2 },
-    },
-    position: { sizing: { mode: "fixedUsdt", value: 1000 }, allowPyramid: false, reverseOnOpposite: true },
-    filters: {},
-  };
-}
-
 export default function StrategyLib({ open, onClose }: { open: boolean; onClose: () => void }) {
   const qc = useQueryClient();
   const listQ = useQuery({ queryKey: ["strategies"], queryFn: api.strategies, enabled: open });
@@ -372,21 +88,36 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
   const importRef = useRef<HTMLInputElement>(null);
 
   const strategies = useMemo(() => listQ.data ?? [], [listQ.data]);
+  function openDraft(def: StrategyDef, creating = false) {
+    setDraft(structuredClone(def));
+    setSelectedId(creating ? "" : def.id);
+    setIsNew(creating);
+    setErrMsg("");
+  }
+
+  // Refreshes must not overwrite a draft. Explicit selection and mutation
+  // responses carry the actual definition, even before the list refetches.
   useEffect(() => {
-    if (!open) return;
-    if (!selectedId && strategies.length) setSelectedId(strategies[0].id);
-  }, [open, strategies, selectedId]);
-  useEffect(() => {
-    if (!open || isNew) return;
-    const found = strategies.find((s) => s.id === selectedId);
-    if (found) setDraft(JSON.parse(JSON.stringify(found)) as StrategyDef);
-    // 仅在切换选中策略时同步草稿（编辑中列表刷新不覆盖未保存修改）。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, selectedId]);
+    if (isNew) return;
+    if (!open) {
+      setDraft(null);
+      return;
+    }
+    if (!draft && strategies.length) {
+      openDraft(strategies.find((s) => s.id === selectedId) ?? strategies[0]);
+    }
+  }, [open, isNew, draft, strategies, selectedId]);
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["strategies"] });
     qc.invalidateQueries({ queryKey: ["backtest"] });
+  };
+  const onSaved = (saved: StrategyDef) => {
+    qc.setQueryData<StrategyDef[]>(["strategies"], (list = []) => [
+      saved, ...list.filter((s) => s.id !== saved.id),
+    ]);
+    openDraft(saved);
+    invalidate();
   };
   const saveMut = useMutation({
     mutationFn: async (def: StrategyDef) => {
@@ -394,22 +125,18 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
       if (!v.ok) throw new Error("校验失败：" + (v.error ?? ""));
       return isNew ? api.createStrategy(def) : api.updateStrategy(def);
     },
-    onSuccess: (saved) => {
-      setErrMsg("");
-      setIsNew(false);
-      setSelectedId(saved.id);
-      invalidate();
-    },
+    onSuccess: onSaved,
     onError: (e) => setErrMsg(e instanceof Error ? e.message : String(e)),
   });
   const cloneMut = useMutation({
     mutationFn: (id: string) => api.cloneStrategy(id),
-    onSuccess: (saved) => { setSelectedId(saved.id); invalidate(); },
+    onSuccess: onSaved,
     onError: (e) => setErrMsg(e instanceof Error ? e.message : String(e)),
   });
   const deleteMut = useMutation({
     mutationFn: (id: string) => api.deleteStrategy(id),
     onSuccess: (_d, id) => {
+      qc.setQueryData<StrategyDef[]>(["strategies"], (list = []) => list.filter((s) => s.id !== id));
       if (selectedId === id) { setSelectedId(""); setDraft(null); }
       invalidate();
     },
@@ -427,10 +154,7 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
     f.text().then((t) => {
       try {
         const def = JSON.parse(t) as StrategyDef;
-        setDraft(def);
-        setSelectedId(def.id);
-        setIsNew(true);
-        setErrMsg("");
+        openDraft(def, true);
       } catch (e) {
         setErrMsg("导入失败：JSON 解析错误 " + String(e));
       }
@@ -459,10 +183,10 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
             <span className="font-bold text-[11px] tracking-[0.14em] uppercase">策略库</span>
             <div className="flex items-center gap-1">
               <Button size="xs" variant="outline" title="套用「小盘突发异动激活 + 5m MA5/MA10 多空反手」模板"
-                onClick={() => { setDraft(hotPoolMaStrategy()); setIsNew(true); setSelectedId(""); }}>
+                onClick={() => openDraft(hotPoolMaStrategy(), true)}>
                 异动模板
               </Button>
-              <Button size="xs" variant="outline" onClick={() => { setDraft(templateStrategy()); setIsNew(true); setSelectedId(""); }}>
+              <Button size="xs" variant="outline" onClick={() => openDraft(templateStrategy(), true)}>
                 <Plus className="w-3 h-3" /> 新建
               </Button>
             </div>
@@ -473,7 +197,7 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
               <button key={s.id}
                 className={cn("w-full text-left px-2 py-1.5 border cursor-pointer",
                   selectedId === s.id && !isNew ? "border-accent bg-panel2" : "border-transparent hover:bg-panel2")}
-                onClick={() => { setSelectedId(s.id); setIsNew(false); }}>
+                onClick={() => openDraft(s)}>
                 <div className="flex items-center justify-between gap-1">
                   <span className="text-[11px] font-semibold text-body truncate">{s.name}</span>
                   <span className={cn("text-[9px] px-1 border shrink-0",
@@ -546,13 +270,13 @@ export default function StrategyLib({ open, onClose }: { open: boolean; onClose:
                   </label>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="inline-flex items-center gap-1.5">
-                      <Switch checked={draft.enabled} onChange={(v) => patch({ enabled: v })} />
+                      <Switch checked={draft.enabled} disabled={!supportsLive(draft.timeframe) && !draft.enabled} onChange={(v) => patch({ enabled: v })} />
                       <span className="text-faint">实盘启用</span>
                     </span>
                     <label className="inline-flex items-center gap-1.5 text-faint">
                       周期
-                      <select className={selCls} value={draft.timeframe} onChange={(e) => patch({ timeframe: e.target.value })}>
-                        {TFS.map((t) => <option key={t} value={t}>{t}</option>)}
+                      <select className={selCls} value={draft.timeframe} onChange={(e) => patch({ timeframe: e.target.value, enabled: supportsLive(e.target.value) && draft.enabled })}>
+                        {strategyIntervals.map((t) => <option key={t} value={t}>{supportsLive(t) ? t : t + "（仅回测）"}</option>)}
                       </select>
                     </label>
                     <label className="inline-flex items-center gap-1.5 text-faint">

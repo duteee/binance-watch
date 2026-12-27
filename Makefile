@@ -25,6 +25,8 @@
 
 GO    ?= go
 NPM   ?= npm
+NODE  ?= node
+PYTHON ?= python
 
 PORT_FRONTEND ?= 5173
 ADDR  ?= :8080
@@ -53,7 +55,7 @@ else
 endif
 
 .DEFAULT_GOAL := up
-.PHONY: up dev backend frontend build build-backend build-frontend         install-frontend verify vet test stop kill kill-backend kill-frontend clean help
+.PHONY: up dev backend frontend build build-backend build-frontend         install-frontend verify vet test test-frontend test-qlib stop kill kill-backend kill-frontend clean help
 
 ## 一键启动全栈：先杀老前后端进程，再编译起新后端 + 前台前端
 up: kill build-backend install-frontend
@@ -93,6 +95,12 @@ vet:
 
 test:
 	$(GO) test ./...
+
+test-frontend:
+	$(NODE) --test frontend/tests/terminal.test.mjs frontend/tests/chart.test.mjs
+
+test-qlib:
+	$(PYTHON) -m unittest discover -s binance_qlib -p "test_*.py"
 
 verify: vet test build
 	cd frontend && $(NPM) run typecheck

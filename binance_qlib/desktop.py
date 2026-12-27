@@ -13,7 +13,9 @@ from maintain import BEIJING, next_run
 from quality import LABELS
 from data_proxy import normalize_proxy, proxy_environment
 from data_tls import create_tls_context
-from ui_jobs import CHECKS, MARKETS, execute, folder, load_settings, prepare, save_settings
+from ui_jobs import (CHECKS, CUSTOM, MARKETS, RANGES, execute, folder, load_settings,
+                     prepare, save_settings)
+from checkpoints import MANIFEST
 from ui_platform import choose_font, reveal_folder
 
 
@@ -251,9 +253,13 @@ class Assistant:
             local = mode == "convert"
             group = tk.Frame(body, bg=WHITE)
             group.pack(fill="x", pady=(0, 14))
-            self.combo(group, 0, "市场", "market", list(MARKETS))
-            self.combo(group, 1, "数据范围（天）", "offline_days" if local else "days",
-                       (["全部"] if local else []) + ["7", "30", "60", "90", "180", "365"], True)
+            market = self.combo(group, 0, "市场", "market", list(MARKETS))
+            market.bind("<<ComboboxSelected>>", lambda _: self.filter_summary(), add="+")
+            key = "offline_days" if local else "days"
+            span = self.combo(group, 1, "数据范围（可输入天数）", key,
+                              ["全部" if local and s == "全部历史" else s for s in RANGES], True)
+            span.bind("<<ComboboxSelected>>", lambda _: self.advanced() if self.v[key].get() == CUSTOM
+                      else self.filter_summary(), add="+")
             self.combo(group, 2, "转换线程" if local else "下载线程", "offline_workers" if local else "workers",
                        ["1", "4", "8", "16", "24", "32"], True)
         elif mode != "schedule" or not self.schedule:
@@ -262,7 +268,11 @@ class Assistant:
             self.path_row(body, "原始数据目录", "cache")
         if new:
             self.path_row(body, "保存位置", "output")
-            label(body, "会在保存位置自动新建数据集文件夹，保留已有文件。", 12, MUTED).pack(anchor="w")
+            note = tk.Frame(body, bg=WHITE)
+            note.pack(fill="x")
+            if not local:
+                button(note, "继续下载…", self.resume).pack(side="right")
+            label(note, "预览可查看数据量及磁盘占用。日期和筛选条件见「更多选项」。", 12, MUTED).pack(side="left")
         elif mode == "audit":
             group = tk.Frame(body, bg=WHITE)
             group.pack(fill="x")
@@ -306,6 +316,7 @@ class Assistant:
                            state="normal" if editable else "readonly")
         box.pack(fill="x")
         box.bind("<<ComboboxSelected>>", lambda _: box.selection_clear())
+        return box
 
     def path_row(self, parent, title, key):
         label(parent, title, 13, MUTED).pack(anchor="w", pady=(0, 5))
@@ -313,7 +324,7 @@ class Assistant:
         row.pack(fill="x", pady=(0, 11))
         field = entry(row, self.v[key])
         field.pack(side="left", expand=True, fill="x", ipady=8)
-        field.after_idle(lambda: field.xview_moveto(1) if field.winfo_exists() else None)
+        self.root.after_idle(lambda: field.xview_moveto(1) if field.winfo_exists() else None)
 
         def browse():
             try:
@@ -334,38 +345,79 @@ class Assistant:
         msg = "指定交易对" if values[prefix + "symbols"] else "全部缓存" if prefix else "自动筛选"
         if not prefix and not values["symbols"]:
             msg = "成交额不限" if values["min"] == values["max"] == "0" else "已设成交额范围"
-        if values[prefix + "end"]:
+        if not prefix and MARKETS[values["market"]] == "futures" and values["include_delisted"] == "1":
+            msg = "指定合约" if values["symbols"] else "含退市合约"
+        if values[prefix + "days"] == CUSTOM and values[prefix + "start"]:
+            msg += "  ·  " + values[prefix + "start"] + " 起"
+        elif values[prefix + "end"]:
             msg += "  ·  " + values[prefix + "end"]
         self.filter_note.configure(text=msg)
 
     def advanced(self):
         local = self.mode == "convert"
         prefix = "offline_" if local else ""
-        win = dialog(self.root, "更多选项", 490, 285 if local else 440)
+        futures = not local and MARKETS[self.v["market"].get()] == "futures"
+        win = dialog(self.root, "更多选项", 510, 350 if local else 540 if futures else 505)
         body = tk.Frame(win, bg=WHITE)
         body.pack(fill="both", expand=True, padx=24, pady=20)
         fields = [(prefix + "symbols", "指定交易对（用空格或逗号分隔，留空使用全部匹配项）"),
+                  (prefix + "start", "开始日（UTC，YYYY-MM-DD，填写后使用自定义日期）"),
                   (prefix + "end", "结束日（UTC，YYYY-MM-DD，留空自动选择）")]
         if not local:
             fields += [("min", "24 小时成交额下限（USDT，0 为不限）"),
                        ("max", "24 小时成交额上限（USDT，0 为不限）")]
-        edits = {}
+        edits, inputs = {}, {}
         for key, title in fields:
             label(body, title, 13, MUTED).pack(anchor="w", pady=(0, 5))
             edits[key] = tk.StringVar(win, self.v[key].get())
-            entry(body, edits[key]).pack(fill="x", ipady=7, pady=(0, 14))
-        if not local:
+            inputs[key] = entry(body, edits[key])
+            inputs[key].pack(fill="x", ipady=7, pady=(0, 12))
+        if self.v[prefix + "days"].get() != CUSTOM:
+            edits[prefix + "start"].set("")
+        else:
+            inputs[prefix + "start"].focus_set()
+        if futures:
+            edits["include_delisted"] = tk.StringVar(win, self.v["include_delisted"].get())
+
+            def refresh():
+                state = "disabled" if edits["include_delisted"].get() == "1" else "normal"
+                for key in ("min", "max"):
+                    inputs[key].configure(state=state)
+
+            tk.Checkbutton(body, text="包含退市合约", variable=edits["include_delisted"], command=refresh,
+                           font=font(14, True), fg=INK, bg=WHITE, activebackground=WHITE).pack(anchor="w")
+            refresh()
+            label(body, "包含退市合约或指定交易对时，跳过当前成交额筛选。", 12, MUTED).pack(anchor="w")
+        elif not local:
             label(body, "指定交易对后跳过成交额筛选。", 12, MUTED).pack(anchor="w")
 
         def apply():
             for key, value in edits.items():
                 self.v[key].set(value.get().strip())
+            if self.v[prefix + "start"].get():
+                self.v[prefix + "days"].set(CUSTOM)
+            elif self.v[prefix + "days"].get() == CUSTOM:
+                self.v[prefix + "days"].set("全部" if local else "90")
             self.filter_summary()
             self.save()
             win.destroy()
+
+        def close():
+            if self.v[prefix + "days"].get() == CUSTOM and not self.v[prefix + "start"].get():
+                self.v[prefix + "days"].set("全部" if local else "90")
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda _: close())
+        win.bind("<Return>", lambda _: apply())
+        def reset():
+            for key, value in edits.items():
+                value.set("0" if key in ("min", "max", "include_delisted") else "")
+            if futures:
+                refresh()
+
         button(body, "确定", apply, True).pack(side="right")
-        button(body, "恢复默认", lambda: [v.set("0" if k in ("min", "max") else "")
-                                          for k, v in edits.items()]).pack(side="left")
+        button(body, "恢复默认", reset).pack(side="left")
 
     def refresh_proxy(self):
         status = "已指定" if self.v["proxy"].get() else "环境" if proxy_environment()[0] else "默认"
@@ -461,7 +513,15 @@ class Assistant:
             self.save()
         self.show("schedule")
 
-    def start(self, preview=False, scheduled=None):
+    def resume(self):
+        pending = self.v["pending"].get()
+        initial = pending if pending and (Path(pending) / MANIFEST).is_file() else self.v["output"].get()
+        path = filedialog.askdirectory(parent=self.root, initialdir=initial,
+                                       title="选择未完成的下载子目录，沿用原日期、交易对及缓存")
+        if path:
+            self.start(resume=path)
+
+    def start(self, preview=False, scheduled=None, resume=None):
         if self.job:
             return
         try:
@@ -469,10 +529,12 @@ class Assistant:
                 network = {key: self.v[key].get() for key in ("proxy", "ca_file")}
                 job = prepare("update", {**scheduled, **network})
             else:
-                job = prepare(self.mode, self.values(), preview)
+                job = prepare(self.mode, self.values(), preview, resume=resume)
         except (ValueError, OSError) as exc:
             return self.fail(exc)
         self.job = job
+        if job.mode == "download" and not preview:
+            self.v["pending"].set(str(job.dataset))
         self.proxy_btn.configure(state="disabled")
         self.cancel = Event()
         self.save()
@@ -518,8 +580,12 @@ class Assistant:
         self.status.configure(text="●  " + msg, fg=fg)
         self.percent.configure(text="")
         self.bar.configure(mode="determinate", value=100 if code in (0, 2) else 0)
+        if not job.preview and job.mode == "download" and (job.dataset / MANIFEST).is_file():
+            self.log(f"可点「继续下载…」选择此目录恢复任务  {job.dataset}")
         if not job.preview and job.mode in ("download", "convert") and (job.dataset / "report.json").is_file():
             self.v["dataset"].set(str(job.dataset))
+            if job.mode == "download" and not (job.dataset / MANIFEST).exists():
+                self.v["pending"].set("")
             self.save()
         self.show(self.mode)
 
@@ -541,6 +607,9 @@ class Assistant:
                 market = "现货" if market == "spot" else "U 本位合约"
                 self.summary.configure(text=f"{market}     {interval}     {count}")
                 self.summary.pack(before=self.pane, padx=20, pady=(7, 0), anchor="w")
+            if data.startswith("预计新增磁盘占用约 "):
+                size = data.split("，")[0].removeprefix("预计新增磁盘占用约 ")
+                self.summary.configure(text=self.summary.cget("text") + f"     约 {size}")
             lines.append(data)
             match = re.match(r"^\[(\d+)/(\d+)\]", data)
             if match:
@@ -647,10 +716,11 @@ def report_window(parent, source, report):
     count.pack(side="right")
     table = tk.Frame(body, bg=WHITE)
     table.pack(fill="both", expand=True)
-    keys = ("symbol", "status", "rows", "pre_listing_minutes", "unverified_minutes", "missing_minutes")
+    keys = ("symbol", "status", "rows", "pre_listing_minutes", "unverified_minutes",
+            "unverified_tail_minutes", "missing_minutes")
     tree = ttk.Treeview(table, columns=keys, show="headings", selectmode="browse", height=6)
-    for key, title, width in zip(keys, ("交易对", "状态", "记录数", "上线前 (分)", "待核实 (分)", "缺口 (分)"),
-                                 (168, 120, 95, 100, 100, 88)):
+    for key, title, width in zip(keys, ("交易对", "状态", "记录数", "上线前 (分)", "起点待核实", "终点待核实", "缺口 (分)"),
+                                 (145, 105, 85, 90, 90, 90, 80)):
         tree.heading(key, text=title)
         tree.column(key, width=width, anchor="center")
     tree.tag_configure("issue", foreground=AMBER)
@@ -673,6 +743,10 @@ def report_window(parent, source, report):
                 + (f"   ·   {g['source_error']}" if g.get("source_error") else "") for g in gaps
             ) or (f"实际起止    {item.get('first', '—')} 至 {item.get('last', '—')} UTC"
                   if "status" in item else "旧版报告，请先执行完整性检查，以区分上线前空白与缺口。")
+            if item.get("delivery_utc"):
+                text += f"\n交割时间 {item['delivery_utc']}，排除交割后 {item['post_delivery_minutes']} 分钟"
+            elif item.get("archive_end"):
+                text += f"\n最后归档日 {item['archive_end']} UTC，未确认实际交割时间"
         details.configure(state="normal")
         details.delete("1.0", "end")
         details.insert("end", text)
@@ -682,7 +756,7 @@ def report_window(parent, source, report):
         tree.delete(*tree.get_children())
         for i, row in enumerate(rows):
             status = row.get("status", "error" if row.get("error") else "legacy")
-            problem = status not in ("complete", "not_listed")
+            problem = status not in ("complete", "not_listed", "delivered")
             if (issues.get() and not problem) or query.get().strip().upper() not in row.get("symbol", ""):
                 continue
             values = [row.get("symbol"), LABELS.get(status, "旧版待检查"), row.get("rows", "—")]

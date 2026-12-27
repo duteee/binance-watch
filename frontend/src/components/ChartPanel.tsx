@@ -3,8 +3,11 @@ import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Check, ChevronDown, ChevronRight, Download, Flame, Plus, RotateCcw, Ruler, Trash2, X } from "lucide-react";
 import { createChart, LineStyle, TickMarkType, type IChartApi, type IPriceLine, type ISeriesApi, type SeriesMarker, type UTCTimestamp } from "lightweight-charts";
-import { api, fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTick, fmtUsdt, fmtVol, tickDecimals } from "../lib/api";
-import type { BtActivation, BtMarker, BtTrade, Candle } from "../lib/types";
+import { api } from "../lib/api";
+import { backtestRange, BT_RANGE_OPTS, mapBtMarkers, MAX_BARS, mergePage, type BtRangeKey, type CandleWindow } from "../lib/chartData";
+import { TF_SECONDS } from "../lib/timeframes";
+import { fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTick, fmtUsdt, fmtVol, tickDecimals } from "../lib/format";
+import type { BtActivation, BtTrade, Candle } from "../lib/types";
 import { atr as calcAtr, bollinger as calcBollinger, kdj as calcKdj, macd as calcMacd, smaSeries, smaValues } from "../lib/indicators";
 import { useStore } from "../lib/store";
 import { clientLog } from "../lib/logger";
@@ -21,6 +24,8 @@ function hexToRgba(hex: string, alpha: number): string {
 import { Badge } from "./ui/badge";
 import { Card, CardHeader } from "./ui/card";
 import { cn } from "../lib/utils";
+
+const EMPTY_CANDLES: Candle[] = [];
 
 const UNIVERSE_LABEL: Record<string, string> = {
   spot: "现货",
@@ -42,93 +47,6 @@ function parseLocalInputSec(s: string): number {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
 }
 
-/** 回测交易标记 → lightweight-charts markers（保留已加载 K 线窗内；合并同根反手为单一 反多/反空 标记，避免同根叠出双 B/双 S）。 */
-function mapBtMarkers(raw: BtMarker[] | undefined, candles: Candle[], showPoolMarkers = true): SeriesMarker<UTCTimestamp>[] {
-  if (!raw?.length) return [];
-  const have = new Set(candles.map((c) => c.ts));
-  const byTime = new Map<number, BtMarker[]>();
-  for (const m of raw) {
-    if (!have.has(m.time)) continue;
-    const arr = byTime.get(m.time);
-    if (arr) arr.push(m);
-    else byTime.set(m.time, [m]);
-  }
-  const out: SeriesMarker<UTCTimestamp>[] = [];
-  const sortedTimes = [...byTime.keys()].sort((a, b) => a - b);
-  for (const t of sortedTimes) {
-    const group = byTime.get(t)!;
-    // 若同一时间戳同时存在反手离场与反向入场（兼容旧数据源），合并为单一 reverseLong/reverseShort。
-    const normalized: BtMarker[] = [];
-    const skip = new Set<number>();
-    for (let i = 0; i < group.length; i++) {
-      if (skip.has(i)) continue;
-      const m = group[i];
-      if (m.reason === "reverse" && (m.kind === "exitLong" || m.kind === "exitShort")) {
-        const pairIdx = group.findIndex((x, j) =>
-          j > i && !skip.has(j) &&
-          ((m.kind === "exitLong" && x.kind === "entryShort") || (m.kind === "exitShort" && x.kind === "entryLong"))
-        );
-        if (pairIdx >= 0) {
-          skip.add(pairIdx);
-          normalized.push({
-            ...m,
-            kind: m.kind === "exitLong" ? "reverseShort" : "reverseLong",
-            side: m.kind === "exitLong" ? "SHORT" : "LONG",
-            price: group[pairIdx].price,
-          });
-          continue;
-        }
-      }
-      normalized.push(m);
-    }
-    let sawActivated = false;
-    for (const m of normalized) {
-      const base = { time: m.time as UTCTimestamp, size: 1.3 };
-      switch (m.kind) {
-        case "entryLong":
-          out.push({ ...base, position: "belowBar", shape: "arrowUp", color: "#0ecb81", text: "B" });
-          break;
-        case "entryShort":
-          out.push({ ...base, position: "aboveBar", shape: "arrowDown", color: "#f6465d", text: "S" });
-          break;
-        case "reverseLong":
-          out.push({ ...base, size: 1.4, position: "belowBar", shape: "arrowUp", color: "#0ecb81", text: "反多" });
-          break;
-        case "reverseShort":
-          out.push({ ...base, size: 1.4, position: "aboveBar", shape: "arrowDown", color: "#f6465d", text: "反空" });
-          break;
-        case "exitLong":
-          out.push({ ...base, size: 1.1, position: "aboveBar", shape: "circle", color: "#fb923c", text: "平多" });
-          break;
-        case "exitShort":
-          out.push({ ...base, size: 1.1, position: "belowBar", shape: "circle", color: "#38bdf8", text: "平空" });
-          break;
-        case "scaleOut":
-          out.push({ ...base, size: 1.0, position: "aboveBar", shape: "circle", color: "#eab308", text: "减" });
-          break;
-        case "activated":
-          if (showPoolMarkers && !sawActivated) {
-            sawActivated = true;
-            out.push({ ...base, size: 1.1, position: "belowBar", shape: "square", color: "#f0b90b", text: "入池" });
-          }
-          break;
-        case "armed":
-          if (showPoolMarkers) {
-            out.push({
-              ...base, size: 1.0,
-              position: m.side === "SHORT" ? "aboveBar" : "belowBar",
-              shape: "circle", color: "#a855f7", text: "观",
-            });
-          }
-          break;
-      }
-    }
-  }
-  return out;
-}
-
-const TF_SECONDS: Record<string, number> = { "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400, "6h": 21600, "12h": 43200, "1d": 86400, "1w": 604800 };
-
 // 统一时间周期：全部走同一 K 线接口（按市场端点拉取）。limit 为首屏条数，
 // 也是向左滑动到已加载边缘时一次向前翻页的条数（后端单次上限 1000）。
 type Tf = "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
@@ -144,31 +62,8 @@ const TF_CONFIG: Record<Tf, { limit: number; refetchMs: number }> = {
   "1d": { limit: 120, refetchMs: 300000 }
 };
 
-type BtRangeKey = "2000b" | "24h" | "3d" | "7d" | "14d" | "30d" | "custom";
-const BT_RANGE_OPTS: { key: BtRangeKey; label: string; sec?: number }[] = [
-  { key: "2000b", label: "近2000根" },
-  { key: "24h", label: "24小时", sec: 86400 },
-  { key: "3d", label: "3天", sec: 3 * 86400 },
-  { key: "7d", label: "7天", sec: 7 * 86400 },
-  { key: "14d", label: "14天", sec: 14 * 86400 },
-  { key: "30d", label: "30天", sec: 30 * 86400 },
-  { key: "custom", label: "自定义" },
-];
-
-// 已加载 K 线总量上限（防止长时间向历史翻页后内存与指标计算无界增长）。
-const MAX_BARS = 20000;
 // 可见范围左边缘在多少根以内视为「滑到已加载数据的开头」，触发向前加载一页。
 const LOAD_OLDER_THRESHOLD = 10;
-
-// 按时间戳合并新旧 K 线（新数据覆盖同时间戳旧值），按时间升序，超上限丢弃最旧的。
-function mergeCandles(oldCandles: Candle[], incoming: Candle[]): Candle[] {
-  if (incoming.length === 0) return oldCandles;
-  const byTs = new Map<number, Candle>();
-  for (const c of oldCandles) byTs.set(c.ts, c);
-  for (const c of incoming) byTs.set(c.ts, c);
-  const merged = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-  return merged.length > MAX_BARS ? merged.slice(merged.length - MAX_BARS) : merged;
-}
 
 const TF_LIST: Tf[] = ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"];
 const HOTKEY_TFS: Tf[] = ["1m", "5m", "15m", "1h", "1d"];
@@ -271,7 +166,13 @@ function loadBoolPref(key: string, def: boolean): boolean {
   }
 }
 
-export default function ChartPanel(_props: { embedded?: boolean } = {}) {
+export default function ChartPanel({ embedded }: { embedded?: boolean } = {}) {
+  const universe = useStore((s) => s.status?.universe ?? "");
+  // Recreate chart series and outstanding pagination for each market.
+  return <MarketChart key={universe} universe={universe} embedded={embedded} />;
+}
+
+function MarketChart({ universe, embedded }: { universe: string; embedded?: boolean }) {
   const selected = useStore((s) => s.selected);
   const snap = useStore((s) => s.symbols.find((x) => x.symbol === s.selected));
   const activeTargets = useStore((s) => s.activeTargets);
@@ -430,11 +331,13 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
   tfRef.current = tf;
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
-  const viewKeyRef = useRef(`${selected}|${tf}`);
-  viewKeyRef.current = `${selected}|${tf}`;
+  const viewKey = selected + "|" + tf;
+  const viewKeyRef = useRef(viewKey);
+  viewKeyRef.current = viewKey;
 
   // 全部已加载 K 线（最新页轮询结果与向历史翻页结果合并在此，轮询只更新尾部不丢历史）。
-  const [candles, setCandles] = useState<Candle[]>([]);
+  const [loaded, setLoaded] = useState<CandleWindow>({ key: viewKey, rows: [] });
+  const candles = loaded.key === viewKey ? loaded.rows : EMPTY_CANDLES;
   const [loadingOlder, setLoadingOlder] = useState(false);
   const candlesRef = useRef<Candle[]>([]);
   candlesRef.current = candles;
@@ -460,27 +363,16 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
   const btCapital = cfgQ.data?.risk.capitalUsdt ?? 100000;
   const btQ = useQuery({
     queryKey: [
-      "backtest", btStrategyId, selected, btInterval ?? "none", btCapital, btRangeKey,
+      "backtest", universe, btStrategyId, btStratDef?.version, selected, btInterval ?? "none", btCapital, btRangeKey,
       btRangeKey === "custom" ? appliedCustom.startSec : 0,
       btRangeKey === "custom" ? appliedCustom.endSec : 0,
     ],
-    enabled: !!btStrategyId && !!selected && !!btInterval,
+    enabled: !!universe && !!btStrategyId && !!selected && !!btInterval,
     refetchInterval: btRangeKey === "custom" ? false : 300000,
     queryFn: () => {
-      const tfSec = TF_SECONDS[btInterval ?? ""] ?? 900;
-      const nowSec = Math.floor(Date.now() / 1000);
-      let startTime: number;
-      let endTime = 0;
-      if (btRangeKey === "custom") {
-        startTime = appliedCustom.startSec;
-        endTime = appliedCustom.endSec;
-      } else {
-        const preset = BT_RANGE_OPTS.find((x) => x.key === btRangeKey);
-        const span = preset?.sec ?? 2000 * tfSec;
-        startTime = nowSec - span;
-      }
+      const { startTime, endTime } = backtestRange(btRangeKey, btInterval ?? "", appliedCustom, Math.floor(Date.now() / 1000));
       return api.backtest({
-        strategyId: btStrategyId, symbol: selected, interval: btInterval,
+        universe, strategyId: btStrategyId, symbol: selected, interval: btInterval,
         startTime, endTime, capital: btCapital, feeRate: 0.001, includeCandles: true,
       });
     },
@@ -519,10 +411,10 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
     if (btValid.interval !== tf) return;
     if (isCustomHist) {
       lastViewKeyRef.current = selected + "|" + tf + "|custom|" + btValid.startTime + "|" + btValid.endTime;
-      setCandles(btValid.candles);
+      setLoaded({ key: viewKey, rows: btValid.candles });
       window.requestAnimationFrame(() => chartRef.current?.timeScale().fitContent());
     } else {
-      setCandles((prev) => mergeCandles(prev, btValid.candles!));
+      setLoaded((prev) => mergePage(prev, viewKey, btValid.candles!));
     }
   }, [btValid, isCustomHist, selected, tf]);
 
@@ -532,7 +424,7 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
     if (isCustomHistRef.current || loadingOlderRef.current || exhaustedRef.current || suppressRangeRef.current) return;
     const cur = candlesRef.current;
     const chart = chartRef.current;
-    if (cur.length === 0 || !chart) return;
+    if (cur.length === 0 || cur.length >= MAX_BARS || !chart) return;
     const key = viewKeyRef.current;
     const curTf = tfRef.current;
     const pageSize = TF_CONFIG[curTf].limit;
@@ -540,29 +432,32 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
-      const older = await api.klines(selectedRef.current, curTf, pageSize, earliest * 1000 - 1);
-      if (viewKeyRef.current !== key) return;
-      const fresh = older.filter((c) => c.ts < earliest);
+      const older = await api.klines(universe, selectedRef.current, curTf, pageSize, earliest * 1000 - 1);
+      if (chartRef.current !== chart || viewKeyRef.current !== key || isCustomHistRef.current) return;
+      const remaining = MAX_BARS - cur.length;
+      const fresh = older.filter((c) => c.ts < earliest).slice(-remaining);
       if (fresh.length === 0 || older.length < pageSize) exhaustedRef.current = true;
       if (fresh.length > 0) {
         // 前置插入新 K 线后逻辑索引整体右移，记偏移条数，数据 effect 在 setData 后按当时可见范围应用，
         // 保持当前画面不变（加载期间用户继续滑动也不会跳）。
         pendingShiftRef.current = fresh.length;
-        setCandles((prev) => mergeCandles(prev, fresh));
+        setLoaded((prev) => mergePage(prev, key, fresh));
       }
     } catch (e) {
       // 拉取失败不标记耗尽，下次滑动到边缘可重试（同时上报系统日志便于排查）
       clientLog("WARN", "chart", "向历史加载K线失败（下次滑动到边缘时重试）", { symbol: selectedRef.current, interval: curTf, err: e instanceof Error ? e.message : String(e) });
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
+      if (viewKeyRef.current === key && chartRef.current === chart) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
   };
 
   const candlesQ = useQuery({
-    queryKey: ["klines", selected, tf],
-    enabled: !!selected && !isCustomHist,
-    queryFn: () => api.klines(selected, tf, TF_CONFIG[tf].limit),
+    queryKey: ["klines", universe, selected, tf],
+    enabled: !!universe && !!selected && !isCustomHist,
+    queryFn: () => api.klines(universe, selected, tf, TF_CONFIG[tf].limit),
     refetchInterval: TF_CONFIG[tf].refetchMs
   });
   const candlesData = candlesQ.data;
@@ -582,16 +477,16 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
   useEffect(() => {
     if (prevCustomHistRef.current && !isCustomHist) {
       lastViewKeyRef.current = "";
-      setCandles(candlesData ?? []);
+      setLoaded({ key: viewKey, rows: candlesData ?? [] });
     }
     prevCustomHistRef.current = isCustomHist;
-  }, [isCustomHist, candlesData]);
+  }, [isCustomHist, candlesData, viewKey]);
 
   // 最新一页轮询结果与已加载的历史合并（只更新尾部，已向左加载的历史不被轮询冲掉）。
   useEffect(() => {
     if (isCustomHist || !candlesData || candlesData.length === 0) return;
-    setCandles((prev) => mergeCandles(prev, candlesData));
-  }, [candlesData, isCustomHist]);
+    setLoaded((prev) => mergePage(prev, viewKey, candlesData));
+  }, [candlesData, isCustomHist, viewKey]);
 
   // 图表只创建一次（宽高跟随容器并由 ResizeObserver 同步），后续数据变化只替换 series 数据。
   useEffect(() => {
@@ -842,8 +737,8 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
     hoverIndexRef.current = new Map();
     lastBarRef.current = null;
     setBarInfo(null);
-    candlesRef.current = [];
-    setCandles([]);
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
     exhaustedRef.current = false;
     pendingShiftRef.current = 0;
   }, [selected, tf]);
@@ -851,7 +746,13 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
   // 数据刷新只替换 series 数据；开关关闭的均线/指标分区清空，并重建悬停索引。
   useEffect(() => {
     const data = candles;
-    if (!data || data.length === 0) return;
+    if (!data.length) {
+      // Do not display the previous symbol's prices under a new heading.
+      for (const ref of [candleRef, volRef, macdHistRef, difRef, deaRef, kRef, dRef, jRef,
+        bollUpperRef, bollMidRef, bollLowerRef, volMaRef]) ref.current?.setData([]);
+      for (const line of maSeriesMapRef.current.values()) line.setData([]);
+      return;
+    }
     // 向历史补了一页时，先取下待应用的视图偏移条数（前置 K 线让逻辑索引整体右移）。
     const shiftBars = pendingShiftRef.current;
     pendingShiftRef.current = 0;
@@ -1049,7 +950,7 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
 
   const selStrat = btStratDef;
   const symTargets = activeTargets.filter((t) => t.symbol === selected);
-  const universeKey = cfgQ.data?.market.universe ?? "spot";
+  const universeKey = universe || cfgQ.data?.market.universe || "—";
   const universeLabel = UNIVERSE_LABEL[universeKey] ?? universeKey;
   const applyCustomRange = () => {
     const s = parseLocalInputSec(customStartInput);
@@ -1119,7 +1020,7 @@ export default function ChartPanel(_props: { embedded?: boolean } = {}) {
   };
 
   return (
-    <Card className={_props.embedded ? "flex h-full flex-col min-h-0 border-0 bg-transparent" : "flex h-full flex-col min-h-0"}>
+    <Card className={embedded ? "flex h-full flex-col min-h-0 border-0 bg-transparent" : "flex h-full flex-col min-h-0"}>
       <CardHeader className="flex-wrap gap-x-3 gap-y-1 py-1.5">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
           <span className="text-[13px] font-bold tracking-wider text-primary shrink-0">

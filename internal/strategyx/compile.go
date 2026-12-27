@@ -87,7 +87,7 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 	if def.Name == "" {
 		return nil, fmt.Errorf("name is required")
 	}
-	if !validTimeframe(def.Timeframe) {
+	if IntervalMinutes(def.Timeframe) == 0 {
 		return nil, fmt.Errorf("timeframe %q unsupported", def.Timeframe)
 	}
 	if err := validateExits(def.Exits); err != nil {
@@ -288,14 +288,6 @@ func validateExits(e ExitRules) error {
 		}
 	}
 	return nil
-}
-
-func validTimeframe(tf string) bool {
-	switch tf {
-	case "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w":
-		return true
-	}
-	return false
 }
 
 const (

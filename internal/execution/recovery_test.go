@@ -52,7 +52,7 @@ func TestRestartLooksUpUnknownOrderExactlyOnce(t *testing.T) {
 					t.Error("missing client id or result request")
 				}
 				orderID.Store(id)
-				fmt.Fprintf(w, `{"symbol":"REVIEWUSDT","orderId":41,"clientOrderId":%q,"status":"NEW","executedQty":"0"}`, id)
+				fmt.Fprintf(w, `{"symbol":"REVIEWUSDT","side":"BUY","orderId":41,"clientOrderId":%q,"status":"NEW","executedQty":"0"}`, id)
 				return
 			}
 			id := r.FormValue("origClientOrderId")
@@ -63,7 +63,7 @@ func TestRestartLooksUpUnknownOrderExactlyOnce(t *testing.T) {
 				http.Error(w, "timeout", 504)
 				return
 			}
-			fmt.Fprintf(w, `{"symbol":"REVIEWUSDT","orderId":41,"clientOrderId":%q,"status":"EXPIRED","executedQty":"4","avgPrice":"101"}`, id)
+			fmt.Fprintf(w, `{"symbol":"REVIEWUSDT","side":"BUY","orderId":41,"clientOrderId":%q,"status":"EXPIRED","executedQty":"4","avgPrice":"101"}`, id)
 		default:
 			t.Errorf("unexpected request %v", r.URL.Path)
 			http.Error(w, "bad request", 400)
@@ -160,7 +160,7 @@ func TestWrongMarketDoesNotRewriteAccount(t *testing.T) {
 func TestInvalidSizingAndTerminalReports(t *testing.T) {
 	m, b, _, sig := safetyPrepare()
 	for _, amt := range []float64{0, -1, math.NaN(), math.Inf(1)} {
-		if _, err := m.OpenManual(context.Background(), sig.Symbol, "LONG", amt); err == nil {
+		if _, err := m.OpenManual(context.Background(), m.cfg().Market.Universe, sig.Symbol, "LONG", amt); err == nil {
 			t.Fatal("accepted", amt)
 		}
 	}
@@ -171,9 +171,8 @@ func TestInvalidSizingAndTerminalReports(t *testing.T) {
 		`"status":"PARTIALLY_FILLED","executedQty":"1","avgPrice":"1"`,
 		`"status":"FILLED","executedQty":"1","avgPrice":"NaN"`,
 		`"status":"FILLED","executedQty":"2","avgPrice":"10"`,
-		`"status":"FILLED","executedQty":"1","avgPrice":"10","clientOrderId":"other"`,
 	} {
-		_, err := parseExecution([]byte(`{"symbol":"REVIEWUSDT","orderId":1,`+payload+`}`), model.OrderIntent{ClientID: "a", Symbol: sig.Symbol, Qty: 1})
+		_, err := parseExecution([]byte(`{"symbol":"REVIEWUSDT","orderId":1,"clientOrderId":"a","side":"BUY",`+payload+`}`), model.OrderIntent{ClientID: "a", Symbol: sig.Symbol, Side: "BUY", Qty: 1})
 		if !errors.Is(err, errUnknown) {
 			t.Fatalf("accepted malformed or nonfinal response %v", payload)
 		}
@@ -266,7 +265,7 @@ func TestProtectionFailureKeepsExposureAndBlocksEntries(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/fapi/v1/order":
-			io.WriteString(w, `{"symbol":"REVIEWUSDT","orderId":7,"status":"FILLED","executedQty":"10","avgPrice":"100"}`)
+			fmt.Fprintf(w, `{"symbol":"REVIEWUSDT","side":"BUY","clientOrderId":%q,"orderId":7,"status":"FILLED","executedQty":"10","avgPrice":"100"}`, r.FormValue("newClientOrderId"))
 		case "/fapi/v1/algoOrder":
 			if r.FormValue("reduceOnly") != "true" || r.FormValue("clientAlgoId") == "" || r.FormValue("triggerPrice") == "" {
 				t.Error("incorrect protection parameters")

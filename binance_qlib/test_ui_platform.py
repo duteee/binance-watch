@@ -74,6 +74,8 @@ class TkTests(unittest.TestCase):
 
         root = tk.Tk()
         self.addCleanup(root.destroy)
+        callback_errors = []
+        root.report_callback_exception = lambda kind, value, trace: callback_errors.append(str(value))
         root.withdraw()
         with patch("desktop.load_settings", return_value=DEFAULTS):
             app = Assistant(root)
@@ -115,7 +117,28 @@ class TkTests(unittest.TestCase):
             app.toggle_schedule()
         app.show("download")
         app.advanced()
+        advanced, = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+        body = advanced.winfo_children()[0]
+        fields = [w for w in body.winfo_children() if isinstance(w, tk.Entry)]
+        fields[1].insert(0, "2020-01-01")
+        fields[2].insert(0, "2025-12-31")
+        next(w for w in body.winfo_children() if isinstance(w, tk.Checkbutton)).invoke()
+        self.assertEqual(fields[-1].cget("state"), "disabled")
+        with patch("desktop.save_settings"):
+            next(w for w in body.winfo_children() if w.winfo_class() == "TButton" and w["text"] == "确定").invoke()
+        self.assertEqual(app.v["days"].get(), "自定义日期")
+        self.assertEqual(app.v["include_delisted"].get(), "1")
+        self.assertEqual(app.v["start"].get(), "2020-01-01")
+        with TemporaryDirectory() as tmp, patch("desktop.save_settings"), patch("desktop.Thread"), \
+                patch("desktop.filedialog.askdirectory", return_value=tmp):
+            (Path(tmp) / ".download.json").write_text("{}")
+            app.resume()
+            self.assertIn("--resume", app.job.argv)
+            self.assertNotIn("--start", app.job.argv)
+            app.finish(-1)
+        app.advanced()
         report_window(root, Path("report.json"), {"symbols": []})
         root.update_idletasks()
         dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
         self.assertEqual(len(dialogs), 2)
+        self.assertEqual(callback_errors, [])

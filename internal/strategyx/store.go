@@ -15,8 +15,9 @@ import (
 // 后续换 DB 只需换实现，上层（API/LiveRunner）无感知。
 type StrategyStore interface {
 	List() ([]*Strategy, error)
-	Get(id string) (*Strategy, error)
-	Save(s *Strategy) error // 新建或更新；version/时间戳由实现维护
+	Get(id string) (*Strategy, error) // 返回独立副本
+	Create(s *Strategy) error         // 同名策略已存在时返回 os.ErrExist
+	Save(s *Strategy) error           // 新建或更新；version/时间戳由实现维护
 	Delete(id string) error
 }
 
@@ -92,8 +93,19 @@ func (fs *FileStore) Get(id string) (*Strategy, error) {
 	return readStrategyFile(fs.path(id))
 }
 
+func (fs *FileStore) Create(s *Strategy) error {
+	return fs.save(s, true)
+}
+
 // Save 校验后落盘：version 自增（新建为 1），CreatedAt/UpdatedAt 由存储维护。
 func (fs *FileStore) Save(s *Strategy) error {
+	return fs.save(s, false)
+}
+
+func (fs *FileStore) save(s *Strategy, createOnly bool) error {
+	if err := s.ValidateLiveTimeframe(); err != nil {
+		return err
+	}
 	if err := sanitizeID(s.ID); err != nil {
 		return err
 	}
@@ -103,15 +115,18 @@ func (fs *FileStore) Save(s *Strategy) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	now := time.Now()
-	isNew := true
-	if existing, err := readStrategyFile(fs.path(s.ID)); err == nil && existing != nil {
-		isNew = false
-		s.Version = existing.Version + 1
-		s.CreatedAt = existing.CreatedAt
-	}
-	if isNew {
+	existing, err := readStrategyFile(fs.path(s.ID))
+	switch {
+	case os.IsNotExist(err):
 		s.Version = 1
 		s.CreatedAt = now
+	case err != nil:
+		return err
+	case createOnly:
+		return fmt.Errorf("strategy %q: %w", s.ID, os.ErrExist)
+	default:
+		s.Version = existing.Version + 1
+		s.CreatedAt = existing.CreatedAt
 	}
 	s.UpdatedAt = now
 	b, err := json.MarshalIndent(s, "", "  ")

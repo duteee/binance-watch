@@ -63,7 +63,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def build(self, days=1, skip=()):
         rows = (bar(START + i) for i in range(1440 * days) if i not in skip)
-        with patch("download.history", return_value=rows):
+        with patch("dataset_builder.history", return_value=rows):
             return download.main([*self.args, "--symbols", "AAAUSDT", "--days", str(days),
                                   "--end", f"2025-01-{days:02d}", "--strict"])
 
@@ -71,7 +71,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.build(), 0)
         old = self.root / "features/aaausdt/close.1min.bin"
         prefix = old.read_bytes()
-        with patch("download.history", return_value=[bar(START + 1440 + i) for i in range(1440)]) as fetch:
+        with patch("dataset_builder.history", return_value=[bar(START + 1440 + i) for i in range(1440)]) as fetch:
             self.assertEqual(maintain.main([*self.update, "--proxy", "127.0.0.1:8123"]), 0)
             self.assertEqual(fetch.call_args.args[4]._proxy.netloc, "127.0.0.1:8123")
             self.assertEqual(list(fetch.call_args.args[3]), ["2025-01-02"])
@@ -86,9 +86,9 @@ class MaintenanceTests(unittest.TestCase):
     def test_failed_update_preserves_data(self):
         self.build()
         before = (self.root / "report.json").read_bytes()
-        with patch("download.history", return_value=[bar(START + 1440)]):
+        with patch("dataset_builder.history", return_value=[bar(START + 1440)]):
             self.assertEqual(maintain.main(self.update), 2)
-        with patch("download.history", side_effect=OSError("network down")):
+        with patch("dataset_builder.history", side_effect=OSError("network down")):
             self.assertEqual(maintain.main(self.update), 1)
         self.assertEqual(before, (self.root / "report.json").read_bytes())
         self.assertTrue((self.root / "last_failed_update.json").is_file())
@@ -141,8 +141,8 @@ class MaintenanceTests(unittest.TestCase):
             if Path(target) == self.root / "report.json" and Path(source).parent.name == "new":
                 raise PermissionError("test")
             replace(source, target)
-        with patch("download.history", return_value=[bar(START + 1440 + i) for i in range(1440)]):
-            with patch("maintain.os.replace", side_effect=fail_report), self.assertRaises(PermissionError):
+        with patch("dataset_builder.history", return_value=[bar(START + 1440 + i) for i in range(1440)]):
+            with patch("dataset_files.os.replace", side_effect=fail_report), self.assertRaises(PermissionError):
                 maintain.main(self.update)
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
 

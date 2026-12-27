@@ -3,6 +3,9 @@ package store
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -53,85 +56,100 @@ func NewFileStore(dir string) (*FileStore, error) {
 	}
 	fs := &FileStore{dir: dir, files: map[string]*os.File{}}
 	for _, name := range []string{"orders", "signals", "events", "trades", "audit"} {
-		f, err := os.OpenFile(filepath.Join(dir, name+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		f, err := openLog(filepath.Join(dir, name+".jsonl"))
 		if err != nil {
+			_ = fs.Close()
 			return nil, err
 		}
 		fs.files[name] = f
 	}
-	fs.loadInitial()
+	if err := fs.loadInitial(); err != nil {
+		_ = fs.Close()
+		return nil, err
+	}
 	return fs, nil
 }
 
-func (fs *FileStore) loadInitial() {
-	read := func(name string, fn func([]byte)) {
-		f, err := os.Open(filepath.Join(fs.dir, name+".jsonl"))
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 1024*1024), 1024*1024)
-		for sc.Scan() {
-			fn(sc.Bytes())
+// A crash can leave a partial last line. Keep it for inspection and ensure
+// the next successful append is independently readable on the next restart.
+func openLog(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && info.Size() > 0 {
+		var tail [1]byte
+		if _, err = f.ReadAt(tail[:], info.Size()-1); err == nil && tail[0] != '\n' {
+			_, err = f.Write([]byte{'\n'})
 		}
 	}
-	read("orders", func(b []byte) {
-		var o model.Order
-		if json.Unmarshal(b, &o) == nil {
-			fs.orders = append(fs.orders, o)
-		}
-	})
-	read("signals", func(b []byte) {
-		var s model.Signal
-		if json.Unmarshal(b, &s) == nil {
-			fs.signals = append(fs.signals, s)
-		}
-	})
-	read("trades", func(b []byte) {
-		var tr model.TradeRecord
-		if json.Unmarshal(b, &tr) == nil {
-			fs.trades = append(fs.trades, tr)
-		}
-	})
-	read("audit", func(b []byte) {
-		var ev model.AuditEvent
-		if json.Unmarshal(b, &ev) == nil {
-			fs.audits = append(fs.audits, ev)
-		}
-	})
-	if len(fs.orders) > 500 {
-		fs.orders = fs.orders[len(fs.orders)-500:]
+	if err != nil {
+		_ = f.Close()
+		return nil, err
 	}
-	if len(fs.signals) > 500 {
-		fs.signals = fs.signals[len(fs.signals)-500:]
-	}
-	if len(fs.trades) > 500 {
-		fs.trades = fs.trades[len(fs.trades)-500:]
-	}
-	if len(fs.audits) > 1000 {
-		fs.audits = fs.audits[len(fs.audits)-1000:]
-	}
+	return f, nil
 }
 
-// appendLocked 编码后直写文件（O_APPEND）：已确认写入的流水在进程崩溃后可恢复读取。
-// 旧实现经 bufio.Writer 且每条 Flush，缓冲层纯属摆设，现直写省一层。
+func (fs *FileStore) loadInitial() error {
+	if err := loadRecent(fs.files["orders"], &fs.orders); err != nil {
+		return err
+	}
+	if err := loadRecent(fs.files["signals"], &fs.signals); err != nil {
+		return err
+	}
+	if err := loadRecent(fs.files["trades"], &fs.trades); err != nil {
+		return err
+	}
+	return loadRecent(fs.files["audit"], &fs.audits)
+}
+
+const maxLogLine = 16 * 1024 * 1024
+
+func loadRecent[T any](f *os.File, rows *[]T) error {
+	// openLog may have appended a newline after an interrupted write.
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), maxLogLine)
+	skipped := 0
+	for sc.Scan() {
+		var row T
+		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+			skipped++
+			continue
+		}
+		*rows = trimAppend(*rows, row)
+	}
+	if skipped > 0 {
+		slog.Warn("skipped malformed JSONL records", "file", f.Name(), "rows", skipped)
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("replay %s: %w", f.Name(), err)
+	}
+	return nil
+}
+
 func (fs *FileStore) appendLocked(kind string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
+	if len(b)+1 > maxLogLine {
+		return fmt.Errorf("record exceeds %d byte replay limit", maxLogLine)
+	}
 	f := fs.files[kind]
 	if f == nil {
-		return nil
+		return fmt.Errorf("%s: %w", kind, os.ErrClosed)
 	}
 	_, err = f.Write(append(b, '\n'))
 	return err
 }
 
-// trimAppend 追加一条并保持最近 maxRecent 条（orders/signals 最新在内存尾部的共用逻辑）。
+const maxRecent = 2000
+
 func trimAppend[T any](s []T, v T) []T {
-	const maxRecent = 2000
 	s = append(s, v)
 	if len(s) > maxRecent {
 		s = s[len(s)-maxRecent:]
@@ -139,26 +157,22 @@ func trimAppend[T any](s []T, v T) []T {
 	return s
 }
 
-func (fs *FileStore) AppendOrder(o model.Order) error {
+func appendRecent[T any](fs *FileStore, kind string, rows *[]T, v T) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	fs.orders = trimAppend(fs.orders, o)
-	if err := fs.appendLocked("orders", o); err != nil {
-		slog.Error("store append order failed", "orderId", o.ID, "symbol", o.Symbol, "err", err)
-		return err
+	if err := fs.appendLocked(kind, v); err != nil {
+		return fmt.Errorf("append %s: %w", kind, err)
 	}
+	*rows = trimAppend(*rows, v)
 	return nil
 }
 
+func (fs *FileStore) AppendOrder(o model.Order) error {
+	return appendRecent(fs, "orders", &fs.orders, o)
+}
+
 func (fs *FileStore) AppendSignal(s model.Signal) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fs.signals = trimAppend(fs.signals, s)
-	if err := fs.appendLocked("signals", s); err != nil {
-		slog.Error("store append signal failed", "signalId", s.ID, "symbol", s.Symbol, "err", err)
-		return err
-	}
-	return nil
+	return appendRecent(fs, "signals", &fs.signals, s)
 }
 
 type eventRec struct {
@@ -181,15 +195,7 @@ func (fs *FileStore) AppendEvent(kind, msg string) error {
 func (fs *FileStore) LoadRecentOrders(limit int) []model.Order {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	if limit <= 0 || limit > len(fs.orders) {
-		limit = len(fs.orders)
-	}
-	out := make([]model.Order, limit)
-	src := fs.orders[len(fs.orders)-limit:]
-	for i, o := range src {
-		out[limit-1-i] = o
-	}
-	return out
+	return reversedSlice(fs.orders, limit)
 }
 
 func (fs *FileStore) LoadRecentSignals(limit int) []model.Signal {
@@ -199,25 +205,11 @@ func (fs *FileStore) LoadRecentSignals(limit int) []model.Signal {
 }
 
 func (fs *FileStore) AppendTrade(tr model.TradeRecord) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fs.trades = trimAppend(fs.trades, tr)
-	if err := fs.appendLocked("trades", tr); err != nil {
-		slog.Error("store append trade failed", "tradeId", tr.ID, "symbol", tr.Symbol, "err", err)
-		return err
-	}
-	return nil
+	return appendRecent(fs, "trades", &fs.trades, tr)
 }
 
 func (fs *FileStore) AppendAudit(ev model.AuditEvent) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fs.audits = trimAppend(fs.audits, ev)
-	if err := fs.appendLocked("audit", ev); err != nil {
-		slog.Error("store append audit failed", "auditId", ev.ID, "kind", ev.Kind, "err", err)
-		return err
-	}
-	return nil
+	return appendRecent(fs, "audit", &fs.audits, ev)
 }
 
 func (fs *FileStore) LoadRecentTrades(limit int) []model.TradeRecord {
@@ -247,10 +239,12 @@ func reversedSlice[T any](src []T, limit int) []T {
 func (fs *FileStore) Close() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	for _, f := range fs.files {
-		_ = f.Close()
+	var err error
+	for name, f := range fs.files {
+		err = errors.Join(err, f.Close())
+		delete(fs.files, name)
 	}
-	return nil
+	return err
 }
 
 func (fs *FileStore) statePath() string { return filepath.Join(fs.dir, "state.json") }

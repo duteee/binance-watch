@@ -1,19 +1,17 @@
 """独立下载币安历史分钟行情，转为 Qlib 1min 数据目录。"""
 
 import argparse
-from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
-import json
 import math
 from pathlib import Path
 import sys
-import time
 
-from public_data import (MARKETS, archive_plan, cached_files, cached_listings, cached_rows,
-                         check_symbol, discover, exchange_info, history, listing_times)
-from qlib_bin import MINUTES_PER_DAY, make_calendar, write_instruments, write_symbol
-from quality import atomic_write, describe, save_report
+import archive_index
+import checkpoints
+from dataset_builder import build_dataset
+from planning import DatasetPlan, bounds, range_start
+from public_data import (MARKETS, cached_ends, cached_files, cached_listings,
+                         check_symbol, discover, exchange_info, listing_times, settlements)
 from transfers import add_network_options, transfer_pool
 
 
@@ -23,29 +21,49 @@ HERE = Path(__file__).resolve().parent
 def parse_args(argv, today):
     parser = argparse.ArgumentParser(description=__doc__)
     add_network_options(parser)
-    parser.add_argument("--market", choices=MARKETS, default="spot", help="现货（默认）或 U 本位合约")
-    parser.add_argument("--days", type=int, help="完整 UTC 天数，下载默认 30，离线默认全部缓存")
+    parser.add_argument("--market", choices=MARKETS, help="现货（默认）或 U 本位合约")
+    span = parser.add_mutually_exclusive_group()
+    span.add_argument("--days", type=int, help="完整 UTC 天数，下载默认 30，离线默认全部缓存")
+    span.add_argument("--years", type=int, help="向前取完整年数，包含闰日")
+    span.add_argument("--start", type=date.fromisoformat, help="首个 UTC 日（含），YYYY-MM-DD")
+    span.add_argument("--all-history", action="store_true", help="从所选交易对最早的可用归档开始")
     parser.add_argument("--end", type=date.fromisoformat,
                         help="最后一个 UTC 日（含），YYYY-MM-DD，下载默认昨天，离线默认缓存末日")
-    parser.add_argument("--min-volume", type=float, default=200_000, help="24h 成交额下限，单位 USDT")
-    parser.add_argument("--max-volume", type=float, default=5_000_000, help="24h 成交额上限，0 表示不限")
+    parser.add_argument("--min-volume", type=float, help="24h 成交额下限，单位 USDT")
+    parser.add_argument("--max-volume", type=float, help="24h 成交额上限，0 表示不限")
+    parser.add_argument("--include-delisted", action="store_true", help="纳入 U 本位历史合约归档，不按今日成交额筛选")
     parser.add_argument("--symbols", nargs="+", type=check_symbol, help="指定完整交易对，跳过自动筛选")
     parser.add_argument("--workers", type=int, help="下载线程数，默认 16，范围 1–32。离线时为转换线程数，默认 4")
-    parser.add_argument("--cache", type=Path, default=HERE / "cache", help="原始数据缓存根目录")
+    parser.add_argument("--cache", type=Path, help="原始数据缓存根目录")
     parser.add_argument("--offline", action="store_true", help="仅转换所选市场的本地缓存，不联网、不筛选成交额")
     parser.add_argument("--output", type=Path, help="新的 Qlib 数据目录，默认在脚本旁的 output 下新建")
+    parser.add_argument("--resume", type=Path, help="继续指定输出目录中未完成的下载，沿用原范围、名单和缓存")
     parser.add_argument("--dry-run", action="store_true", help="只确认范围和交易对数量，不下载 K 线")
-    parser.add_argument("--strict", action="store_true", help="存在分钟缺口或起点待核实时返回退出码 2")
+    parser.add_argument("--strict", action="store_true", help="存在分钟缺口或边界待核实时返回退出码 2")
     args = parser.parse_args(argv)
+    if args.resume and (args.offline or args.include_delisted or args.all_history or any(v is not None for v in (
+            args.output, args.cache, args.market, args.symbols, args.start, args.end, args.days, args.years,
+            args.min_volume, args.max_volume))):
+        parser.error("--resume 直接使用原任务，只能另设线程、代理、证书、预览和严格检查选项")
+    args.market = args.market or "spot"
+    args.cache = args.cache or HERE / "cache"
+    if args.include_delisted and (args.offline or args.market != "futures" or args.min_volume or args.max_volume):
+        parser.error("--include-delisted 仅适用于 U 本位合约下载，成交额上下限需留空或设为 0")
+    if args.min_volume is None:
+        args.min_volume = 0 if args.include_delisted else 200_000
+    if args.max_volume is None:
+        args.max_volume = 0 if args.include_delisted else 5_000_000
     if not args.offline:
-        if args.days is None:
+        if args.days is None and args.years is None and not args.start and not args.all_history:
             args.days = 30
         if args.end is None:
             args.end = today - timedelta(days=1)
     if args.end and args.end >= today:
         parser.error("--end 必须是已经结束的 UTC 日期")
-    if args.days is not None and not 1 <= args.days <= 366:
-        parser.error("--days 应为 1 到 366")
+    try:
+        range_start(args, args.end or today - timedelta(days=1), date(2017, 1, 1))
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.workers is None:
         args.workers = 4 if args.offline else 16
     if not 1 <= args.workers <= 32:
@@ -60,10 +78,7 @@ def parse_args(argv, today):
 def offline_plan(args):
     index = cached_files(args.cache, args.market, args.symbols)
     end = args.end or max(items[-1][1] for items in index.values())
-    if args.days:
-        start = end - timedelta(days=args.days - 1)
-    else:
-        start = min(items[0][0] for items in index.values())
+    start = range_start(args, end, min(items[0][0] for items in index.values()))
     sources = {}
     for symbol, items in index.items():
         paths = [path for first, last, path in items if first <= end and last >= start]
@@ -82,122 +97,84 @@ def main(argv=None, *, cancel=None):
         return run(args, now, downloads)
 
 
-def run(args, now, downloads):
-    listings = cached_listings(args.cache, args.market)
-    sources = None
-    if args.offline:
-        start, end, sources = offline_plan(args)
-        symbols = sorted(sources)
-        selection = "offline"
+def online_plan(args, listings, downloads):
+    end = args.end
+    start = None if args.all_history else range_start(args, end)
+    long_range = args.all_history or (end - start).days >= 365
+    pairs = None
+    if not args.symbols or (args.market == "futures" and (
+            not args.dry_run or args.include_delisted or long_range)):
+        pairs = exchange_info(args.market, pool=downloads)
+        listings.update(listing_times(pairs))
+    active = set()
+    if args.market == "futures":
+        active = {check_symbol(s["symbol"]) for s in pairs or []
+                  if s["status"] == "TRADING" and s["quoteAsset"] == "USDT"}
+    if args.include_delisted:
+        symbols = set(args.symbols) if args.symbols else active | archive_index.futures_symbols(downloads)
+        selection = {"include_delisted": True, "explicit": bool(args.symbols)}
+    elif args.symbols:
+        symbols = set(args.symbols)
+        selection = "explicit"
     else:
-        end = args.end
-        start = end - timedelta(days=args.days - 1)
-        pairs = None
-        if not args.symbols or (args.market == "futures" and not args.dry_run):
-            pairs = exchange_info(args.market, pool=downloads)
-            listings.update(listing_times(pairs))
-        if args.symbols:
-            symbols = sorted(set(args.symbols))
-            selection = "explicit"
+        symbols = set(discover(args.market, args.min_volume, args.max_volume, pairs, pool=downloads))
+        selection = {"min_quote_volume_24h": args.min_volume, "max_quote_volume_24h": args.max_volume}
+    inactive = symbols - active if pairs is not None and args.market == "futures" else set()
+    catalog = settlements(pairs or [], inactive=inactive, listings=listings,
+                          cached=cached_ends(args.cache, args.market)) if inactive else {}
+    query = inactive - catalog.keys()
+    if args.all_history:
+        query |= symbols - catalog.keys()
+    if long_range:
+        query |= symbols - listings.keys()
+    indexed = archive_index.lookup(args.market, sorted(query), inactive, downloads)
+    for symbol, info in indexed.items():
+        catalog[symbol] = {**info, **catalog.get(symbol, {})}
+    missing = inactive - catalog.keys()
+    if missing and args.symbols:
+        raise ValueError(f"找不到历史分钟归档 {sorted(missing)}")
+    if missing:
+        print(f"目录中有 {len(missing)} 个非在市合约缺少 1 分钟归档，已跳过 {', '.join(sorted(missing))}")
+    symbols -= missing
+    if args.all_history:
+        earliest = [bounds(date(2017, 1, 1), end, listings.get(s), catalog.get(s, {}))[0]
+                    for s in symbols if s in catalog or s in listings]
+        if not earliest:
+            raise ValueError("所选交易对没有可用的历史归档或上线时间")
+        start = range_start(args, end, min(earliest))
+    def overlaps(symbol):
+        info = catalog.get(symbol, {})
+        first, last = bounds(start, end, listings.get(symbol), info)
+        return first <= last and (not info.get("inactive") or bool(archive_index.available(info, first, last)))
+
+    if args.include_delisted or args.all_history or inactive:
+        symbols = {s for s in symbols if overlaps(s)}
+    if args.include_delisted or inactive:
+        print(f"其中 {len(symbols & inactive)} 个为当前未交易的合约，使用历史归档，不按今日成交额筛选")
+    return DatasetPlan(start, end, sorted(symbols), selection, listings,
+                       {s: catalog[s] for s in symbols if s in catalog})
+
+
+def run(args, now, downloads):
+    if args.resume:
+        task = checkpoints.load_task(args.resume, now.date())
+        args.market, args.cache, args.output = task["market"], Path(task["cache"]), args.resume
+        plan = DatasetPlan(date.fromisoformat(task["start"]), date.fromisoformat(task["end"]),
+                           task["symbols"], task["selection"], task["listings"], task["catalog"])
+    else:
+        listings = cached_listings(args.cache, args.market)
+        if args.offline:
+            start, end, sources = offline_plan(args)
+            plan = DatasetPlan(start, end, sorted(sources), "offline", listings,
+                               cached_ends(args.cache, args.market), sources)
         else:
-            symbols = discover(args.market, args.min_volume, args.max_volume, pairs, pool=downloads)
-            selection = {"min_quote_volume_24h": args.min_volume, "max_quote_volume_24h": args.max_volume}
-    if not symbols:
+            plan = online_plan(args, listings, downloads)
+    if not plan.symbols:
         raise ValueError("未找到符合条件的交易对")
-    root = args.output or HERE / "output" / f"{args.market}_{start}_{end}_{now:%Y%m%dT%H%M%SZ}"
-    code = build_dataset(args, root, now, start, end, symbols, selection, listings, downloads, sources)
+    root = args.output or HERE / "output" / f"{args.market}_{plan.start}_{plan.end}_{now:%Y%m%dT%H%M%SZ}"
+    code = build_dataset(args, root, now, plan, downloads)
     if code == 2 and not args.strict:
         return 0
-    return code
-
-
-def build_dataset(args, root, now, start, end, symbols, selection, listings, downloads, sources=None, previous=None):
-    old_items = {}
-    old_size = 0
-    resume = start
-    if previous:
-        old_root, old_report = previous
-        old_items = {item["symbol"]: item for item in old_report["symbols"]}
-        resume = date.fromisoformat(old_report["end_utc"]) + timedelta(days=1)
-        old_size = (resume - start).days * MINUTES_PER_DAY
-    converters = args.workers
-    if not args.offline:
-        plan = archive_plan(resume, end, now.date())
-        converters = min(args.workers, max(4, math.ceil(args.workers / max(1, len(plan)))))
-    print(f"{args.market} | UTC {start} 至 {end} | {len(symbols)} 个交易对", flush=True)
-    converters = min(converters, len(symbols))
-    if not args.offline:
-        print(f"下载线程上限 {args.workers} | 新增区间每个交易对最多计划 {len(plan)} 个归档文件")
-    print(f"转换线程上限 {converters}")
-    print(f"原始数据目录 {(args.cache / args.market).resolve()}")
-    print(f"Qlib 输出目录 {root.resolve()}", flush=True)
-    if args.dry_run:
-        return 0
-
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise ValueError(f"输出目录非空，请为 --output 指定新目录或空目录 {root}")
-    if not args.offline and listings:
-        directory = args.cache / args.market
-        directory.mkdir(parents=True, exist_ok=True)
-        atomic_write(directory / "onboard.json", json.dumps(listings).encode())
-    calendar = make_calendar(root, start, end)
-
-    def convert(symbol):
-        if args.cancel is not None and args.cancel.is_set():
-            raise CancelledError()
-        onboard = listings.get(symbol)
-        base = None
-        if args.offline:
-            rows = cached_rows(sources[symbol])
-        else:
-            since = start
-            if old_items.get(symbol, {}).get("rows"):
-                base = (old_root, old_items[symbol], old_size)
-                since = resume
-            if onboard:
-                since = max(since, datetime.fromtimestamp(onboard / 1000, timezone.utc).date())
-            jobs = plan if since == resume else archive_plan(since, end, now.date())
-            rows = history(args.cache, args.market, symbol, jobs, downloads)
-        return write_symbol(root, symbol, rows, start, calendar, onboard, base)
-
-    results = []
-    initial_bytes = downloads.received if downloads else 0
-    started = time.monotonic()
-    with ExitStack() as stack:
-        pool = ThreadPoolExecutor(max_workers=converters, thread_name_prefix="qlib")
-        # 中断时取消尚未开始的交易对，等待当前转换完成后再关闭下载池。
-        stack.callback(pool.shutdown, cancel_futures=True)
-        pending = {pool.submit(convert, symbol): symbol for symbol in symbols}
-        for future in as_completed(pending):
-            if args.cancel is not None and args.cancel.is_set():
-                raise CancelledError()
-            symbol = pending[future]
-            try:
-                result = future.result()
-            except Exception as exc:
-                # 单个交易对出错不影响其他下载，错误在报告和退出码中保留。
-                result = {"symbol": symbol, "status": "error", "error": str(exc)}
-            status = describe(result)
-            results.append(result)
-            if downloads:
-                mib = (downloads.received - initial_bytes) / (1024 * 1024)
-                elapsed = max(time.monotonic() - started, 0.001)
-                status += f" | 累计下载 {mib:.1f} MiB，平均 {mib / elapsed:.2f} MiB/s"
-            print(f"[{len(results)}/{len(symbols)}] {symbol} {status}", flush=True)
-
-    results.sort(key=lambda item: item["symbol"])
-    write_instruments(root, results)
-    report = {
-        "started_utc": now.isoformat(), "market": args.market, "frequency": "1min",
-        "start_utc": str(start), "end_utc": str(end), "selection": selection,
-        "symbols": results, "cache": str(args.cache.resolve()),
-    }
-    code = save_report(root, report, show_paths=not previous)
-    success = sum(bool(r.get("rows")) for r in results)
-    print(f"已写入 {success}/{len(symbols)} 个交易对")
-    if success and not previous:
-        print(f"Qlib provider_uri = {root.resolve()}")
     return code
 
 

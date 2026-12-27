@@ -2,10 +2,10 @@
 
 from calendar import monthrange
 import csv
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import io
-from itertools import groupby
+from itertools import groupby, islice
 import json
 import math
 from pathlib import Path
@@ -49,6 +49,30 @@ def listing_times(pairs):
 
 def cached_listings(cache, market):
     path = cache / market / "onboard.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def settlements(pairs, *, inactive, listings, cached):
+    """退市后的归档可能仍含固定价格的占位 K 线，仅以已发生的官方交割时间为界。"""
+    result = {}
+    now = datetime.now(timezone.utc).timestamp() * 1000
+
+    def remember(symbol, ms):
+        if symbol in inactive and listings.get(symbol, 0) < ms <= now:
+            last = datetime.fromtimestamp((ms - 1) / 1000, timezone.utc).date()
+            result[symbol] = {"last": str(last), "delivery_ms": ms}
+
+    # 旧合约可能从交易所名录移除。归档末日无法替代已确认的交割分钟。
+    for symbol in inactive:
+        remember(symbol, int(cached.get(symbol, {}).get("delivery_ms") or 0))
+    for pair in pairs:
+        if pair["status"] in ("SETTLING", "SETTLED", "DELIVERED", "CLOSE"):
+            remember(pair["symbol"], int(pair.get("deliveryDate") or 0))
+    return result
+
+
+def cached_ends(cache, market):
+    path = cache / market / "ends.json"
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
@@ -163,28 +187,39 @@ def archive_plan(start: date, end: date, today: date):
     return plan
 
 
-def history(cache: Path, market: str, symbol: str, plan, downloads: DownloadPool):
+def history(cache: Path, market: str, symbol: str, plan, downloads: DownloadPool, *, indexed=False):
     """文件线程只负责下载、校验和缓存。按日期在调用线程解压、转换。"""
     def fetch(period):
+        downloads.check_cancelled()
         data = archive(cache, market, symbol, period, pool=downloads)
         if data is not None:
             return csv_rows(data)  # 生成器在消费时才解压
+        if indexed:
+            raise ValueError(f"目录中列出的归档不存在 {symbol} {period}")
         if len(period) == 7:
             return None
+        path = cache / market / symbol / f"{symbol}-1m-{period}.rest.json"
+        cached = read_verified(path)
+        if cached is not None:
+            rows = json.loads(cached)
+            if len(rows) == MINUTES_PER_DAY:
+                return rows
         rows = list(public_day(market, symbol, date.fromisoformat(period), pool=downloads))
         if rows:
-            path = cache / market / symbol / f"{symbol}-1m-{period}.rest.json"
             save_cache(path, json.dumps(rows, separators=(",", ":")).encode())
         return rows
 
-    # map 同时提交该交易对的文件，按输入顺序返回。月包缺失时由调用方
-    # 安排日包，下载线程之间不会相互等待，单线程模式同样可用。
-    for period, rows in zip(plan, downloads.executor.map(fetch, plan)):
-        if rows is None:
-            for daily in downloads.executor.map(fetch, plan[period]):
-                yield from daily
-        else:
-            yield from rows
+    # 只预取有限个压缩包，避免多年任务把所有已完成的 ZIP 堆在内存里。
+    def batches(periods):
+        pending = iter(periods)
+        while batch := list(islice(pending, min(downloads.workers, 8))):
+            for period, rows in zip(batch, downloads.executor.map(fetch, batch)):
+                downloads.check_cancelled()
+                if rows is None:
+                    yield from batches(plan[period])
+                else:
+                    yield from rows
+    yield from batches(plan)
 
 
 def cached_files(cache: Path, market: str, symbols=None):

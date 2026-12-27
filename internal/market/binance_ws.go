@@ -345,7 +345,11 @@ func (f *BinanceFeed) emitTicker(m tickerMsg, now time.Time, onTick func(model.T
 	}
 	cum := util.ParseFloat(m.Volume)
 	f.mu.Lock()
-	prev := f.cumVol[m.Symbol]
+	prev, tracked := f.cumVol[m.Symbol]
+	if f.poolSet && !tracked {
+		f.mu.Unlock()
+		return
+	}
 	f.cumVol[m.Symbol] = cum
 	f.mu.Unlock()
 	delta := cum - prev

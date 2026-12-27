@@ -1,4 +1,4 @@
-import { useLogStore } from "./logStore";
+import { useLogStore } from "./logStore.ts";
 import type { LogEntry, LogLevel } from "./types";
 
 /**

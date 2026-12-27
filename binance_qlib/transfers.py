@@ -1,6 +1,6 @@
 """公开文件下载线程池。每个线程复用自己的归档连接，限流等待按主机共享。"""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
 from http.client import HTTPException, HTTPSConnection
 import ssl
@@ -15,6 +15,7 @@ from data_tls import certificate_error, create_tls_context
 
 
 ARCHIVE_HOST = "data.binance.vision"
+INDEX_HOST = "s3-ap-northeast-1.amazonaws.com"
 
 
 def add_network_options(parser):
@@ -26,6 +27,7 @@ def transfer_pool(args):
     if args.offline:
         return nullcontext(None)
     pool = DownloadPool(args.workers, args.proxy or "", args.ca_file)
+    pool.cancel = getattr(args, "cancel", None)
     if pool._proxy.scheme:
         note = "，按 no_proxy 排除指定目标" if pool._bypass else ""
         print(f"公开数据使用 {pool._proxy.scheme.upper()} 代理{note}", flush=True)
@@ -34,6 +36,8 @@ def transfer_pool(args):
 
 class DownloadPool:
     def __init__(self, workers, proxy="", ca_file=None):
+        self.workers = workers
+        self.cancel = None
         self._proxy, self._bypass = resolve_proxy(proxy)
         self._tls = create_tls_context(ca_file)
         self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="archive")
@@ -54,11 +58,22 @@ class DownloadPool:
 
     def wait_for_host(self, host):
         while True:
+            self.check_cancelled()
             with self._lock:
                 delay = self._resume_at.get(host, 0) - time.monotonic()
             if delay <= 0:
                 return
+            self.wait(delay)
+
+    def check_cancelled(self):
+        if self.cancel is not None and self.cancel.is_set():
+            raise CancelledError()
+
+    def wait(self, delay):
+        if self.cancel is None:
             time.sleep(delay)
+        elif self.cancel.wait(delay):
+            raise CancelledError()
 
     def pause_host(self, host, delay):
         with self._lock:
@@ -86,16 +101,18 @@ class DownloadPool:
         if parts.scheme != "https":
             raise ValueError("公开数据仅接受 HTTPS 目标")
         self.wait_for_host(parts.netloc)
-        if self._reuse and parts.scheme == "https" and parts.netloc == ARCHIVE_HOST:
-            connection = getattr(self._thread, "connection", None)
-            if connection is None:
+        if self._reuse and parts.netloc in (ARCHIVE_HOST, INDEX_HOST):
+            if not hasattr(self._thread, "connections"):
+                self._thread.connections = {}
+            if parts.netloc not in self._thread.connections:
                 if self._proxy.netloc:
-                    connection = self._handler().connection(ARCHIVE_HOST)
+                    connection = self._handler().connection(parts.netloc)
                 else:
-                    connection = HTTPSConnection(ARCHIVE_HOST, timeout=30, context=self._tls)
-                self._thread.connection = connection
+                    connection = HTTPSConnection(parts.netloc, timeout=30, context=self._tls)
+                self._thread.connections[parts.netloc] = connection
                 with self._lock:
                     self._connections.append(connection)
+            connection = self._thread.connections[parts.netloc]
             try:
                 target = parts.path + ("?" + parts.query if parts.query else "")
                 connection.request("GET", target)
@@ -138,4 +155,4 @@ def get(url: str, pool: DownloadPool | None = None) -> bytes:
                 raise certificate_error(urlsplit(url).hostname, cause) from exc
             if attempt == 3:
                 raise
-        time.sleep(delay)
+        pool.wait(delay)

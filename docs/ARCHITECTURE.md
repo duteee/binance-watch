@@ -1,79 +1,83 @@
-# 架构与 SOLID 符合性评估
+# 架构、运行边界与验证
 
-## 目录结构（对齐主流 Go 工程实践）
+先按任务选择入口。交易服务、离线风控审阅和历史数据助手分别拥有自己的数据目录和生命周期。[项目术语](../GLOSSARY.md)说明监控池、策略会话和委托意图等概念。
 
-    cmd/server/                 组合根：依赖装配、主循环、信号优雅停机
-    internal/                   应用私有代码（不对外暴露为库）
-      config/                   配置模型、加载、热更新、校验
-      model/                    跨层数据契约（Snapshot/Signal/Order/Position/Status）
-      market/                   行情域：滑动窗口引擎、币安适配器（发现/WS/回填）、池过滤
-      strategy/                 策略规则链（可注册扩展）
-      execution/                执行与风控：账本、持仓编排、TP/SL 监控、熔断
-      api/                      Echo HTTP 路由/中间件、WS 广播中枢、状态组装
-      store/                    持久化端口与 JSONL 实现（Redis 发布可选）
-      notify/                   Webhook/Telegram 告警实现
-    configs/config.json         运行基线配置（热更新回写，见 .env.example 覆盖项）
-    api/openapi.yaml            HTTP API 契约
-    deployments/                docker-compose（Postgres + Redis，可选）
-    migrations/schema.sql       Postgres 建表脚本（与 Store 接口字段对齐）
-    docs/ARCHITECTURE.md        本文档
-    frontend/src                React 终端（components/ui 为 shadcn 风格组件）
-    Makefile                    一键启动与构建测试入口
+| 入口 | 组装内容 | 持久状态 |
+| --- | --- | --- |
+| [cmd/server](../cmd/server/main.go) | 真实公开行情、策略运行器、执行通道、账户监控与 Echo | `configs/` 和持写入锁的 `data/` |
+| [cmd/review](../cmd/review/main.go) | 回环服务、禁用的执行通道、临时策略库、合成退出演练 | 操作系统临时目录，不加载生产配置 |
+| [binance_qlib](../binance_qlib/README.md) | Python 命令行与 Tk 桌面助手，公开归档下载、转换、校验、增量更新 | 用户选定的缓存与数据集目录 |
 
-未使用 `pkg/`：本工程是应用而非类库，对外可复用代码没有独立发布需求，全部收敛在
-`internal/`，符合 Go 社区共识（避免过早公共 API）。
+## 一笔委托经过哪些模块
 
-## SOLID 符合情况
+```mermaid
+flowchart LR
+  Source[公开行情] --> Feed[feedRunner]
+  Feed --> Market[market.Engine]
+  Market --> Session[策略会话]
+  Session --> Rules[strategyx.Engine]
+  Rules -->|信号与退出事件| Manager[execution.Manager]
+  App[React 终端] -->|确认市场与持仓| API[Echo]
+  API --> Manager
+  Manager -->|先保存意图| State[(state.json)]
+  Manager --> Broker[Broker]
+  Broker -->|提交或原编号查单| Report[orderreport]
+  Report --> Settle[结算]
+  Settle --> State
+  Settle --> Logs[(JSONL)]
+  Market --> API
+  Manager --> API
+  API -->|快照与事件| App
+```
 
-### S — 单一职责
-- `execution.Ledger` 只管钱（现金/手续费累计/当日盈亏/日切），`Manager` 只做编排
-  （信号→下单→TP/SL→平仓），账本有独立单测（长短双向往返、日切）。
-- `strategy` 每条规则一个类型，只判自己的条件；`api` 的 handlers 只做协议适配，
-  状态组装与余额缓存拆到 `status.go`；`market` 内部按文件分工（engine 纯计算、
-  binance 发现与 REST、binance_ws 流与重连、seed 历史回填、universe 纯过滤函数）。
-- 未完全拆分处：`Manager` 仍兼持仓簿与熔断状态（与 TP/SL 监控循环同属交易编排，
-  内聚可接受）；`BinanceFeed` 是单一适配器但包含发现/订阅/回填三段生命周期
-  （同一外部系统的三面，接口对外仍收敛为 Discover/RunWS/SeedHistory）。
+1. [feeds.go](../cmd/server/feeds.go) 管理行情源的启动、发现、回填、订阅、看门狗与取消。每轮流都有独立身份，旧回调不能写入新流。行情发现保留完整交易规则，再由 [FilterSmallCaps](../internal/market/universe.go) 筛出可开仓范围。收紧过滤时先缩小范围，新增标的等交易所重新发现。成交量基准跟随实际订阅范围，重新入池时从首条推送重新累计。定期回填与断流检测独立运行，REST 补价不会重置 WebSocket 的断流计时。
+2. 替换监控池时由 `WithTrackedSymbols` 保护在途委托和持仓的收集与本地更新。回调只访问内存行情，禁止回调执行管理器或访问网络。已被排除的存量标的以 `exitOnly` 保留，执行层会在发送开仓意图之前再检查一次。
+3. [sessions.go](../cmd/server/sessions.go) 每 5 秒按已启用定义和持仓对账。切换市场丢弃旧会话，空仓策略切换周期重建 K 线和下标，持仓继续使用开仓时冻结的定义。[runner.go](../cmd/server/runner.go) 每秒检查新收盘线，与回测共用 [strategyx](../internal/strategyx/engine.go) 的决策逻辑。恢复持仓时跳过收盘时间不晚于开仓时间的 K 线。时间止损跨缓冲裁剪保留已持有根数，重启时缓冲之前的时长按策略周期折算。实时缓冲上限为 1,500 根分钟线，周线需要 10,080 根，只可停用保存或用于历史回测。
+4. [执行管理器](../internal/execution/manager.go) 统一处理手动单与策略信号的风险检查。询价和余额请求在账本锁外执行，返回后按当前风控限额和交易规则定容并预留意图。退出请求由 [exits.go](../internal/execution/exits.go) 核对持仓身份并认领。手动仓和旧无策略仓每 300 毫秒检查全局退出规则。策略仓按自己的规则管理。反手需先确认原仓全平。
+5. [settlement.go](../internal/execution/settlement.go) 在发单前把意图和客户端编号写入账本。发送结果与按原编号查单共用结算逻辑。[orderreport](../internal/orderreport/report.go) 统一判断可确认的拒单与终态数量。成交量为零但包含成交明细或非零成交额等矛盾回报保留原意图，启动及每 30 秒对账。交易产品各自的身份、价格、费用和负债检查由对应适配器处理。
+6. 同一根 K 线触发多档止盈时，按声明顺序对剩余数量逐次减仓，遇到未确认的档位立即停止。实际成交后把档位与剩余数量一起保存，后续查单和重启均使用同一记录。旧账本缺少的档位不凭历史价格补猜。
 
-### O — 开闭原则
-- 策略规则注册表：新增触发条件 = 新实现 `strategy.Rule` 并加入 `DefaultRules`，
-  `Evaluate` 不改；单测用自定义规则验证过（`TestCustomRuleRegistrationOCP`）。
-- 订单通道 `Broker` 接口：新增通道实现接口即可替换（现有真实通道与拒单通道）。
-- 持久化 `store.Store` 接口：换 Postgres 实现不改调用方；过滤规则在 `universe.go`
-  为纯函数，改门槛只改配置。
+## 配置和账户
 
-### L — 里氏替换
-- `DisabledBroker`（实盘未启用）与真实通道同契约：要么返回成交价/量，要么返回
-  明确错误，调用方按错误路径处理（信号记为 rejected），不存在"假装成交"的子类行为。
-- 消费方对通道模式的判断只依赖 `Mode()` 返回值契约（live/off），api 余额逻辑对非
-  live 通道统一走影子账本兜底。
+- [config.Manager](../internal/config/config.go) 分开保留文件基线和生效配置。扫描设置、风险限制、监控池过滤和执行设置通过[完整表单](../internal/api/settings.go)更新。使用 `GET /api/config` 的当前值填充四段可写字段，显式提交零、布尔值与空数组。缺项和 `null` 会返回 400。校验与文件替换成功后才发布新版本。环境提供的通知地址、代理、监听地址、临时端点和未显式修改的模式不会随表单落盘。市场切换单独保存市场与对应默认端点。启动时提供的 `BT_API_BASE` 和 `BT_WS_BASE` 分别覆盖对应地址，切换市场后仍然生效。
+- 公开行情支持五类市场。单市场执行只装配现货与 U 本位合约，且需要 `liveTrading`、`execution.mode=live`、控制令牌与交易凭据。公共行情镜像拒绝签名账户请求。未满足执行条件时信号可留痕，禁止下单。余额展示区分交易所可用余额、影子账本与未知值。
+- 执行通道读锁覆盖提交至结算。切换通道需要写锁，有持仓、未决单或账户差异等阻断条件时拒绝。行情、余额缓存与账户监控跟随通道更新。详见[风控中心](RISK_REMODEL.md)和[账户风险](ACCOUNT_RISK.md)。
+- [hedge](../internal/hedge)、[venue](../internal/venue) 和 [account](../internal/account) 处理存量配对核查与退出，以及共用的账户观察能力。只有显式装载旧账本时才启动存量服务，旧配对开仓已退役。详见[存量退出](PAIRS_OPERATIONS.md)。
 
-### I — 接口隔离
-- `execution.MarketView`（Price/BidAsk/Metas）、`execution.Notifier`（单方法）、
-  `api.MarketReader`、`api.TradeManager` 均为消费方定义的窄接口，
-  实现方未被迫实现无关方法。
-- `store.Store` 六个方法是持久化端口的完整面（写订单/信号/事件 + 读最近记录），
-  调用方按需使用，未发现可再拆分的自然断点。
+## 数据和故障处理
 
-### D — 依赖倒置
-- `api` 依赖 `MarketReader`/`TradeManager` 接口而非具体引擎与管理器；
-  `execution` 依赖 `Broker`/`Store`/`MarketView`/`Notifier` 接口与配置提供函数。
-- `cmd/server` 作为组合根持有全部具体类型并完成装配，是正确的依赖方向。
-- 残留耦合：`api.Server` 对 `*config.Manager`、`market.BinanceFeed.SeedHistory`
-  对 `*market.Engine` 仍是具体类型（同属基础设施层，可接受）；后续若引入第二种
-  行情源，可把 SeedHistory 入参收敛为 `MarketSeeder` 接口。
+| 位置 | 负责的状态 | 失败处理 |
+| --- | --- | --- |
+| `data/state.json` | 持仓、账本、风控锁、待查意图 | 临时文件写入并同步后替换。不可读时保留原文件，阻止新增风险 |
+| `data/*.jsonl` | 订单、信号、平仓、审计与事件 | 追加成功后更新最近记录。启动流式重放四类历史，各保留 2,000 条。损坏行计数告警，读错误或单行超限会中止加载 |
+| `configs/strategies/*.json` | 版本化策略定义 | 创建时在锁内检查重名。坏文件不会被当成新定义覆盖，其他可读定义仍可被运行器加载 |
+| Redis、通知 | 可选快照分发与告警 | 独立任务，Redis 校验命令回复，通知使用有界队列。失败不改变交易账本 |
 
-## 并发与可靠性要点（静态审计结论）
+状态快照与 JSONL 分开写入，进程崩溃或磁盘故障可能造成流水缺口。成交事件仍反映已知交易事实。写入故障会阻止新增风险，退出仍需满足意图可持久化等条件。当前按单机单写者运行，`migrations/` 与 `deployments/` 提供数据库材料，生产入口用文件存储。
 
-- 引擎：所有共享状态在单一 RWMutex 下；快照计算全程持读锁（曾有锁外读竞态，已修）。
-- 账本：由 `Manager.mu` 守护，`openMu` 串行化开仓防绕过上限，平仓用原子认领防重复结算。
-- 行情源配置：`cfgMu` 读写锁；权重函数注入改原子值。
-- WS 双连接热备按连接身份判活（主动轮换关闭的旧连接迟到事件会被忽略）。
-- 本地复核方式：`go vet ./... && go test ./...`（本机无 CGO 工具链，未跑 -race 实测）。
+## 终端和接口
 
-## 已知取舍
+- [OpenAPI](../api/openapi.yaml) 覆盖实际注册的 HTTP 操作和 WebSocket 升级。测试 [TestOpenAPIRoutes](../internal/api/openapi_test.go) 双向核对方法与路径。接口鉴权见 [access.go](../internal/api/access.go)。
+- `GET /api/snapshot` 和 WebSocket 的 `snapshot.data` 共用 `status`、`symbols`、`positions`。采集开始和结束时复核配置版本与执行通道，切换期间丢弃该帧。正常每 500 毫秒推送一次。每个客户端有独立写协程及 64 帧队列，慢连接可能漏掉单条增量。
+- [ws.ts](../frontend/src/lib/ws.ts) 管理挂载、重连、补数与离线轮询。断开时每 2 秒轮询快照，每 10 秒补订单、信号、成交与审计记录，重连时立即补数。[store.ts](../frontend/src/lib/store.ts) 丢弃过期快照，按编号合并历史与增量。切换市场清空旧的选中项、价格轨迹和持仓。图表与回测查询按市场隔离，图表窗口按币种与周期隔离。
+- 手动下单必须提供 `universe`，指定平仓必须原样回传 `entryTs`，有 `entryClientId` 时一并回传。历史 K 线和回测可传 `universe`，与当前市场不符时返回 409。旧客户端需同步更新。
 
-- 持久化默认 JSONL 单机文件（接口已备好换 Postgres；schema 在 migrations/）。
-- Hub 广播逐连接串行写（慢客户端可拖至写入超时，规模小可接受）。
-- 内存窗口重启即丢，靠启动回填 65 分钟真实 K 线补齐。
-- 文件流水无自动轮转，长期运行需外部 logrotate/归档。
+## Qlib 数据助手
+
+[download.py](../binance_qlib/download.py) 负责选择数据范围，[maintain.py](../binance_qlib/maintain.py) 负责校验和调度。二者使用同一份 [DatasetPlan](../binance_qlib/planning.py) 描述区间、标的和有效期，由 [dataset_builder.py](../binance_qlib/dataset_builder.py) 转换数据。续传通过任务清单和逐交易对校验复用文件。[dataset_files.py](../binance_qlib/dataset_files.py) 统一写入互斥和增量发布，报告最后替换。异常时尝试逐文件回滚。强制终止进程会释放系统锁，但无法保证多文件发布的原子性。
+
+## 离线验证
+
+在仓库根目录使用已安装的依赖。前端单测使用能直接加载 TypeScript 的 Node.js，本轮使用 Node 24。证书测试需要本机 OpenSSL。
+
+```sh
+go vet ./...
+go test -count=1 -cover ./...
+go build ./...
+make test-frontend
+make test-qlib
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
+```
+
+Windows 的浏览器复核见[离线验收](RISK_REMODEL.md)。以上命令不启动正式交易服务。测试无法替代真实账户、交易所回报及跨主机恢复的验收。

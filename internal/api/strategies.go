@@ -2,10 +2,11 @@ package api
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -19,15 +20,15 @@ import (
 // 策略相关接口：策略定义 CRUD（文件存储）+ 校验 + 指标元数据 + 回测。
 // 定义的合法性唯一来源是 strategyx.Compile，handlers 只做协议适配。
 
-func (s *Server) stratStoreOr503(c echo.Context) (strategyx.StrategyStore, error) {
+func (s *Server) stratStoreOr503() (strategyx.StrategyStore, error) {
 	if s.stratStore == nil {
-		return nil, jsonErr(c, http.StatusServiceUnavailable, "策略存储未就绪")
+		return nil, echo.NewHTTPError(http.StatusServiceUnavailable, "策略存储未就绪")
 	}
 	return s.stratStore, nil
 }
 
 func (s *Server) handleListStrategies(c echo.Context) error {
-	st, err := s.stratStoreOr503(c)
+	st, err := s.stratStoreOr503()
 	if err != nil {
 		return err
 	}
@@ -42,7 +43,7 @@ func (s *Server) handleListStrategies(c echo.Context) error {
 }
 
 func (s *Server) handleGetStrategy(c echo.Context) error {
-	st, err := s.stratStoreOr503(c)
+	st, err := s.stratStoreOr503()
 	if err != nil {
 		return err
 	}
@@ -54,7 +55,7 @@ func (s *Server) handleGetStrategy(c echo.Context) error {
 }
 
 func (s *Server) handleCreateStrategy(c echo.Context) error {
-	st, err := s.stratStoreOr503(c)
+	st, err := s.stratStoreOr503()
 	if err != nil {
 		return err
 	}
@@ -65,10 +66,10 @@ func (s *Server) handleCreateStrategy(c echo.Context) error {
 	if def.ID == "" {
 		return jsonErr(c, http.StatusBadRequest, "id is required")
 	}
-	if _, err := st.Get(def.ID); err == nil {
-		return jsonErr(c, http.StatusConflict, "strategy id already exists")
-	}
-	if err := st.Save(&def); err != nil {
+	if err := st.Create(&def); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return jsonErr(c, http.StatusConflict, "strategy id already exists")
+		}
 		slog.Warn("strategy create failed", "id", def.ID, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
@@ -78,7 +79,7 @@ func (s *Server) handleCreateStrategy(c echo.Context) error {
 }
 
 func (s *Server) handleUpdateStrategy(c echo.Context) error {
-	st, err := s.stratStoreOr503(c)
+	st, err := s.stratStoreOr503()
 	if err != nil {
 		return err
 	}
@@ -97,7 +98,7 @@ func (s *Server) handleUpdateStrategy(c echo.Context) error {
 }
 
 func (s *Server) handleDeleteStrategy(c echo.Context) error {
-	st, err := s.stratStoreOr503(c)
+	st, err := s.stratStoreOr503()
 	if err != nil {
 		return err
 	}
@@ -111,7 +112,7 @@ func (s *Server) handleDeleteStrategy(c echo.Context) error {
 }
 
 func (s *Server) handleCloneStrategy(c echo.Context) error {
-	st, err := s.stratStoreOr503(c)
+	st, err := s.stratStoreOr503()
 	if err != nil {
 		return err
 	}
@@ -124,18 +125,10 @@ func (s *Server) handleCloneStrategy(c echo.Context) error {
 	if err != nil {
 		return jsonErr(c, http.StatusNotFound, err.Error())
 	}
-	var clone strategyx.Strategy
-	if raw, merr := json.Marshal(src); merr == nil {
-		_ = json.Unmarshal(raw, &clone)
-	} else {
-		clone = *src
-	}
+	clone := *src
 	clone.ID = body.ID
 	if clone.ID == "" {
 		clone.ID = src.ID + "-copy"
-	}
-	if _, err := st.Get(clone.ID); err == nil {
-		clone.ID = clone.ID + "-" + time.Now().Format("150405")
 	}
 	if body.Name != "" {
 		clone.Name = body.Name
@@ -143,7 +136,15 @@ func (s *Server) handleCloneStrategy(c echo.Context) error {
 		clone.Name = src.Name + " 副本"
 	}
 	clone.Enabled = false // 复制默认停用，避免误启用双跑
-	if err := st.Save(&clone); err != nil {
+	err = st.Create(&clone)
+	if errors.Is(err, os.ErrExist) && body.ID == "" {
+		clone.ID += "-" + time.Now().Format("150405")
+		err = st.Create(&clone)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return jsonErr(c, http.StatusConflict, "strategy id already exists")
+	}
+	if err != nil {
 		slog.Warn("strategy clone failed", "from", src.ID, "to", clone.ID, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
@@ -159,6 +160,9 @@ func (s *Server) handleValidateStrategy(c echo.Context) error {
 	if _, err := strategyx.Compile(&def); err != nil {
 		return c.JSON(http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 	}
+	if err := def.ValidateLiveTimeframe(); err != nil {
+		return c.JSON(http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+	}
 	return c.JSON(http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -169,12 +173,13 @@ func (s *Server) handleIndicators(c echo.Context) error {
 // ---- 回测 ----
 
 type backtestRequest struct {
+	Universe       string              `json:"universe,omitempty"`
 	StrategyID     string              `json:"strategyId"`
 	Strategy       *strategyx.Strategy `json:"strategy,omitempty"` // 内联定义（未保存也可回测，编辑器试跑走这里）
 	Symbol         string              `json:"symbol"`
 	Interval       string              `json:"interval,omitempty"`
-	StartTime      int64               `json:"startTime,omitempty"`      // 秒
-	EndTime        int64               `json:"endTime,omitempty"`        // 秒，0=最新
+	StartTime      int64               `json:"startTime,omitempty"` // 秒
+	EndTime        int64               `json:"endTime,omitempty"`   // 秒，0=最新
 	Capital        float64             `json:"capital,omitempty"`
 	FeeRate        float64             `json:"feeRate,omitempty"`
 	SlippageBps    float64             `json:"slippageBps,omitempty"`
@@ -187,16 +192,16 @@ const (
 )
 
 func (s *Server) handleBacktest(c echo.Context) error {
-	kf := s.currentKlines()
-	if kf == nil {
-		return jsonErr(c, http.StatusServiceUnavailable, "行情源未就绪")
-	}
 	var req backtestRequest
 	if err := c.Bind(&req); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
 	}
 	if req.Symbol == "" {
 		return jsonErr(c, http.StatusBadRequest, "symbol is required")
+	}
+	kf, err := s.marketKlines(req.Universe)
+	if err != nil {
+		return err
 	}
 	if req.StartTime > 0 && req.EndTime > 0 && req.StartTime >= req.EndTime {
 		return jsonErr(c, http.StatusBadRequest, "startTime must be before endTime")
@@ -205,7 +210,7 @@ func (s *Server) handleBacktest(c echo.Context) error {
 	if req.Strategy != nil {
 		def = req.Strategy
 	} else {
-		st, err := s.stratStoreOr503(c)
+		st, err := s.stratStoreOr503()
 		if err != nil {
 			return err
 		}

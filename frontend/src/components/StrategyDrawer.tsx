@@ -23,17 +23,16 @@ function parseList(s: string): string[] {
   return out;
 }
 
-function num(v: string): number {
-  const n = parseFloat(v);
-  return isNaN(n) ? 0 : n;
-}
-
-// 保存前校验：必填阈值必须为正、计数为整数下限、区间下限<上限；空输入在草稿中为 0，会在此被拦下而非静默保存。
+// 空白与明确输入的 0 分开处理，避免清空字段时意外关闭保护。
 function validateConfig(d: AppConfig): string[] {
   const errs: string[] = [];
   const r = d.risk;
   const m = d.market;
   const sc = d.scanner;
+  if ([r, m, sc, d.execution].some((group) => group &&
+      Object.values(group).some((v) => typeof v === "number" && !Number.isFinite(v)))) {
+    return ["请填写所有数值。要关闭某项限制，请明确输入 0。"];
+  }
   if (!(r.maxOrderUsdt > 0)) errs.push("单笔下单金额必须 > 0（清空输入视为未填）");
   if (!(r.maxOpenPositions >= 1)) errs.push("最大同时持仓必须 ≥ 1");
   if (!(r.dailyLossLimitUsdt >= 0)) errs.push("当日亏损熔断不能为负");
@@ -114,9 +113,9 @@ export default function StrategyDrawer({
   if (!open) return null;
   const d = draft;
   // 扫描器窗口文本解析与校验（秒，10~86400，上限 12 个；后端归一化升序去重）。
-  const parsedWindows = winText.split(/[\s,，;|]+/).filter(Boolean).map((x) => parseInt(x, 10));
+  const parsedWindows = winText.split(/[\s,，;|]+/).filter(Boolean).map(Number);
   const winErr =
-    parsedWindows.length === 0 || parsedWindows.some((x) => !isFinite(x))
+    parsedWindows.length === 0 || parsedWindows.some((x) => !Number.isInteger(x))
       ? "涨跌幅窗口不能为空且必须为整数秒"
       : parsedWindows.some((x) => x < 10 || x > 86400)
         ? "涨跌幅窗口每项须在 10~86400 秒之间（最长 24h）"
@@ -140,24 +139,8 @@ export default function StrategyDrawer({
     setDraft((cur) => (cur ? { ...cur, execution: { ...cur.execution, ...patch } } : cur));
   const setM = (patch: Partial<AppConfig["market"]>) =>
     setDraft((cur) => (cur ? { ...cur, market: { ...cur.market, ...patch } } : cur));
-  const setScanner = (patch: Partial<NonNullable<AppConfig["scanner"]>>) =>
-    setDraft((cur) =>
-      cur
-        ? {
-            ...cur,
-            scanner: {
-              changeWindowsSec: cur.scanner?.changeWindowsSec ?? [60, 300, 900],
-              volatilityWindowSec: cur.scanner?.volatilityWindowSec ?? 900,
-              volumeSurgeWindowMin: cur.scanner?.volumeSurgeWindowMin ?? 60,
-              alertChange1mPct: cur.scanner?.alertChange1mPct ?? 3,
-              alertDrop5mPct: cur.scanner?.alertDrop5mPct ?? 4,
-              alertVolumeRatio: cur.scanner?.alertVolumeRatio ?? 5,
-              alertSpreadPct: cur.scanner?.alertSpreadPct ?? 1.5,
-              ...patch,
-            },
-          }
-        : cur
-    );
+  const setScanner = (patch: Partial<AppConfig["scanner"]>) =>
+    setDraft((cur) => (cur ? { ...cur, scanner: { ...cur.scanner, ...patch } } : cur));
 
   const activeCat = CATS.find((c) => c.key === cat) ?? CATS[0];
 
@@ -334,13 +317,9 @@ export default function StrategyDrawer({
                       ...d,
                       market: { ...d.market, excludeSymbols: parseList(exText), includeSymbols: parseList(inText) },
                       scanner: {
+                        ...d.scanner,
                         changeWindowsSec: parsedWindows,
-                        volatilityWindowSec: d.scanner?.volatilityWindowSec ?? 900,
-                        volumeSurgeWindowMin: d.scanner?.volumeSurgeWindowMin ?? 60,
-                        alertChange1mPct: d.scanner?.alertChange1mPct ?? 3,
-                        alertDrop5mPct: d.scanner?.alertDrop5mPct ?? 4,
-                        alertVolumeRatio: d.scanner?.alertVolumeRatio ?? 5,
-                        alertSpreadPct: d.scanner?.alertSpreadPct ?? 1.5,
+                        showChange24h: parsedWindows.includes(86400),
                       },
                     });
                   }}
@@ -423,8 +402,9 @@ function NumRow({
         type="number"
         step={step ?? "any"}
         className="w-[128px] shrink-0 text-right text-xs tabular-nums"
-        value={String(value)}
-        onChange={(e) => onChange(num(e.target.value))}
+        aria-label={label}
+        value={Number.isFinite(value) ? String(value) : ""}
+        onChange={(e) => onChange(e.target.valueAsNumber)}
       />
     </div>
   );

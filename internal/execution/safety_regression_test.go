@@ -155,7 +155,15 @@ func (r *safetyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method == http.MethodPost {
 		r.posts++
 	}
-	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(r.body)), Header: make(http.Header), Request: req}, nil
+	body := r.body
+	id := req.FormValue("newClientOrderId")
+	if id == "" {
+		id = req.FormValue("origClientOrderId")
+	}
+	if id != "" {
+		body = strings.Replace(body, `{"symbol":`, `{"clientOrderId":"`+id+`","side":"BUY","symbol":`, 1)
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
 }
 
 func safetyResponse(m *Manager, universe, body string) *safetyTransport {

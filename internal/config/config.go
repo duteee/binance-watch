@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -120,8 +121,8 @@ type MarketConfig struct {
 	MinQuoteVolume24h  float64  `json:"minQuoteVolume24h"`
 	MaxSymbols         int      `json:"maxSymbols"`
 	ExcludeStable      bool     `json:"excludeStable"`
-	ExcludeSymbols     []string `json:"excludeSymbols,omitempty"` // 黑名单：币种代码或完整交易对，优先级最高
-	IncludeSymbols     []string `json:"includeSymbols,omitempty"` // 白名单：非空时只监控名单内币种（绕过成交额粗筛与截断）
+	ExcludeSymbols     []string `json:"excludeSymbols"` // 黑名单：币种代码或完整交易对，优先级最高
+	IncludeSymbols     []string `json:"includeSymbols"` // 白名单：非空时只监控名单内币种（绕过成交额粗筛与截断）
 	RefreshIntervalSec int      `json:"refreshIntervalSec"`
 	WsCompression      bool     `json:"wsCompression"` // WS 协议层 permessage-deflate 压缩协商（默认开，省流量；服务端不接受时自动回退明文）
 }
@@ -137,14 +138,14 @@ type StrategyConfig struct {
 }
 
 type RiskConfig struct {
-	MaxGrossPct        float64 `json:"maxGrossPct,omitempty"`
-	MaxDrawdownPct     float64 `json:"maxDrawdownPct,omitempty"`
+	MaxGrossPct        float64 `json:"maxGrossPct"`
+	MaxDrawdownPct     float64 `json:"maxDrawdownPct"`
 	CapitalUSDT        float64 `json:"capitalUsdt"`
 	MaxOrderUSDT       float64 `json:"maxOrderUsdt"`
 	MaxOpenPositions   int     `json:"maxOpenPositions"`
 	DailyLossLimitUSDT float64 `json:"dailyLossLimitUsdt"`
-	DailyLossLimitPct  float64 `json:"dailyLossLimitPct,omitempty"` // 日内最大回撤比例%（0 = 关闭）
-	MaxSpreadPct       float64 `json:"maxSpreadPct,omitempty"`      // 异常插针/盘口价差保护上限%（0 = 关闭）
+	DailyLossLimitPct  float64 `json:"dailyLossLimitPct"` // 日内最大回撤比例%（0 = 关闭）
+	MaxSpreadPct       float64 `json:"maxSpreadPct"`      // 异常插针/盘口价差保护上限%（0 = 关闭）
 	TakeProfitPct      float64 `json:"takeProfitPct"`
 	StopLossPct        float64 `json:"stopLossPct"`
 	TrailingStopPct    float64 `json:"trailingStopPct"`
@@ -153,7 +154,7 @@ type RiskConfig struct {
 type ExecutionConfig struct {
 	Mode           string `json:"mode"`
 	OrderType      string `json:"orderType"`
-	MaxSlippageBps int    `json:"maxSlippageBps,omitempty"` // LIMIT_IOC 模式下允许的最大滑点基点（100 bps = 1%）
+	MaxSlippageBps int    `json:"maxSlippageBps"` // LIMIT_IOC 模式下允许的最大滑点基点（100 bps = 1%）
 }
 
 type BinanceConfig struct {
@@ -171,10 +172,12 @@ type NotifyConfig struct {
 
 // Manager 持有可热更新的配置，前端修改后无需重启。
 type Manager struct {
-	mu      sync.RWMutex
-	cfg     Config
-	version int
-	path    string
+	mu                      sync.RWMutex
+	cfg                     Config
+	file                    Config // 不含环境变量和运行时派生字段
+	version                 int
+	path                    string
+	apiOverride, wsOverride string // 启动时固定，不随热更新落盘
 }
 
 func Default() Config {
@@ -232,13 +235,17 @@ func Load(path string) (*Manager, error) {
 			return nil, err
 		}
 	}
-	applyEnv(&cfg)
-	if _, err := cfg.MarketProxy(); err != nil {
-		return nil, err
-	}
 	cfg.Market.Feed = "binance" // 行情恒为真实币安，旧配置里的 feed 值统一归一
 	cfg.Scanner = NormalizeScanner(cfg.Scanner)
-	return &Manager{cfg: cfg, path: path}, nil
+	cfg.FeedMode, cfg.UniverseType = "", ""
+	m := &Manager{file: cfg, path: path, apiOverride: os.Getenv("BT_API_BASE"), wsOverride: os.Getenv("BT_WS_BASE")}
+	applyEnv(&cfg)
+	m.setRuntimeEndpoints(&cfg)
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	m.cfg = cfg
+	return m, nil
 }
 
 func applyEnv(c *Config) {
@@ -256,18 +263,14 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("BT_WEBHOOK_URL"); v != "" {
 		c.Notify.WebhookURL = v
 	}
-	if v := os.Getenv("BT_API_BASE"); v != "" {
-		c.Binance.APIBase = v
-	}
-	if v := os.Getenv("BT_WS_BASE"); v != "" {
-		c.Binance.WSBase = v
-	}
-	if os.Getenv("BT_API_BASE") == "" {
-		if ab, wb := UniverseBases(c.Market.Universe); ab != "" {
-			c.Binance.APIBase = ab
-			c.Binance.WSBase = wb
-		}
-	}
+}
+
+// Runtime REST and WS overrides are independent. Switching a market changes
+// only the default endpoint of each transport without an explicit override.
+func (m *Manager) setRuntimeEndpoints(c *Config) {
+	api, ws := UniverseBases(c.Market.Universe)
+	c.Binance.APIBase = cmp.Or(m.apiOverride, api)
+	c.Binance.WSBase = cmp.Or(m.wsOverride, ws)
 }
 
 // Get 返回配置副本；切片字段单独克隆，避免调用方拿到与内部共享底层数组后
@@ -275,7 +278,10 @@ func applyEnv(c *Config) {
 func (m *Manager) Get() Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	c := m.cfg
+	return m.cfg.clone()
+}
+
+func (c Config) clone() Config {
 	c.Market.ExcludeSymbols = slices.Clone(c.Market.ExcludeSymbols)
 	c.Market.IncludeSymbols = slices.Clone(c.Market.IncludeSymbols)
 	c.Scanner.ChangeWindowsSec = slices.Clone(c.Scanner.ChangeWindowsSec)
@@ -283,12 +289,24 @@ func (m *Manager) Get() Config {
 }
 func (m *Manager) Version() int { m.mu.RLock(); defer m.mu.RUnlock(); return m.version }
 
-// persistLocked 把当前配置整文件回写（须持写锁调用；Update/SetUniverseRuntime 共用，原两处重复）。
-func (m *Manager) persistLocked() error {
+// commitLocked 先校验生效配置，文件替换成功后才发布配置与版本。
+func (m *Manager) commitLocked(next, file Config) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if err := m.persistLocked(file); err != nil {
+		return err
+	}
+	m.cfg, m.file = next, file
+	m.version++
+	return nil
+}
+
+func (m *Manager) persistLocked(file Config) error {
 	if m.path == "" {
 		return nil
 	}
-	b, err := json.MarshalIndent(m.cfg, "", "  ")
+	b, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -299,6 +317,15 @@ func (m *Manager) persistLocked() error {
 	return os.Rename(tmp, m.path)
 }
 
+func (m *MarketConfig) applyFilters(patch MarketConfig) {
+	m.MaxQuoteVolume24h = patch.MaxQuoteVolume24h
+	m.MinQuoteVolume24h = patch.MinQuoteVolume24h
+	m.MaxSymbols = patch.MaxSymbols
+	m.ExcludeStable = patch.ExcludeStable
+	m.ExcludeSymbols = slices.Clone(patch.ExcludeSymbols)
+	m.IncludeSymbols = slices.Clone(patch.IncludeSymbols)
+}
+
 // Update 合并可热更新字段（风控/池过滤/扫描器/执行模式）；服务器地址与 Binance 段
 // （基址/密钥环境变量名/实盘开关）保持现行值，禁止经 HTTP 修改。校验通过后回写配置文件并递增版本号。
 func (m *Manager) Update(patch Config) (Config, error) {
@@ -306,25 +333,18 @@ func (m *Manager) Update(patch Config) (Config, error) {
 	defer m.mu.Unlock()
 	next := m.cfg
 	next.Risk = patch.Risk
-	next.Market.MaxQuoteVolume24h = patch.Market.MaxQuoteVolume24h
-	next.Market.MinQuoteVolume24h = patch.Market.MinQuoteVolume24h
-	next.Market.MaxSymbols = patch.Market.MaxSymbols
-	next.Market.ExcludeStable = patch.Market.ExcludeStable
-	next.Market.ExcludeSymbols = patch.Market.ExcludeSymbols
-	next.Market.IncludeSymbols = patch.Market.IncludeSymbols
+	next.Market.applyFilters(patch.Market)
 	next.Scanner = NormalizeScanner(patch.Scanner)
 	next.Execution = patch.Execution
-	if err := next.Validate(); err != nil {
-		return m.cfg, err
+	// 热更新表单会回显生效的 mode。只有显式切换模式时才改写文件中的值。
+	file := m.file
+	file.Risk, file.Scanner, file.Execution = next.Risk, next.Scanner, next.Execution
+	if next.Execution.Mode == m.cfg.Execution.Mode {
+		file.Execution.Mode = m.file.Execution.Mode
 	}
-	prev := m.cfg
-	m.cfg = next
-	if err := m.persistLocked(); err != nil {
-		m.cfg = prev
-		return prev, err
-	}
-	m.version++
-	return m.cfg, nil
+	file.Market.applyFilters(next.Market)
+	err := m.commitLocked(next, file)
+	return m.cfg.clone(), err
 }
 
 func (m *Manager) SetRuntime(feedMode string) {
@@ -334,7 +354,6 @@ func (m *Manager) SetRuntime(feedMode string) {
 	m.cfg.UniverseType = m.cfg.Market.Universe
 }
 
-// Validate 只做防呆下限校验（金额/数量为正、区间不倒挂）；0 表示关闭的阈值由各消费点按 >0 语义解释。
 // ValidUniverse 支持的市场类型：spot 现货、futures U 本位合约、coinm 币本位合约、options 期权、margin 杠杆现货。
 func ValidUniverse(u string) bool {
 	switch u {
@@ -367,20 +386,14 @@ func (m *Manager) SetUniverseRuntime(u string) error {
 	if !ValidUniverse(u) {
 		return fmt.Errorf("unsupported universe %q", u)
 	}
-	apiBase, wsBase := UniverseBases(u)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prev := m.cfg
-	m.cfg.Market.Universe = u
-	m.cfg.Binance.APIBase = apiBase
-	m.cfg.Binance.WSBase = wsBase
-	m.cfg.UniverseType = u
-	if err := m.persistLocked(); err != nil {
-		m.cfg = prev
-		return err
-	}
-	m.version++
-	return nil
+	next, file := m.cfg, m.file
+	file.Market.Universe = u
+	file.Binance.APIBase, file.Binance.WSBase = UniverseBases(u)
+	next.Market.Universe, next.UniverseType = u, u
+	m.setRuntimeEndpoints(&next)
+	return m.commitLocked(next, file)
 }
 
 func (c Config) Validate() error {
@@ -411,27 +424,18 @@ func (c Config) Validate() error {
 	if c.Scanner.AlertChange1mPct < 0 || c.Scanner.AlertDrop5mPct < 0 || c.Scanner.AlertVolumeRatio < 0 || c.Scanner.AlertSpreadPct < 0 {
 		return fmt.Errorf("scanner alert thresholds must be >= 0")
 	}
-	switch c.Execution.Mode {
-	case "", "live", "off":
-	default:
-		return fmt.Errorf("unsupported execution.mode %q (live|off)", c.Execution.Mode)
-	}
-	if c.Execution.OrderType != "" && c.Execution.OrderType != "MARKET" && c.Execution.OrderType != "LIMIT_IOC" {
-		return fmt.Errorf("unsupported execution.orderType %q (MARKET|LIMIT_IOC)", c.Execution.OrderType)
-	}
-	if c.Execution.OrderType == "LIMIT_IOC" && c.Execution.MaxSlippageBps <= 0 {
-		return fmt.Errorf("LIMIT_IOC 必须指定正的滑点基点")
-	}
-	if c.Execution.MaxSlippageBps < 0 || c.Execution.MaxSlippageBps > 1000 {
-		return fmt.Errorf("execution.maxSlippageBps must be in [0,1000]")
+	if err := c.Execution.Validate(); err != nil {
+		return err
 	}
 	if !ValidUniverse(c.Market.Universe) {
 		return fmt.Errorf("unsupported universe %q", c.Market.Universe)
 	}
+	if c.Market.MaxQuoteVolume24h < 0 || c.Market.MinQuoteVolume24h < 0 || c.Market.MaxSymbols < 0 {
+		return fmt.Errorf("行情池成交额与数量限制不能为负数")
+	}
 	if c.Market.MaxQuoteVolume24h > 0 && c.Market.MinQuoteVolume24h > c.Market.MaxQuoteVolume24h {
 		return fmt.Errorf("minQuoteVolume24h must be <= maxQuoteVolume24h")
 	}
-	// 扫描器窗口域校验（归一化后恒满足；直接构造 Config 校验时拦截越界请求）。
 	if len(c.Scanner.ChangeWindowsSec) > 12 {
 		return fmt.Errorf("scanner.changeWindowsSec at most 12 windows")
 	}
@@ -446,6 +450,24 @@ func (c Config) Validate() error {
 	return nil
 }
 
+func (e ExecutionConfig) Validate() error {
+	switch e.Mode {
+	case "", "live", "off":
+	default:
+		return fmt.Errorf("unsupported execution.mode %q (live|off)", e.Mode)
+	}
+	if e.OrderType != "" && e.OrderType != "MARKET" && e.OrderType != "LIMIT_IOC" {
+		return fmt.Errorf("unsupported execution.orderType %q (MARKET|LIMIT_IOC)", e.OrderType)
+	}
+	if e.OrderType == "LIMIT_IOC" && e.MaxSlippageBps <= 0 {
+		return fmt.Errorf("LIMIT_IOC 必须指定正的滑点基点")
+	}
+	if e.MaxSlippageBps < 0 || e.MaxSlippageBps > 1000 {
+		return fmt.Errorf("execution.maxSlippageBps must be in [0,1000]")
+	}
+	return nil
+}
+
 func (s StrategyConfig) Cooldown() time.Duration { return time.Duration(s.CooldownMin) * time.Minute }
 
 // NewOffline avoids production configuration files and environment overrides.
@@ -455,5 +477,5 @@ func NewOffline() *Manager {
 	c.Market.Universe = "futures"
 	c.Execution.Mode = "off"
 	c.Binance.LiveTrading = false
-	return &Manager{cfg: c}
+	return &Manager{cfg: c, file: c}
 }

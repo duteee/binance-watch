@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
-import { fmtPriceTick, fmtSymbol } from "../lib/api";
+import { fmtPriceTick, fmtSymbol } from "../lib/format";
 import { useStore } from "../lib/store";
 import { useLayoutStore } from "../lib/layoutStore";
 import { Input } from "./ui/input";

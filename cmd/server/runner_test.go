@@ -57,9 +57,9 @@ func setupTestRunner(t *testing.T, br execution.Broker) (*liveRunner, *market.En
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := cfgMgr.Get()
-	cfg.Market.Universe = "futures"
-	_, _ = cfgMgr.Update(cfg)
+	if err := cfgMgr.SetUniverseRuntime("futures"); err != nil {
+		t.Fatal(err)
+	}
 
 	st, err := store.NewFileStore(filepath.Join(dir, "data"))
 	if err != nil {
@@ -200,9 +200,9 @@ func TestLiveRunnerScaleOutFailureRollsBackDone(t *testing.T) {
 	sess.state.ConfirmEntry(strategyx.SideLong, "rule-1", 0, time.Now().Unix(), 100)
 	sess.state.Position.ScaleOutDone[0] = true
 
-	runner.executeScaleOut(context.Background(), sess, def, strategyx.Event{
+	runner.executeScaleOuts(context.Background(), sess, def, sess.entryID, []strategyx.Event{{
 		Kind: "scaleOut", AtPct: 5, Fraction: 0.5, ScaleOutIdx: 0,
-	}, nil)
+	}}, nil)
 	sess.mu.Lock()
 	done := sess.state.Position.ScaleOutDone[0]
 	sess.mu.Unlock()
@@ -238,6 +238,18 @@ func TestFrozenExitSurvivesStrategyRemoval(t *testing.T) {
 	sess := r.sessions["frozen|BTCUSDT"]
 	if sess == nil || !sess.exitOnly || sess.state.Position == nil || sess.def.Version != def.Version {
 		t.Fatal("orphaned strategy position")
+	}
+	replacement := *def
+	replacement.Position.ReverseOnOpposite = !def.Position.ReverseOnOpposite
+	if err := defs.Save(&replacement); err != nil {
+		t.Fatal(err)
+	}
+	r.reload()
+	if s := r.sessions["frozen|BTCUSDT"]; replacement.Version != def.Version || !s.exitOnly || s.def.Position.ReverseOnOpposite != def.Position.ReverseOnOpposite {
+		t.Fatal("a replacement with the same version inherited the right to reverse")
+	}
+	if err := defs.Delete(def.ID); err != nil {
+		t.Fatal(err)
 	}
 	if _, _, err := mgr.ClosePosition(context.Background(), "BTCUSDT", "test"); err != nil {
 		t.Fatal(err)

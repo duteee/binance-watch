@@ -34,15 +34,11 @@ type TradeManager interface {
 	WithRoutingChange(func() (execution.Broker, error)) error
 	Positions() []model.Position
 	HasPositionMap() map[string]bool
-	DailyPnL() float64
 	Cash() float64
-	Equity() float64
-	Halted() bool
 	SetHalted(halted bool, reason string)
-	ClosePosition(ctx context.Context, symbol, reason string) (*model.Order, float64, error)
-	ClosePositionFraction(ctx context.Context, symbol, reason string, fraction float64) (*model.Order, float64, error)
+	ExitPosition(ctx context.Context, exit execution.ExitRequest) (*model.Order, float64, error)
 	CloseAll(ctx context.Context, reason string) int
-	OpenManual(ctx context.Context, symbol, side string, usdt float64) (*model.Order, error)
+	OpenManual(ctx context.Context, universe, symbol, side string, usdt float64) (*model.Order, error)
 }
 
 // KlinesFetcher 按需 K 线拉取接口（走势图数据源；权重受行情层统一追踪）。
@@ -52,7 +48,10 @@ type KlinesFetcher interface {
 }
 
 // Server REST + WS 门面（Echo）。仅做协议适配与路由编排，状态组装在 status.go。
-type brokerBox struct{ broker execution.Broker }
+type brokerBox struct {
+	broker execution.Broker
+	bal    *balanceCache
+}
 type Server struct {
 	pair        *hedge.Service
 	pairAccount *account.Monitor
@@ -64,8 +63,7 @@ type Server struct {
 	hub         *Hub
 	klinesVal   atomic.Value            // klinesBox，按需 K 线拉取（组合根注入当前行情源，原子替换防并发数据竞争）
 	stratStore  strategyx.StrategyStore // 策略定义存储（组合根注入；nil 时策略接口 503）
-	bal         *balanceCache
-	brokerVal   atomic.Value // execution.Broker，SetBroker 运行时可换（市场切换）
+	brokerVal   atomic.Value            // execution.Broker，SetBroker 运行时可换（市场切换）
 	e           *echo.Echo
 	feedMode    atomic.Value // string: binance (real market feed)
 	feedStatus  atomic.Value // connected | connecting | reconnecting
@@ -75,7 +73,7 @@ type Server struct {
 	weightLimit atomic.Value // func() int
 
 	// OnUniverseRefresh 配置变更后由组合根注入：按新过滤阈值重建监控池。
-	OnUniverseRefresh func(ctx context.Context)
+	OnUniverseRefresh func()
 
 	// OnUniverseSwitch 市场切换回调（组合根负责停旧流、重建通道与发现）。
 	OnUniverseSwitch func(universe string) error
@@ -88,8 +86,8 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Manager, eng MarketReader, mgr TradeManager, st store.Store, hub *Hub, broker execution.Broker) *Server {
-	s := &Server{cfg: cfg, engine: eng, mgr: mgr, store: st, hub: hub, bal: &balanceCache{}}
-	s.brokerVal.Store(brokerBox{broker})
+	s := &Server{cfg: cfg, engine: eng, mgr: mgr, store: st, hub: hub}
+	s.SetBroker(broker)
 	s.feedMode.Store("binance")
 	s.feedStatus.Store("connecting")
 	DefaultLogHub().Subscribe(s.hub.broadcastLogEntry)
@@ -114,6 +112,20 @@ func (s *Server) currentKlines() KlinesFetcher {
 	return nil
 }
 
+// Capture the requested market and its fetcher together, releasing the
+// routing lock before any network IO or pagination.
+func (s *Server) marketKlines(universe string) (KlinesFetcher, error) {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	if universe != "" && universe != s.cfg.Get().Market.Universe {
+		return nil, echo.NewHTTPError(http.StatusConflict, "行情市场已切换")
+	}
+	if f := s.currentKlines(); f != nil {
+		return f, nil
+	}
+	return nil, echo.NewHTTPError(http.StatusServiceUnavailable, "行情源未就绪")
+}
+
 // SetStrategyStore 注入策略存储（组合根在装配时调用）。
 func (s *Server) SetStrategyStore(st strategyx.StrategyStore) { s.stratStore = st }
 
@@ -131,9 +143,6 @@ func (s *Server) currentActiveTargets() []model.ActiveTarget {
 	return []model.ActiveTarget{}
 }
 
-// Echo 返回已装配路由与中间件的 Echo 实例（组合根负责 Start/Shutdown）。
-//（系统日志 WS 订阅在 NewServer 内完成，见 logcapture.go）
-
 // CurrentBroker 返回当前执行通道（市场切换后为新通道）。
 func (s *Server) CurrentBroker() execution.Broker {
 	if v := s.brokerVal.Load(); v != nil {
@@ -143,7 +152,9 @@ func (s *Server) CurrentBroker() execution.Broker {
 }
 
 // SetBroker 运行时替换执行通道（与市场切换同步调用）。
-func (s *Server) SetBroker(b execution.Broker) { s.brokerVal.Store(brokerBox{b}); s.bal.reset() }
+func (s *Server) SetBroker(b execution.Broker) {
+	s.brokerVal.Store(brokerBox{broker: b, bal: &balanceCache{}})
+}
 
 func (s *Server) Hub() *Hub { return s.hub }
 
@@ -162,7 +173,7 @@ func (s *Server) SetWeightFuncs(used, limit func() int) {
 	}
 }
 
-// buildEcho 路由与中间件装配唯一入口：Recover + CORS 后注册全部 REST/WS 路由。
+// buildEcho 路由与中间件装配唯一入口：Recover + 同源检查 后注册全部 REST/WS 路由。
 func (s *Server) buildEcho() *echo.Echo {
 	e := echo.New()
 	e.HideBanner = true
@@ -172,6 +183,7 @@ func (s *Server) buildEcho() *echo.Echo {
 	e.GET("/api/risk", func(c echo.Context) error { return c.JSON(http.StatusOK, s.mgr.RiskSnapshot()) })
 	e.GET("/api/health", s.handleHealth)
 	e.GET("/api/status", s.handleStatus)
+	e.GET("/api/snapshot", s.handleSnapshot)
 	e.GET("/api/symbols", s.handleSymbols)
 	e.GET("/api/symbols/:symbol/candles", s.handleCandles)
 	e.GET("/api/config", s.handleGetConfig)
@@ -211,14 +223,12 @@ func (s *Server) StartSnapshotLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			cfg := s.cfg.Get()
 			ctx2, cancel := context.WithTimeout(ctx, 2*time.Second)
-			st := s.Status(ctx2)
+			frame, ok := s.terminalSnapshot(ctx2)
 			cancel()
-			s.hub.BroadcastEvent("snapshot", map[string]any{
-				"symbols": s.engine.Snapshots(time.Now(), cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.mgr.HasPositionMap()),
-				"status":  st,
-			})
+			if ok {
+				s.hub.BroadcastEvent("snapshot", frame)
+			}
 		}
 	}
 }

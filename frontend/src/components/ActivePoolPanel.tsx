@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Flame, Radar } from "lucide-react";
-import { api, fmtPct, fmtPriceTick, fmtSymbol, fmtTime } from "../lib/api";
+import { api } from "../lib/api";
+import { fmtPct, fmtPriceTick, fmtSymbol, fmtTime } from "../lib/format";
 import { useStore } from "../lib/store";
 import { Badge } from "./ui/badge";
 import { cn } from "../lib/utils";

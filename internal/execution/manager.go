@@ -18,7 +18,6 @@ import (
 type MarketView interface {
 	Price(symbol string) (float64, bool)
 	BidAsk(symbol string) (bid, ask float64)
-	Metas() []model.SymbolMeta
 	Meta(symbol string) (model.SymbolMeta, bool)
 }
 
@@ -207,6 +206,18 @@ func (m *Manager) meta(symbol string) (model.SymbolMeta, bool) {
 	return m.mkt.Meta(symbol)
 }
 
+// RecordSignal keeps failed writes out of the entry path. Exits remain available.
+func (m *Manager) RecordSignal(sig model.Signal) error {
+	if m.st == nil {
+		return nil
+	}
+	if err := m.st.AppendSignal(sig); err != nil {
+		m.storageFailure("策略信号", err)
+		return err
+	}
+	return nil
+}
+
 // RecordAudit 记录一条全链路决策留痕事件并广播给前端（供 runner 与 Manager 共用统一序号）。
 func (m *Manager) RecordAudit(ev model.AuditEvent) {
 	ev.ID = m.auditSeq.Add(1)
@@ -374,6 +385,9 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 	}
 	isShort := sig.Side == "SHORT"
 	meta, hasMeta := m.meta(sig.Symbol)
+	if meta.ExitOnly {
+		return nil, fmt.Errorf("标的仅允许退出")
+	}
 	bid, ask := m.mkt.BidAsk(sig.Symbol)
 	var available, bookQty float64
 	if sig.Side != "LONG" && sig.Side != "SHORT" {
@@ -386,7 +400,7 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 		if m.Halted() {
 			return nil, fmt.Errorf("账户当前禁止新增风险")
 		}
-		if !hasMeta || meta.Status != "TRADING" || !positive(meta.StepSize) || !positive(meta.TickSize) {
+		if !hasMeta || !tradable(meta) {
 			return nil, fmt.Errorf("交易规则缺失或不可交易")
 		}
 		var err error
@@ -423,38 +437,10 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 		}
 	}
 
-	m.mu.Lock()
-	m.rollDayLocked()
-	_, hasSym := m.positions[sig.Symbol]
-	openCount := len(m.positions)
-	halted := m.blockedLocked()
-	cash := m.ledger.Cash()
-	if available > 0 {
-		cash = min(available, cash)
-	}
-	equity := m.equityLocked()
-	dayStart := m.dayStart
-	dailyPnL := equity - dayStart
-	m.mu.Unlock()
-
-	rc := RiskContext{
-		Cfg:           cfg,
-		Sig:           sig,
-		BrokerMode:    m.broker.Mode(),
-		Halted:        halted,
-		OpenPositions: openCount,
-		HasSymbol:     hasSym,
-		Bid:           bid,
-		Ask:           ask,
-		RefPrice:      ref,
-		Meta:          meta,
-		HasMeta:       hasMeta,
-		Cash:          cash,
-		Equity:        equity,
-		DailyPnL:      dailyPnL, DayStart: dayStart,
-		RequestedUSDT: usdtOverride,
-	}
-	if err := m.risk.Evaluate(&rc); err != nil {
+	in, err := m.reserveEntry(RiskContext{
+		Sig: sig, Bid: bid, Ask: ask, RefPrice: ref, RequestedUSDT: usdtOverride,
+	}, available, bookQty)
+	if err != nil {
 		m.RecordAudit(model.AuditEvent{
 			Kind:       "ENTRY_REJECTED",
 			Symbol:     sig.Symbol,
@@ -469,12 +455,57 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 		return nil, err
 	}
 
-	if bookQty > 0 && rc.ResolvedQty > bookQty {
-		return nil, fmt.Errorf("买卖一可成交数量不足")
-	}
-	in := model.OrderIntent{Symbol: sig.Symbol, Kind: "OPEN", Qty: rc.ResolvedQty, RefPrice: ref, TickSize: meta.TickSize, Signal: sig, Side: orderSideForOpen(sig.Side), Reason: string(sig.Type)}
-	order, _, err := m.execute(ctx, in, nil)
+	defer m.finishFlight(sig.Symbol)
+	order, _, err := m.submitReserved(ctx, in, nil)
 	return order, err
+}
+
+// Quotes and balances may take seconds. Size from the current limits and
+// symbol rules only after that I/O, alongside the durable reservation.
+func (m *Manager) reserveEntry(rc RiskContext, available, bookQty float64) (model.OrderIntent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rollDayLocked()
+	sig := rc.Sig
+	rc.Cfg = m.cfg()
+	rc.Meta, rc.HasMeta = m.meta(sig.Symbol)
+	if rc.Meta.ExitOnly || (!rc.HasMeta && rc.Cfg.Binance.LiveTrading) || (sig.Universe != "" && sig.Universe != rc.Cfg.Market.Universe) {
+		return model.OrderIntent{}, fmt.Errorf("标的已移出可开仓范围")
+	}
+	if b, ok := m.broker.(*BinanceBroker); ok && b.cfg.Binance.LiveTrading && !tradable(rc.Meta) {
+		return model.OrderIntent{}, fmt.Errorf("交易规则缺失或不可交易")
+	}
+	m.checkLimitsLocked(rc.Cfg)
+	rc.BrokerMode = m.broker.Mode()
+	rc.Halted = m.blockedLocked() || m.closing[sig.Symbol]
+	rc.OpenPositions = len(m.positions)
+	_, rc.HasSymbol = m.positions[sig.Symbol]
+	rc.Cash = m.ledger.Cash()
+	if available > 0 {
+		rc.Cash = min(available, rc.Cash)
+	}
+	rc.Equity = m.equityLocked()
+	rc.DayStart = m.dayStart
+	rc.DailyPnL = rc.Equity - rc.DayStart
+	if err := m.risk.Evaluate(&rc); err != nil {
+		return model.OrderIntent{}, err
+	}
+	if bookQty > 0 && rc.ResolvedQty > bookQty {
+		return model.OrderIntent{}, fmt.Errorf("买卖一可成交数量不足")
+	}
+	if err := m.grossLimitLocked(rc.Cfg, rc.ResolvedNotional); err != nil {
+		return model.OrderIntent{}, err
+	}
+	in := model.OrderIntent{Symbol: sig.Symbol, Kind: "OPEN", Qty: rc.ResolvedQty, RefPrice: rc.RefPrice, TickSize: rc.Meta.TickSize, Signal: sig, Side: orderSideForOpen(sig.Side), Reason: string(sig.Type)}
+	if err := m.reserveLocked(&in, rc.Cfg); err != nil {
+		return model.OrderIntent{}, err
+	}
+	m.closing[sig.Symbol] = true
+	return in, nil
+}
+
+func tradable(meta model.SymbolMeta) bool {
+	return meta.Status == "TRADING" && positive(meta.StepSize) && positive(meta.TickSize)
 }
 
 func (m *Manager) recordOrder(o model.Order) model.Order {
@@ -484,108 +515,6 @@ func (m *Manager) recordOrder(o model.Order) model.Order {
 	}
 	o.UpdateTS = time.Now()
 	return o
-}
-
-// Keep a closing position visible and reserved until the last confirmed fill.
-func (m *Manager) ClosePosition(ctx context.Context, symbol, reason string) (*model.Order, float64, error) {
-	return m.ClosePositionWithMetrics(ctx, symbol, reason, nil)
-}
-func (m *Manager) ClosePositionWithMetrics(ctx context.Context, symbol, reason string, metrics map[string]float64) (*model.Order, float64, error) {
-	return m.ClosePositionFractionWithMetrics(ctx, symbol, reason, 1, metrics)
-}
-func (m *Manager) ClosePositionFraction(ctx context.Context, symbol, reason string, fraction float64) (*model.Order, float64, error) {
-	return m.ClosePositionFractionWithMetrics(ctx, symbol, reason, fraction, nil)
-}
-func (m *Manager) ClosePositionFractionWithMetrics(ctx context.Context, symbol, reason string, fraction float64, metrics map[string]float64) (*model.Order, float64, error) {
-	if !positive(fraction) || fraction > 1 {
-		return nil, 0, fmt.Errorf("fraction must be in (0,1]")
-	}
-	m.channelMu.RLock()
-	defer m.channelMu.RUnlock()
-	if m.broker.Mode() == "off" {
-		return nil, 0, fmt.Errorf("交易通道未启用")
-	}
-	m.mu.Lock()
-	p := m.positions[symbol]
-	if p == nil {
-		m.mu.Unlock()
-		return nil, 0, fmt.Errorf("no open position for %s", symbol)
-	}
-	if m.closing[symbol] || m.pending[symbol].ClientID != "" || m.locks["market"] != "" || m.locks["discrepancy:"+symbol] != "" {
-		m.mu.Unlock()
-		return nil, 0, fmt.Errorf("%s 有未决订单或账户差异，先核对", symbol)
-	}
-	pos := *p
-	m.closing[symbol] = true
-	m.revision++
-	m.mu.Unlock()
-	defer m.finishFlight(symbol)
-	cur, ok := m.mkt.Price(symbol)
-	if !ok || !positive(cur) {
-		cur = pos.CurrentPrice
-	}
-	qty, kind := pos.Qty, "CLOSE"
-	if fraction < 1 {
-		kind = "SCALE"
-		meta, _ := m.meta(symbol)
-		qty = RoundDown(pos.Qty*fraction, meta.StepSize)
-		if !positive(qty) || qty*cur < meta.MinNotional {
-			return nil, 0, fmt.Errorf("分批平仓未达到数量或名义额下限")
-		}
-	}
-	side := "SELL"
-	if pos.Side == "SHORT" {
-		side = "BUY"
-	}
-	if b, ok := m.broker.(*BinanceBroker); ok {
-		if pos.TPPrice > 0 || pos.SLPrice > 0 {
-			// A crash between cancelling protection and submitting the exit must
-			// never restore an apparently protected position.
-			m.mu.Lock()
-			p.Protection = "unconfirmed"
-			m.locks["protection:"+symbol] = "平仓中，保护需重新核实"
-			err := m.persistStateLocked()
-			m.mu.Unlock()
-			if err != nil {
-				return nil, 0, err
-			}
-		}
-		if err := b.cancelProtection(ctx, pos); err != nil {
-			m.setLock("protection:"+symbol, "撤销保护单未确认，需立即核对")
-			return nil, 0, err
-		}
-	} else if err := m.broker.CancelOpenOrders(ctx, symbol); err != nil {
-		return nil, 0, err
-	}
-	in := model.OrderIntent{Symbol: symbol, Kind: kind, Qty: qty, RefPrice: cur, TickSize: pos.TickSize, Side: side, Reason: reason}
-	return m.execute(ctx, in, metrics)
-}
-
-// CloseAll freezes entries before draining outstanding submissions.
-func (m *Manager) CloseAll(ctx context.Context, reason string) int {
-	m.mu.Lock()
-	m.draining++
-	m.mu.Unlock()
-	defer func() { m.mu.Lock(); m.draining--; m.mu.Unlock() }()
-	m.setLock("emergency", reason)
-	m.openMu.Lock()
-	defer m.openMu.Unlock()
-	positions := m.Positions()
-	var closed atomic.Int32
-	var wg sync.WaitGroup
-	for _, p := range positions {
-		wg.Add(1)
-		go func(symbol string) {
-			defer wg.Done()
-			if _, _, err := m.ClosePosition(ctx, symbol, reason); err == nil {
-				closed.Add(1)
-			} else {
-				slog.Warn("close all failed for symbol", "symbol", symbol, "err", err)
-			}
-		}(p.Symbol)
-	}
-	wg.Wait()
-	return int(closed.Load())
 }
 
 // refreshPosition 须持 m.mu 调用：以最新价刷新持仓的现价/峰谷/浮盈，
@@ -622,11 +551,7 @@ func (m *Manager) MonitorTick(ctx context.Context) {
 	}
 	m.mu.Unlock()
 
-	type pendingClose struct {
-		symbol string
-		reason string
-	}
-	var toClose []pendingClose
+	var toClose []ExitRequest
 	for _, p := range positions {
 		cur, ok := m.mkt.Price(p.Symbol)
 		if !ok || cur <= 0 {
@@ -657,14 +582,18 @@ func (m *Manager) MonitorTick(ctx context.Context) {
 		if liveSnap.Side == "SHORT" {
 			sideZh = "空"
 		}
+		var reason string
 		switch {
 		case cfg.Risk.TakeProfitPct > 0 && pnlPct >= cfg.Risk.TakeProfitPct:
-			toClose = append(toClose, pendingClose{p.Symbol, fmt.Sprintf("全局止盈平%s（浮盈 %.2f%% ≥ %.2f%%）", sideZh, pnlPct, cfg.Risk.TakeProfitPct)})
+			reason = fmt.Sprintf("全局止盈平%s（浮盈 %.2f%% ≥ %.2f%%）", sideZh, pnlPct, cfg.Risk.TakeProfitPct)
 		case cfg.Risk.StopLossPct > 0 && pnlPct <= -cfg.Risk.StopLossPct:
-			toClose = append(toClose, pendingClose{p.Symbol, fmt.Sprintf("全局止损平%s（浮亏 %.2f%% ≤ -%.2f%%）", sideZh, pnlPct, cfg.Risk.StopLossPct)})
+			reason = fmt.Sprintf("全局止损平%s（浮亏 %.2f%% ≤ -%.2f%%）", sideZh, pnlPct, cfg.Risk.StopLossPct)
 		case cfg.Risk.TrailingStopPct > 0 && trailingTriggered(liveSnap, hi, lo, cfg.Risk.TrailingStopPct):
-			toClose = append(toClose, pendingClose{p.Symbol, fmt.Sprintf("全局移动止损平%s（自极值回撤 ≥ %.2f%%）", sideZh, cfg.Risk.TrailingStopPct)})
+			reason = fmt.Sprintf("全局移动止损平%s（自极值回撤 ≥ %.2f%%）", sideZh, cfg.Risk.TrailingStopPct)
+		default:
+			continue
 		}
+		toClose = append(toClose, ExitRequest{Symbol: p.Symbol, EntryTS: liveSnap.EntryTS, EntryClientID: liveSnap.EntryClientID, Reason: reason, Fraction: 1})
 	}
 	// 多持仓同时触发 TP/SL 时并发平仓（ClosePosition 原子认领保证幂等），限定单轮超时避免慢请求长期卡死 300ms 监控循环。
 	if len(toClose) > 0 {
@@ -672,10 +601,10 @@ func (m *Manager) MonitorTick(ctx context.Context) {
 		var wg sync.WaitGroup
 		for _, c := range toClose {
 			wg.Add(1)
-			go func(c pendingClose) {
+			go func(c ExitRequest) {
 				defer wg.Done()
-				if _, _, err := m.ClosePosition(closeCtx, c.symbol, c.reason); err != nil {
-					slog.Warn("auto close failed", "symbol", c.symbol, "reason", c.reason, "err", err)
+				if _, _, err := m.ExitPosition(closeCtx, c); err != nil {
+					slog.Warn("auto close failed", "symbol", c.Symbol, "reason", c.Reason, "err", err)
 				}
 			}(c)
 		}
@@ -716,6 +645,21 @@ func (m *Manager) Positions() []model.Position {
 	return out
 }
 
+// WithTrackedSymbols serializes local pool replacement with entry reservations.
+// The callback must only update the in-memory market, without IO or re-entry.
+func (m *Manager) WithTrackedSymbols(apply func(ticks map[string]float64)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ticks := make(map[string]float64, len(m.positions)+len(m.pending))
+	for sym, in := range m.pending {
+		ticks[sym] = in.TickSize
+	}
+	for sym, p := range m.positions {
+		ticks[sym] = p.TickSize
+	}
+	apply(ticks)
+}
+
 func (m *Manager) HasPositionMap() map[string]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -746,7 +690,10 @@ func (m *Manager) equityLocked() float64 {
 }
 
 // OpenManual 手动做多/做空（UI 使用），构造等价信号走同一风控与账本。
-func (m *Manager) OpenManual(ctx context.Context, symbol, side string, usdt float64) (*model.Order, error) {
+func (m *Manager) OpenManual(ctx context.Context, universe, symbol, side string, usdt float64) (*model.Order, error) {
+	if !config.ValidUniverse(universe) {
+		return nil, fmt.Errorf("请重新确认下单市场")
+	}
 	if !positive(usdt) {
 		return nil, fmt.Errorf("手动下单金额须大于零")
 	}
@@ -761,7 +708,7 @@ func (m *Manager) OpenManual(ctx context.Context, symbol, side string, usdt floa
 	if !ok {
 		return nil, fmt.Errorf("unknown symbol %s", symbol)
 	}
-	sig := model.Signal{Symbol: symbol, Type: model.SignalManual, Side: sigSide, Price: px, Reason: "手动下单"}
+	sig := model.Signal{Universe: universe, Symbol: symbol, Type: model.SignalManual, Side: sigSide, Price: px, Reason: "手动下单"}
 	// 手动金额经 usdtOverride 传入（内部仍受 MaxOrderUSDT 上限约束）。
 	return m.openSignal(ctx, sig, usdt)
 }

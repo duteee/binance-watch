@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Crosshair, Pause, Play, Search } from "lucide-react";
-import { api, fmtPct, fmtPriceTick, fmtSymbol, fmtTaipeiTime, fmtVol } from "../lib/api";
+import { api } from "../lib/api";
+import { fmtPct, fmtPriceTick, fmtSymbol, fmtTaipeiTime, fmtVol } from "../lib/format";
 import type { Snapshot } from "../lib/types";
 import { useStore } from "../lib/store";
 import { useLayoutStore } from "../lib/layoutStore";
@@ -67,7 +68,13 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
   const [errMsg, setErrMsg] = useState("");
   const [frozen, setFrozen] = useState<Snapshot[] | null>(null);
   const [frozenAt, setFrozenAt] = useState("");
-  const [pendingSymbol, setPendingSymbol] = useState<string | null>(null);
+  const universe = useStore((s) => s.status?.universe);
+  const [pending, setPending] = useState<Parameters<typeof api.manualOrder>[0] | null>(null);
+  useEffect(() => {
+    setFrozen(null);
+    setFrozenAt("");
+    setPending(null);
+  }, [universe]);
   const searchRef = useRef<HTMLInputElement>(null);
   const setWatchlistMode = useLayoutStore((s) => s.setWatchlistMode);
 
@@ -147,7 +154,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
   }, []);
 
   const manualMut = useMutation({
-    mutationFn: (symbol: string) => api.manualOrder(symbol, "LONG", maxOrderUsdt),
+    mutationFn: api.manualOrder,
     onError: (e) => setErrMsg(e instanceof Error ? e.message : String(e))
   });
 
@@ -309,14 +316,14 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
                     <Button
                       size="xs"
                       variant="secondary"
-                      disabled={s.hasPosition || manualMut.isPending || !(maxOrderUsdt > 0)}
+                      disabled={!universe || universe !== cfgQ.data?.market.universe || s.exitOnly || s.hasPosition || manualMut.isPending || !(maxOrderUsdt > 0)}
                       onClick={(e) => {
                         e.stopPropagation();
                         setErrMsg("");
-                        setPendingSymbol(s.symbol);
+                        if (universe) setPending({ symbol: s.symbol, universe, side: "LONG", usdt: maxOrderUsdt });
                       }}
                     >
-                      手动做多
+                      {s.exitOnly ? "仅退出" : "手动做多"}
                     </Button>
                   </td>
                 </tr>
@@ -333,22 +340,22 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
         </table>
       </div>
       <ConfirmDialog
-        open={pendingSymbol !== null}
+        open={pending !== null && pending.universe === universe}
         title="手动做多确认"
         description={
           <>
-            将对 <b className="text-primary">{pendingSymbol ? fmtSymbol(pendingSymbol) : ""}</b> 以单笔金额{" "}
-            <b className="text-primary">{maxOrderUsdt > 0 ? maxOrderUsdt.toLocaleString("en-US") + " USDT" : "金额未就绪"}</b>{" "}
+            将对 <b className="text-primary">{pending ? pending.universe + " · " + fmtSymbol(pending.symbol) : ""}</b> 以单笔金额{" "}
+            <b className="text-primary">{pending?.usdt.toLocaleString("en-US")} USDT</b>{" "}
             手动做多。若实盘通道已启用，这会真实下单。确认执行？
           </>
         }
         confirmText="确认做多"
         danger
         loading={manualMut.isPending}
-        onClose={() => setPendingSymbol(null)}
+        onClose={() => setPending(null)}
         onConfirm={() => {
-          if (pendingSymbol) manualMut.mutate(pendingSymbol);
-          setPendingSymbol(null);
+          if (pending && pending.universe === universe) manualMut.mutate(pending);
+          setPending(null);
         }}
       />
     </Card>

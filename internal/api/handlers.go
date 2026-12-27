@@ -1,7 +1,7 @@
 package api
 
 import (
-	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,11 +11,11 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/labstack/echo/v4"
 
-	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/hedge"
 	"binance-trader/internal/model"
 	"binance-trader/internal/store"
+	"binance-trader/internal/strategyx"
 )
 
 // 本文件均为 Echo 处理函数：只做参数绑定与响应组装，业务调用收敛到 MarketReader/TradeManager 接口。
@@ -25,6 +25,14 @@ func (s *Server) handleHealth(c echo.Context) error {
 
 func (s *Server) handleStatus(c echo.Context) error {
 	return c.JSON(http.StatusOK, s.Status(c.Request().Context()))
+}
+
+func (s *Server) handleSnapshot(c echo.Context) error {
+	frame, ok := s.terminalSnapshot(c.Request().Context())
+	if !ok {
+		return jsonErr(c, http.StatusConflict, "配置更新中，请刷新行情")
+	}
+	return c.JSON(http.StatusOK, frame)
 }
 
 func (s *Server) handleSymbols(c echo.Context) error {
@@ -49,48 +57,19 @@ func (s *Server) handleGetConfig(c echo.Context) error {
 }
 
 func (s *Server) handlePutConfig(c echo.Context) error {
-	s.changeMu.Lock()
-	defer s.changeMu.Unlock()
-	var patch config.Config
-	if err := c.Bind(&patch); err != nil {
+	var body map[string]json.RawMessage
+	if err := c.Bind(&body); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
 	}
-	// 以当前生效配置为基线合并前端提交字段（前端提交的是完整表单）；
-	// 密钥与基址不接受 HTTP 修改（安全硬约束）。
-	cur := s.cfg.Get()
-	patch.Binance = cur.Binance
-	patch.Server = cur.Server
-	patch.Market.Feed = cur.Market.Feed
-	patch.Market.Universe = cur.Market.Universe
-	var updated config.Config
-	apply := func() (execution.Broker, error) {
-		var err error
-		updated, err = s.cfg.Update(patch)
-		if err != nil {
-			return nil, err
-		}
-		if cur.Execution != updated.Execution && s.OnExecutionSwitch != nil {
-			s.OnExecutionSwitch()
-			return s.CurrentBroker(), nil
-		}
-		return nil, nil
-	}
-	var err error
-	if cur.Execution != patch.Execution {
-		err = s.mgr.WithRoutingChange(apply)
-	} else {
-		_, err = apply()
-	}
+	patch, err := decodeSettings(body)
 	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
-	slog.Info("config hot-updated", "version", s.cfg.Version())
-	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
-	s.hub.BroadcastEvent("config", publicConfig(updated))
-	if s.OnUniverseRefresh != nil {
-		// 用独立后台上下文：绑定请求上下文会在响应返回瞬间被取消，刷新必然失败。
-		go s.OnUniverseRefresh(context.Background())
+	updated, err := s.applySettings(patch)
+	if err != nil {
+		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
+	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
 	return c.JSON(http.StatusOK, publicConfig(updated))
 }
 
@@ -114,8 +93,9 @@ func (s *Server) handleKillswitch(c echo.Context) error {
 	} else if err := s.mgr.Resume("前端人工核对"); err != nil {
 		return jsonErr(c, 409, err.Error())
 	}
-	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
-	return c.JSON(http.StatusOK, s.Status(c.Request().Context()))
+	status := s.Status(c.Request().Context())
+	s.hub.BroadcastEvent("status", status)
+	return c.JSON(http.StatusOK, status)
 }
 
 func (s *Server) handlePositions(c echo.Context) error {
@@ -125,18 +105,20 @@ func (s *Server) handlePositions(c echo.Context) error {
 func (s *Server) handleClosePosition(c echo.Context) error {
 	sym := c.Param("symbol")
 	var body struct {
-		Reason string `json:"reason"`
+		Reason        string    `json:"reason"`
+		EntryTS       time.Time `json:"entryTs"`
+		EntryClientID string    `json:"entryClientId"`
 	}
-	if c.Request().ContentLength > 0 {
-		if err := c.Bind(&body); err != nil {
-			return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
-		}
+	if err := c.Bind(&body); err != nil || body.EntryTS.IsZero() {
+		return jsonErr(c, http.StatusBadRequest, "请刷新持仓后重新确认平仓，缺少有效的 entryTs")
 	}
 	reason := body.Reason
 	if reason == "" {
 		reason = "手动平仓"
 	}
-	order, realized, err := s.mgr.ClosePosition(c.Request().Context(), sym, reason)
+	order, realized, err := s.mgr.ExitPosition(c.Request().Context(), execution.ExitRequest{
+		Symbol: sym, Reason: reason, Fraction: 1, EntryTS: body.EntryTS, EntryClientID: body.EntryClientID,
+	})
 	if err != nil {
 		slog.Warn("manual close rejected", "symbol", sym, "reason", reason, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
@@ -156,14 +138,15 @@ func (s *Server) handleCloseAll(c echo.Context) error {
 
 func (s *Server) handleManualOrder(c echo.Context) error {
 	var body struct {
-		Symbol string  `json:"symbol"`
-		Side   string  `json:"side"`
-		USDT   float64 `json:"usdt"`
+		Universe string  `json:"universe"`
+		Symbol   string  `json:"symbol"`
+		Side     string  `json:"side"`
+		USDT     float64 `json:"usdt"`
 	}
 	if err := c.Bind(&body); err != nil || body.Symbol == "" {
 		return jsonErr(c, http.StatusBadRequest, "symbol required")
 	}
-	order, err := s.mgr.OpenManual(c.Request().Context(), body.Symbol, body.Side, body.USDT)
+	order, err := s.mgr.OpenManual(c.Request().Context(), body.Universe, body.Symbol, body.Side, body.USDT)
 	if err != nil {
 		slog.Warn("manual order rejected", "symbol", body.Symbol, "side", body.Side, "usdt", body.USDT, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
@@ -227,10 +210,9 @@ func (s *Server) handleWS(c echo.Context) error {
 	client := s.hub.Register(wsConn)
 	defer s.hub.Unregister(client)
 	// 立即向新连接下发一次全量快照（旧实现误用 BroadcastEvent 广播全场，每次新连接都扰动所有客户端）。
-	client.sendEvent("snapshot", map[string]any{
-		"symbols": s.engine.Snapshots(time.Now(), s.cfg.Get().Scanner.VolumeSurgeWindowMin, s.cfg.Get().ScannerWindows(), s.cfg.Get().VolatilityWindow(), s.mgr.HasPositionMap()),
-		"status":  s.Status(c.Request().Context()),
-	})
+	if frame, ok := s.terminalSnapshot(c.Request().Context()); ok {
+		client.sendEvent("snapshot", frame)
+	}
 	client.sendEvent("activeTargets", s.currentActiveTargets())
 	for {
 		if _, _, err := wsConn.ReadMessage(); err != nil {
@@ -249,29 +231,31 @@ func (s *Server) handleSwitchUniverse(c echo.Context) error {
 	if s.OnUniverseSwitch == nil {
 		return jsonErr(c, http.StatusInternalServerError, "universe switching not wired")
 	}
-	s.changeMu.Lock()
-	defer s.changeMu.Unlock()
-	if err := s.mgr.WithRoutingChange(func() (execution.Broker, error) {
-		if err := s.OnUniverseSwitch(body.Universe); err != nil {
-			return nil, err
-		}
-		return s.CurrentBroker(), nil
-	}); err != nil {
+	if err := s.switchUniverse(body.Universe); err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	return c.JSON(http.StatusOK, s.Status(c.Request().Context()))
 }
 
+func (s *Server) switchUniverse(universe string) error {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	return s.mgr.WithRoutingChange(func() (execution.Broker, error) {
+		if err := s.OnUniverseSwitch(universe); err != nil {
+			return nil, err
+		}
+		return s.CurrentBroker(), nil
+	})
+}
+
 func (s *Server) handleKlines(c echo.Context) error {
-	kf := s.currentKlines()
-	if kf == nil {
-		return jsonErr(c, http.StatusServiceUnavailable, "行情源未就绪")
+	kf, err := s.marketKlines(c.QueryParam("universe"))
+	if err != nil {
+		return err
 	}
 	sym := c.Param("symbol")
 	interval := c.QueryParam("interval")
-	switch interval {
-	case "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w":
-	default:
+	if strategyx.IntervalMinutes(interval) == 0 {
 		interval = "15m"
 	}
 	limit := 96
@@ -292,10 +276,4 @@ func (s *Server) handleKlines(c echo.Context) error {
 		return jsonErr(c, http.StatusBadGateway, err.Error())
 	}
 	return c.JSON(http.StatusOK, candles)
-}
-
-func publicConfig(c config.Config) config.Config {
-	c.Notify.WebhookURL = ""
-	c.Market.ProxyURL = ""
-	return c
 }

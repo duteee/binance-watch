@@ -11,7 +11,7 @@ import (
 // barRing 单币种 1m K 线环形缓冲（最近 25 小时，1500 根）：tick 序列只保留约 70 分钟，
 // 超过该跨度的扫描器窗口（最长 24h）无法从 tick 点位计算，故另用 1m bar 承载长窗口
 // 涨跌幅与波动率。内存有界（每币种约 1500×48B），与 tick 序列并行维护。
-const barRingMax = 1500
+const barRingMax = model.MinuteHistoryLimit
 
 // longWindowThreshold tick 序列可直接支撑的窗口上限；超过则走 barRing（24h 整走 ticker 元数据）。
 const longWindowThreshold = 70 * time.Minute

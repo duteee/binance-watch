@@ -4,6 +4,7 @@ import "time"
 
 // SymbolMeta 交易对元数据（来自 exchangeInfo + 24h ticker）。
 type SymbolMeta struct {
+	ExitOnly       bool     `json:"exitOnly,omitempty"` // 保留行情以便核账与退出，禁止新增风险
 	Symbol         string   `json:"symbol"`
 	BaseAsset      string   `json:"baseAsset"`
 	QuoteAsset     string   `json:"quoteAsset"`
@@ -42,6 +43,7 @@ type WindowChange struct {
 
 // Snapshot 扫描器一行。
 type Snapshot struct {
+	ExitOnly            bool           `json:"exitOnly,omitempty"`
 	Symbol              string         `json:"symbol"`
 	Price               float64        `json:"price"`
 	Changes             []WindowChange `json:"changes,omitempty"` // 可配置窗口涨跌幅（新口径，前端动态列）
@@ -62,6 +64,9 @@ type Snapshot struct {
 	SignalType          string         `json:"signalType,omitempty"`
 	TS                  time.Time      `json:"ts"`
 }
+
+// MinuteHistoryLimit is the number of source minutes available for live resampling.
+const MinuteHistoryLimit = 1500
 
 type Candle struct {
 	QuoteVolume float64 `json:"quoteVolume,omitempty"`
@@ -124,6 +129,7 @@ type Order struct {
 }
 
 type Position struct {
+	ScaleOutSteps   []int              `json:"scaleOutSteps,omitempty"` // 已有成交的分批止盈档位，从 1 开始
 	Universe        string             `json:"universe,omitempty"`
 	Protection      string             `json:"protection,omitempty"`
 	EntryClientID   string             `json:"entryClientId,omitempty"`
@@ -190,19 +196,20 @@ type ExchangePosition struct {
 // RuntimeState 交易运行态快照（持仓、账本余额/当日盈亏、熔断开关），用于进程重启后恢复风控与持仓管辖。
 // OrderIntent is persisted before submission and held until terminal settlement.
 type OrderIntent struct {
-	ClientID  string    `json:"clientOrderId"`
-	Symbol    string    `json:"symbol"`
-	Side      string    `json:"side"`
-	Universe  string    `json:"universe"`
-	Mode      string    `json:"mode"`
-	Kind      string    `json:"kind"`
-	Qty       float64   `json:"qty"`
-	RefPrice  float64   `json:"refPrice"`
-	TickSize  float64   `json:"tickSize"`
-	OrderType string    `json:"orderType"`
-	Reason    string    `json:"reason"`
-	Signal    Signal    `json:"signal"`
-	TS        time.Time `json:"ts"`
+	ScaleOutStep int       `json:"scaleOutStep,omitempty"` // 0 表示未指定档位，兼容历史委托
+	ClientID     string    `json:"clientOrderId"`
+	Symbol       string    `json:"symbol"`
+	Side         string    `json:"side"`
+	Universe     string    `json:"universe"`
+	Mode         string    `json:"mode"`
+	Kind         string    `json:"kind"`
+	Qty          float64   `json:"qty"`
+	RefPrice     float64   `json:"refPrice"`
+	TickSize     float64   `json:"tickSize"`
+	OrderType    string    `json:"orderType"`
+	Reason       string    `json:"reason"`
+	Signal       Signal    `json:"signal"`
+	TS           time.Time `json:"ts"`
 }
 type RuntimeState struct {
 	AccountKey      string                 `json:"accountKey,omitempty"`

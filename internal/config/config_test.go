@@ -1,11 +1,117 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestLoadValidatesEffectiveConfig(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("BT_EXEC_MODE", "")
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, bad := range []string{`{"execution":{"orderType":"LIMIT"}}`, `{"risk":{"maxOpenPositions":0}}`} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Errorf("startup accepted %s", bad)
+		}
+	}
+	t.Setenv("BT_EXEC_MODE", "paper")
+	if _, err := Load(""); err == nil {
+		t.Error("startup accepted invalid environment override")
+	}
+}
+
+func TestRuntimeOverridesStayOutOfFile(t *testing.T) {
+	clearProxyEnv(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"notify":{"webhookUrl":"from-file"},"market":{"universe":"spot"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{"BT_WEBHOOK_URL": "temporary-hook", "BT_ADDR": "temporary-addr",
+		"BT_UNIVERSE": "coinm", "BT_EXEC_MODE": "off", "BT_API_BASE": "https://temporary-host", "BT_WS_BASE": "wss://temporary-ws"} {
+		t.Setenv(k, v)
+	}
+	m, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetRuntime("binance")
+	patch := m.Get()
+	patch.Risk.MaxOrderUSDT = 37
+	patch.Market.IncludeSymbols = []string{"BTCUSDT"}
+	updated, err := m.Update(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch.Market.IncludeSymbols[0] = "bad"
+	updated.Scanner.ChangeWindowsSec[0] = 1
+	if got := m.Get(); got.Market.IncludeSymbols[0] != "BTCUSDT" || got.Scanner.ChangeWindowsSec[0] != 60 ||
+		got.Notify.WebhookURL != "temporary-hook" || got.Execution.Mode != "off" {
+		t.Error("runtime configuration lost its overrides or shared mutable slices")
+	}
+	check := func(universe string) {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg Config
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), "temporary-") || cfg.Notify.WebhookURL != "from-file" ||
+			cfg.Execution.Mode != "live" || cfg.Market.Universe != universe || cfg.FeedMode != "" ||
+			cfg.UniverseType != "" || cfg.Risk.MaxOrderUSDT != 37 {
+			t.Error("runtime overrides persisted or intentional changes lost")
+		}
+	}
+	check("spot")
+	if err := m.SetUniverseRuntime("futures"); err != nil {
+		t.Fatal(err)
+	}
+	check("futures")
+	if got := m.Get().Binance; got.APIBase != "https://temporary-host" || got.WSBase != "wss://temporary-ws" {
+		t.Fatal("switch discarded explicit runtime endpoint overrides")
+	}
+}
+
+func TestEndpointOverridesAreIndependent(t *testing.T) {
+	clearProxyEnv(t)
+	for _, tc := range []struct{ api, ws string }{
+		{"https://test.invalid", ""}, {"", "wss://test.invalid"}, {"", ""},
+	} {
+		t.Setenv("BT_API_BASE", tc.api)
+		t.Setenv("BT_WS_BASE", tc.ws)
+		t.Setenv("BT_UNIVERSE", "futures")
+		m, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range []string{"futures", "spot"} {
+			if u == "spot" {
+				if err := m.SetUniverseRuntime(u); err != nil {
+					t.Fatal(err)
+				}
+			}
+			api, ws := UniverseBases(u)
+			if tc.api != "" {
+				api = tc.api
+			}
+			if tc.ws != "" {
+				ws = tc.ws
+			}
+			got := m.Get()
+			if got.Market.Universe != u || got.Binance.APIBase != api || got.Binance.WSBase != ws {
+				t.Errorf("wrong runtime endpoints for %s with %v", u, tc)
+			}
+		}
+	}
+}
 
 func TestDefaultValidateAndFeed(t *testing.T) {
 	c := Default()

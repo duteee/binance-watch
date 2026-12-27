@@ -157,7 +157,7 @@ func TestConfigUpdateScannerAndExecutionSwitch(t *testing.T) {
 	patch.Scanner.VolumeSurgeWindowMin = 10
 	patch.Scanner.AlertChange1mPct = 6.5
 	patch.Execution.Mode = "off"
-	b, _ := json.Marshal(patch)
+	b, _ := json.Marshal(publicConfig(patch))
 	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()

@@ -68,7 +68,10 @@ export default function Header({
   const switchMut = useMutation({
     onError: failed,
     mutationFn: (u: string) => api.switchUniverse(u),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["config"] }),
+    onSuccess: (next) => {
+      useStore.getState().setStatus(next);
+      return qc.invalidateQueries({ queryKey: ["config"] });
+    },
   });
   const onSwitchMarket = (u: string, label: string) => {
     if (u === currentUniverse || switchMut.isPending) return;
