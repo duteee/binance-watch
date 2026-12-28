@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from quality import atomic_write, coverage
+from quality import atomic_write, coverage, trading_window
 
 
 FIELDS = ("open", "high", "low", "close", "volume", "amount", "vwap")
@@ -125,17 +125,23 @@ def write_symbol(root: Path, symbol: str, rows, start: date, calendar,
     """每次仅保留一个交易对的列，按绝对分钟定位，缺口不做前向填充。"""
     origin = day_start(start)
     size = len(calendar)
-    stop = min(size, (delivery_ms + 59_999) // 60_000 - origin) if delivery_ms else size
+    begin, stop = trading_window(size, origin, onboard_ms, delivery_ms)
     columns = blank_columns(size)
     present = bytearray(size)
+    skipped = 0
     if previous:
         old_root, item, old_size = previous
         present, _ = read_columns(old_root, item, calendar, old_size, columns)
+        skipped = item.get("skipped_pre_listing_rows", 0)
     for row in rows:
         index = minute_of(row) - origin
         if not 0 <= index < stop:  # 月包可能超出所需区间，交割后可能仍有占位记录
             continue
         if previous and index < old_size:
+            continue
+        # 整月归档可能含旧合约的占位行情，上线当天也可能有提前成交的分钟。
+        if index < begin:
+            skipped += 1
             continue
         if present[index]:
             raise ValueError(f"重复的 K 线 {calendar[index]}")
@@ -153,6 +159,8 @@ def write_symbol(root: Path, symbol: str, rows, start: date, calendar,
         present[index] = 1
 
     result = coverage(symbol, calendar, present, origin, onboard_ms, archive_end, delivery_ms)
+    if skipped:
+        result["skipped_pre_listing_rows"] = skipped
     if not result["rows"]:
         return result
     first, last = present.find(1), present.rfind(1)

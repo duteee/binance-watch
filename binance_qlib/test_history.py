@@ -136,7 +136,7 @@ class HistoryTests(unittest.TestCase):
     def test_official_delivery_trims_monthly_placeholders_and_offline_rebuild(self):
         pairs = [{"symbol": "OLDUSDT", "quoteAsset": "USDT", "status": "SETTLING",
                   "onboardDate": (START + 1) * 60_000, "deliveryDate": (START + 3) * 60_000}]
-        data = zipped(bar(START + 1, volume=0), bar(START + 2), bar(START + 3, volume=0),
+        data = zipped(bar(START), bar(START + 1, volume=0), bar(START + 2), bar(START + 3, volume=0),
                       bar(START + 1440, volume=0))
         save_cache(self.cache / "futures/OLDUSDT/OLDUSDT-1m-2025-01-01.zip", data)
         with patch("download.exchange_info", return_value=pairs):
@@ -146,10 +146,12 @@ class HistoryTests(unittest.TestCase):
         item = self.report()["symbols"][0]
         self.assertEqual((item["rows"], item["last"]), (2, "2025-01-01 00:02:00"))
         self.assertEqual((item["pre_listing_minutes"], item["post_delivery_minutes"]), (1441, 4317))
+        self.assertEqual(item["skipped_pre_listing_rows"], 1)
         self.assertEqual(maintain.main([*self.args, "--offline"]), 0)
         with patch("maintain.exchange_info", return_value=[]), patch("dataset_builder.history") as history:
             self.assertEqual(maintain.main([*self.args, "--update", "--end", "2025-01-04"]), 0)
             history.assert_not_called()
+        self.assertEqual(self.report()["symbols"][0]["skipped_pre_listing_rows"], 1)
         # The next exchange directory may no longer contain this contract.
         refreshed = self.root / "refreshed"
         with patch("download.exchange_info", return_value=[]), \
@@ -164,6 +166,31 @@ class HistoryTests(unittest.TestCase):
                                         "--output", str(rebuilt), "--strict"]), 0)
         result = json.loads((rebuilt / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(result["symbols"][0]["rows"], 2)
+        self.assertEqual(result["symbols"][0]["skipped_pre_listing_rows"], 1)
+
+    def test_resume_trims_pre_listing_monthly_rows_and_preserves_real_gaps(self):
+        onboard = START + 1442
+        pair = {"symbol": "AAAUSDT", "quoteAsset": "USDT", "status": "TRADING",
+                "onboardDate": onboard * 60_000}
+        with patch("download.exchange_info", return_value=[pair]), \
+                patch("dataset_builder.history", side_effect=OSError("interrupted")):
+            self.assertEqual(download.main([*self.args, "--market", "futures", "--symbols", "AAAUSDT",
+                                            "--start", str(DAY), "--end", "2025-01-03"]), 1)
+
+        # 月包既可能有前几天的占位行情，也可能在上线前一分钟有成交。
+        rows = [bar(START, volume=0), bar(onboard - 1), bar(onboard, volume=0)]
+        rows.extend(bar(i) for i in range(onboard + 2, START + 3 * 1440))
+        save_cache(self.cache / "futures/AAAUSDT/AAAUSDT-1m-2025-01.zip", zipped(*rows))
+        self.assertEqual(download.main(["--resume", str(self.out), "--strict"]), 2)
+        item = self.report()["symbols"][0]
+        self.assertEqual((item["first"], item["pre_listing_minutes"]), ("2025-01-02 00:02:00", 1442))
+        self.assertEqual(item["skipped_pre_listing_rows"], 2)
+        self.assertEqual((item["rows"], item["missing_minutes"]), (2877, 1))
+        self.assertEqual([(g["kind"], g["start_utc"]) for g in item["gaps"]],
+                         [("internal", "2025-01-02 00:03:00")])
+        self.assertFalse((self.out / checkpoints.MANIFEST).exists())
+        self.assertEqual(maintain.main([*self.args, "--offline"]), 2)
+        self.assertTrue(self.report("audit.json")["symbols"][0]["hash_verified"])
 
     def test_new_listing_or_official_delivery_supersedes_cached_boundary(self):
         ms = START * 60_000

@@ -77,7 +77,11 @@ class TkTests(unittest.TestCase):
         callback_errors = []
         root.report_callback_exception = lambda kind, value, trace: callback_errors.append(str(value))
         root.withdraw()
-        with patch("desktop.load_settings", return_value=DEFAULTS):
+        worker_dir = TemporaryDirectory()
+        self.addCleanup(worker_dir.cleanup)
+        from ui_worker import Slot
+        with patch("desktop.load_settings", return_value=DEFAULTS), \
+                patch("desktop.Slot", side_effect=lambda name: Slot(name, Path(worker_dir.name))):
             app = Assistant(root)
         for page, (_, _, action) in PAGES.items():
             app.show(page)
@@ -102,16 +106,14 @@ class TkTests(unittest.TestCase):
         self.assertEqual(save.call_args.args[0]["ca_file"], "local-test-ca.pem")
         self.assertEqual(save.call_args.args[0]["proxy"], "socks5://127.0.0.1:1080")
         self.assertIn("已指定", app.proxy_btn["text"])
-        with TemporaryDirectory() as tmp, patch("desktop.save_settings"), patch("desktop.Thread"):
+        with TemporaryDirectory() as tmp, patch("desktop.save_settings"), patch("ui_worker.subprocess.Popen"):
             (Path(tmp) / "report.json").write_text("{}")
             app.v["dataset"].set(tmp)
             app.toggle_schedule()
-            app.v["proxy"].set("localhost:8081")
-            app.v["ca_file"].set("new-ca.pem")
-            app.start(scheduled=app.schedule)
-            args = app.job.argv
-            self.assertEqual(args[args.index("--proxy") + 1], "http://localhost:8081")
-            self.assertEqual(args[args.index("--ca-file") + 1], "new-ca.pem")
+            self.assertEqual(app.plans.status()["id"], app.schedule["id"])
+            app.show("update")
+            app.start()
+            self.assertEqual(app.job.mode, "update")
             self.assertTrue(app.proxy_btn.instate(["disabled"]))
             app.finish(0)
             app.toggle_schedule()
@@ -129,7 +131,8 @@ class TkTests(unittest.TestCase):
         self.assertEqual(app.v["days"].get(), "自定义日期")
         self.assertEqual(app.v["include_delisted"].get(), "1")
         self.assertEqual(app.v["start"].get(), "2020-01-01")
-        with TemporaryDirectory() as tmp, patch("desktop.save_settings"), patch("desktop.Thread"), \
+        with TemporaryDirectory() as tmp, patch("desktop.save_settings"), patch("ui_worker.subprocess.Popen"), \
+                patch.object(app.jobs, "status", return_value={}), \
                 patch("desktop.filedialog.askdirectory", return_value=tmp):
             (Path(tmp) / ".download.json").write_text("{}")
             app.resume()

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from queue import Empty, Queue
 import re
-from threading import Event, Thread
+from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
@@ -13,8 +13,9 @@ from maintain import BEIJING, next_run
 from quality import LABELS
 from data_proxy import normalize_proxy, proxy_environment
 from data_tls import create_tls_context
-from ui_jobs import (CHECKS, CUSTOM, MARKETS, RANGES, execute, folder, load_settings,
+from ui_jobs import (CHECKS, CUSTOM, MARKETS, RANGES, folder, load_settings,
                      prepare, save_settings)
+from ui_worker import Slot, job_from, read, write
 from checkpoints import MANIFEST
 from ui_platform import choose_font, reveal_folder
 
@@ -36,7 +37,7 @@ PAGES = {
     "convert": ("离线转换", "从本机缓存生成新的 Qlib 数据集，全程无需联网。", "开始转换"),
     "audit": ("完整性检查", "检查时间轴、缺失分钟和文件校验值，保留原始行情。", "开始检查"),
     "update": ("增量更新", "保留原有历史和交易对名单，追加到最近一个完整 UTC 日。", "立即更新"),
-    "schedule": ("定时更新", "每天按北京时间执行增量更新。窗口可以最小化，关闭后停止定时。", "开启定时"),
+    "schedule": ("定时更新", "每天按北京时间执行增量更新。关闭窗口后仍会运行。", "开启定时"),
 }
 
 
@@ -140,7 +141,9 @@ class Assistant:
         self.queue = Queue()
         self.job = self.schedule = self.due = None
         self.mode = "download"
-        self.cancel = Event()
+        self.jobs, self.plans = Slot("job"), Slot("schedule")
+        self.job_id = self.plan_id = None
+        self.log_offset = 0
         self.sidebar()
         main = tk.Frame(root, bg=BG)
         main.pack(side="left", fill="both", expand=True, padx=28, pady=22)
@@ -492,26 +495,40 @@ class Assistant:
         messagebox.showerror("数据助手", str(exc), parent=self.root)
 
     def toggle_schedule(self):
-        if self.schedule:
-            self.schedule = self.due = None
-            self.plan_label.configure(text="●  定时更新未开启", fg="#9AB1C4")
-            self.log("已关闭定时更新。")
-        else:
+        try:
+            if self.schedule:
+                self.plans.cancel(self.schedule["id"])
+                self.plan_label.configure(text="●  正在关闭定时", fg=MINT)
+                return
+            job = prepare("update", self.values())
             try:
-                scheduled = self.values()
-                prepare("update", scheduled)
-                try:
-                    at = datetime.strptime(self.v["clock"].get().strip(), "%H:%M").time()
-                except ValueError:
-                    raise ValueError("请输入 24 小时制时间，例如 20:00。") from None
-            except (ValueError, OSError) as exc:
-                return self.fail(exc)
-            self.schedule = scheduled
-            self.due = next_run(datetime.now(BEIJING), at)
-            self.plan_label.configure(text=f"●  每天 {at:%H:%M} 更新", fg=MINT)
-            self.log(f"已开启定时更新，下次运行 {self.due:%Y-%m-%d %H:%M}（北京时间）。")
+                at = datetime.strptime(self.v["clock"].get().strip(), "%H:%M").time()
+            except ValueError:
+                raise ValueError("请输入 24 小时制时间，例如 20:00。") from None
             self.save()
-        self.show("schedule")
+            plan = self.plans.start(job, next_run(datetime.now(BEIJING), at))
+            self.show_schedule(plan)
+            self.log(f"已开启定时更新，下次运行 {self.due:%Y-%m-%d %H:%M}（北京时间）。")
+        except (ValueError, OSError) as exc:
+            self.fail(exc)
+
+    def show_schedule(self, state):
+        plan = state if state and "code" not in state else None
+        if plan == self.schedule and self.plan_id == state.get("id"):
+            return
+        self.plan_id = state.get("id")
+        self.schedule = plan
+        if plan:
+            self.due = datetime.fromisoformat(plan["due"])
+            self.plan_label.configure(text=f"●  每天 {self.due:%H:%M} 更新", fg=MINT)
+        else:
+            self.due = None
+            self.plan_label.configure(text="●  定时更新未开启", fg="#9AB1C4")
+            self.log("定时进程已中断，请重新开启。" if state.get("code") else "已关闭定时更新。")
+        if state.get("error"):
+            self.log(state["error"])
+        if self.mode == "schedule":
+            self.show("schedule")
 
     def resume(self):
         pending = self.v["pending"].get()
@@ -521,22 +538,23 @@ class Assistant:
         if path:
             self.start(resume=path)
 
-    def start(self, preview=False, scheduled=None, resume=None):
+    def start(self, preview=False, resume=None):
         if self.job:
             return
         try:
-            if scheduled:
-                network = {key: self.v[key].get() for key in ("proxy", "ca_file")}
-                job = prepare("update", {**scheduled, **network})
-            else:
-                job = prepare(self.mode, self.values(), preview, resume=resume)
+            job = prepare(self.mode, self.values(), preview, resume=resume)
+            self.begin(self.jobs.start(job))
         except (ValueError, OSError) as exc:
-            return self.fail(exc)
-        self.job = job
+            self.fail(exc)
+
+    def begin(self, state):
+        self.job_id = state["id"]
+        self.log_offset = 0
+        self.job = job = job_from(state)
+        preview = job.preview
         if job.mode == "download" and not preview:
             self.v["pending"].set(str(job.dataset))
         self.proxy_btn.configure(state="disabled")
-        self.cancel = Event()
         self.save()
         for widget in self.form.winfo_children():
             self.disable(widget)
@@ -549,7 +567,7 @@ class Assistant:
         self.bar.configure(mode="indeterminate")
         self.bar.start(15)
         self.log(f"{datetime.now():%H:%M:%S}    {PAGES[job.mode][0]}{' · 预览' if preview else ''}", True)
-        Thread(target=execute, args=(job, self.queue, self.cancel), daemon=False).start()
+        self.log("关闭窗口后任务继续运行。需要取消时请点击「停止」。")
 
     def disable(self, parent):
         for widget in parent.winfo_children():
@@ -559,7 +577,10 @@ class Assistant:
                 self.disable(widget)
 
     def stop(self):
-        self.cancel.set()
+        try:
+            self.jobs.cancel(self.job_id)
+        except (OSError, ValueError) as exc:
+            return self.fail(exc)
         self.stop_btn.configure(text="正在停止", state="disabled")
         self.log("已请求停止，正在等待当前文件处理完毕。已校验的缓存可以继续使用。")
 
@@ -589,7 +610,36 @@ class Assistant:
             self.save()
         self.show(self.mode)
 
+    def sync_worker(self):
+        self.show_schedule(self.plans.status())
+        state = self.jobs.status()
+        if not state:
+            return
+        if self.job_id != state["id"]:
+            if "code" in state and read(self.jobs.seen) == state["id"]:
+                return
+            if self.job:
+                self.bar.stop()
+            self.begin(state)
+        if not self.job:
+            return
+        if state.get("started"):
+            lines, self.log_offset, caught_up = self.jobs.progress(self.log_offset)
+            for line in lines:
+                self.queue.put(("log", line))
+            if not caught_up:
+                return
+        if "code" in state:
+            if state.get("error") or state.get("interrupted"):
+                self.log(state.get("error") or "任务进程已中断。")
+            self.queue.put(("done", state["code"]))
+
     def poll(self):
+        try:
+            if self.queue.empty():
+                self.sync_worker()
+        except (ValueError, OSError) as exc:
+            self.log(f"无法读取后台任务  {exc}")
         lines = []
         for _ in range(100):
             try:
@@ -598,6 +648,10 @@ class Assistant:
                 break
             if event == "done":
                 self.finish(data)
+                try:
+                    write(self.jobs.seen, self.job_id)
+                except OSError as exc:
+                    self.log(f"无法保存阅读状态  {exc}")
                 break
             if event == "folder_error":
                 self.fail(data)
@@ -623,10 +677,7 @@ class Assistant:
             self.log("\n".join(lines))
         now = datetime.now(BEIJING)
         self.clock.configure(text=f"北京时间   {now:%H:%M:%S}")
-        if self.schedule and not self.job and now >= self.due:
-            self.due = next_run(now, self.due.time())
-            self.start(scheduled=self.schedule)
-        self.root.after(150, self.poll)
+        self.root.after(350, self.poll)
 
     def dataset(self):
         path = self.v["dataset"].get().strip()
@@ -682,13 +733,6 @@ class Assistant:
         report_window(self.root, source, report)
 
     def close(self):
-        if self.job:
-            messagebox.showinfo("任务进行中", "请先点击“停止”并等当前任务安全结束，或最小化窗口。",
-                                parent=self.root)
-            return
-        if self.schedule and not messagebox.askyesno("退出数据助手", "关闭窗口会停止定时更新，确定退出吗？",
-                                                     parent=self.root):
-            return
         self.save()
         self.root.destroy()
 

@@ -191,7 +191,7 @@ class LogStream:
 
 
 def execute(job, messages, cancel):
-    """工作线程不接触 Tk。将进度按行交给主线程。"""
+    """任务执行不依赖 Tk。将进度按行交给调用方。"""
     stream = LogStream(messages)
     entry = maintain.main if job.mode in ("audit", "update") else download.main
     try:

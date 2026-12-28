@@ -5,3 +5,4 @@
 /mlruns/
 __pycache__/
 /.ui-settings.json
+/.ui-worker/

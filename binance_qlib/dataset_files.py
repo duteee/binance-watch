@@ -1,8 +1,13 @@
 """数据集的单写入者约束和增量发布。"""
 
 from contextlib import contextmanager
+import errno
 import os
 import shutil
+
+
+class WriterBusy(ValueError):
+    """Another process currently owns the writer lock."""
 
 
 @contextmanager
@@ -30,7 +35,9 @@ def writer(root, *, require_empty=False):
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise ValueError("该目录已有写入任务正在运行") from exc
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK):
+                raise
+            raise WriterBusy("该目录已有写入任务正在运行") from exc
         check_empty()
         yield
 

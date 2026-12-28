@@ -1,14 +1,24 @@
+import errno
+import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import checkpoints
 from dataset_files import writer
 
 
 class DatasetWriterTests(unittest.TestCase):
+    def test_lock_io_failure_does_not_retry_as_contention(self):
+        lock = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        with TemporaryDirectory() as tmp, patch(lock, side_effect=OSError(errno.EIO, "I/O error")):
+            with self.assertRaises(OSError) as caught, writer(Path(tmp)):
+                self.fail("写入锁失败后仍在继续")
+            self.assertEqual(caught.exception.errno, errno.EIO)
+
     def test_process_exit_releases_writer(self):
         script = """
 import os, sys

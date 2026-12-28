@@ -43,6 +43,10 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(empty["status"], "empty")
         self.assertEqual(empty["missing_minutes"], 1)
 
+    def test_existing_data_before_listing_still_fails_audit(self):
+        with self.assertRaisesRegex(ValueError, "数据早于目录中的上线时间"):
+            coverage("AAAUSDT", ["t0", "t1"], bytearray([1, 1]), START, (START + 1) * 60_000)
+
     def test_next_beijing_run(self):
         t = datetime(2026, 12, 14, 17, 49, tzinfo=timezone.utc)
         due = maintain.next_run(t, time(20))
