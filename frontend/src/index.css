@@ -179,8 +179,18 @@
   --c-down: var(--c-ok);
 }
 
-/* 全站直角：任何元素的圆角一律归零（终端风格约定） */
-*, *::before, *::after {
+/* 视口单位不会被 CSS zoom 反向补偿。工作区和原生对话框共用同一个缩放比例。 */
+.terminal-root {
+  zoom: var(--terminal-scale);
+  height: calc(100dvh / var(--terminal-scale));
+}
+.terminal-dialog {
+  max-width: calc(94vw / var(--terminal-scale, 1));
+  max-height: calc(92dvh / var(--terminal-scale, 1));
+}
+
+/* 保留交易面板的直角。页头及风控工作区由各自样式控制层级。 */
+*:not(:where(.terminal-top *, .market-switch *, .control-workspace *)), *::before, *::after {
   border-radius: 0 !important;
 }
 

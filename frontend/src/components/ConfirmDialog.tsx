@@ -10,6 +10,7 @@ export default function ConfirmDialog({
   confirmText = "确认",
   danger = false,
   loading = false,
+  disabled = false,
   onConfirm,
   onClose
 }: {
@@ -19,6 +20,7 @@ export default function ConfirmDialog({
   confirmText?: string;
   danger?: boolean;
   loading?: boolean;
+  disabled?: boolean;
   onConfirm: () => void;
   onClose: () => void;
 }) {
@@ -32,13 +34,13 @@ export default function ConfirmDialog({
           <Button variant="outline" onClick={onClose} disabled={loading}>
             取消
           </Button>
-          <Button variant={danger ? "destructive" : "default"} onClick={onConfirm} disabled={loading}>
+          <Button variant={danger ? "destructive" : "default"} onClick={onConfirm} disabled={loading || disabled}>
             {loading ? "处理中…" : confirmText}
           </Button>
         </>
       }
     >
-      <p className="text-xs leading-relaxed text-body">{description}</p>
+      <p className="text-xs leading-relaxed text-body whitespace-normal [overflow-wrap:anywhere]">{description}</p>
     </Dialog>
   );
 }

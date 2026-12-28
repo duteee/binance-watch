@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Crosshair, Pause, Play, Search } from "lucide-react";
 import { api } from "../lib/api";
+import { useTradePanel } from "../lib/trading";
 import { fmtPct, fmtPriceTick, fmtSymbol, fmtTaipeiTime, fmtVol } from "../lib/format";
 import type { Snapshot } from "../lib/types";
 import { useStore } from "../lib/store";
@@ -69,6 +70,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
   const [frozen, setFrozen] = useState<Snapshot[] | null>(null);
   const [frozenAt, setFrozenAt] = useState("");
   const universe = useStore((s) => s.status?.universe);
+  const multi = useStore((s) => s.status?.multiMarket);
   const [pending, setPending] = useState<Parameters<typeof api.manualOrder>[0] | null>(null);
   useEffect(() => {
     setFrozen(null);
@@ -78,18 +80,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
   const searchRef = useRef<HTMLInputElement>(null);
   const setWatchlistMode = useLayoutStore((s) => s.setWatchlistMode);
 
-  // 雷达高亮阈值取 scanner 配置（兼容旧后端回退 strategy 字段）
   const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: 5000 });
-  const sc = cfgQ.data?.scanner;
-  const legacyThr = cfgQ.data?.strategy;
-  const thr = sc?.alertChange1mPct != null
-    ? {
-        priceChange1mPct: sc.alertChange1mPct,
-        priceDrop5mPct: sc.alertDrop5mPct ?? 4,
-        volumeSurgeRatio: sc.alertVolumeRatio ?? 5,
-        spreadExpandPct: sc.alertSpreadPct ?? 1.5,
-      }
-    : legacyThr;
   const scheme = useThemeStore((s) => s.scheme);
   const sparkUp = scheme === "red-up" ? "#f6465d" : "#0ecb81";
   const sparkDown = scheme === "red-up" ? "#0ecb81" : "#f6465d";
@@ -132,19 +123,13 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
     return cols;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uniqueWindows.join(","), volWinSec]);
-  const isTriggered = (s: Snapshot): boolean =>
-    !!thr &&
-    (changeFor(s, 60) >= thr.priceChange1mPct ||
-      changeFor(s, 300) <= -thr.priceDrop5mPct ||
-      (s.volumeRatio >= thr.volumeSurgeRatio && changeFor(s, 60) > 0) ||
-      s.spreadPct >= thr.spreadExpandPct);
 
   // 键盘快捷键：按 / 快速聚焦搜索（输入框内不拦截）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
-      if (e.key === "/" && !typing) {
+      if (e.key === "/" && !typing && !searchRef.current?.closest("[inert]")) {
         e.preventDefault();
         searchRef.current?.focus();
       }
@@ -266,7 +251,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
           </thead>
           <tbody>
             {rows.map((s) => {
-              const triggered = isTriggered(s);
+              const triggered = !!s.radar?.tags.length;
               return (
                 <tr
                   key={s.symbol}
@@ -305,10 +290,10 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
                   ))}
                   {/* 24h 已并入 changes 的 86400 窗口（见上方 uniqueWindows.map 单元格），此处不再单独成列。 */}
                   <td className="px-2 py-1 text-right tabular-nums text-body">{s.volatilityPct.toFixed(2)}%</td>
-                  <td className={cn("px-2 py-1 text-right tabular-nums", thr && s.volumeRatio >= thr.volumeSurgeRatio ? "text-accent font-semibold" : "text-body")}>
+                  <td className={cn("px-2 py-1 text-right tabular-nums", s.volumeAlert ? "text-accent font-semibold" : "text-body")}>
                     {s.volumeRatio.toFixed(2)}x
                   </td>
-                  <td className={cn("px-2 py-1 text-right tabular-nums", thr && s.spreadPct >= thr.spreadExpandPct ? "text-danger font-semibold" : "text-muted")}>
+                  <td className={cn("px-2 py-1 text-right tabular-nums", s.radar?.tags.includes("价差异动") ? "text-danger font-semibold" : "text-muted")}>
                     {s.spreadPct.toFixed(2)}%
                   </td>
                   <td className="px-2 py-1 text-right tabular-nums text-body">{fmtVol(s.quoteVolume24h)}</td>
@@ -316,14 +301,15 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
                     <Button
                       size="xs"
                       variant="secondary"
-                      disabled={!universe || universe !== cfgQ.data?.market.universe || s.exitOnly || s.hasPosition || manualMut.isPending || !(maxOrderUsdt > 0)}
+                      disabled={!universe || universe !== cfgQ.data?.market.universe || s.exitOnly || (!multi && s.hasPosition) || manualMut.isPending || !(maxOrderUsdt > 0)}
                       onClick={(e) => {
                         e.stopPropagation();
                         setErrMsg("");
-                        if (universe) setPending({ symbol: s.symbol, universe, side: "LONG", usdt: maxOrderUsdt });
+                        if (universe && multi) useTradePanel.getState().open(universe,s.symbol);
+                        else if (universe) setPending({ symbol: s.symbol, universe, side: "LONG", usdt: maxOrderUsdt });
                       }}
                     >
-                      {s.exitOnly ? "仅退出" : "手动做多"}
+                      {s.exitOnly ? "仅退出" : multi ? "交易" : "手动做多"}
                     </Button>
                   </td>
                 </tr>

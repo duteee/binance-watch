@@ -1,10 +1,19 @@
+import { lazy, Suspense, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-
-import { Layers, OctagonX, Settings2, Trash2, ShieldCheck } from "lucide-react";
+import {
+  ArrowLeftRight, ChartCandlestick, ChevronDown, CirclePause, Globe2, Layers,
+  OctagonAlert, Settings2, ShieldCheck, Wallet, X,
+} from "lucide-react";
 import { api } from "../lib/api";
+import { accountApi, accountSummary } from "../lib/accounts";
+import { healthColor, money } from "../lib/riskFormat";
+import { useTradePanel, modeLabels } from "../lib/trading";
 import { useStore } from "../lib/store";
-import { Badge } from "./ui/badge";
-import { Button } from "./ui/button";
+import { isSettings, type ControlCenter } from "./useControlCenter";
+import { pauseNotice, type RiskActions } from "./useRiskActions";
+import ConfirmDialog from "./ConfirmDialog";
+import LayoutToolbar from "./LayoutToolbar";
+import "./header.css";
 
 const MARKETS = [
   { value: "spot", label: "现货" },
@@ -14,302 +23,165 @@ const MARKETS = [
   { value: "margin", label: "杠杆" },
 ];
 
-import ConfirmDialog from "./ConfirmDialog";
-import { Segmented } from "./ui/segmented";
+const ControlWorkspace = lazy(() => import("./ControlWorkspace"));
+const TradingDesk = lazy(() => import("./TradingDesk"));
+const AccountManager = lazy(() => import("./AccountManager"));
 
-import { lazy, Suspense, useState } from "react";
-
-const RiskDesk = lazy(() => import("./RiskDesk"));
-
-type ConfirmKind = { kind: "kill" } | { kind: "closeAll" } | { kind: "market"; universe: string; label: string };
-
-export default function Header({
-  onOpenConfig,
-  onOpenStrategies,
-}: {
-  onOpenConfig: () => void;
-  onOpenStrategies: () => void;
-}) {
-  const status = useStore((s) => s.status);
-  const wsConnected = useStore((s) => s.wsConnected);
+function MarketBar({ disabled }: { disabled: boolean }) {
+  const status = useStore(s => s.status);
   const qc = useQueryClient();
-
-  const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: 5000 });
-  const activeStrategies = status?.activeStrategies ?? 0;
-
-  const [desk, setDesk] = useState(() => location.hash === "#risk");
-  const [notice, notify] = useState("");
-  const failed = (e: Error) => notify(e.message);
-  const killMut = useMutation({
-    onError: failed,
-    mutationFn: (halted: boolean) => api.killswitch(halted),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["config"] }),
-  });
-  const closeAllMut = useMutation({
-    mutationFn: () => api.closeAll(),
-    onError: failed,
-    onSuccess: ({ closed, risk }) => {
-      qc.setQueryData(["risk"], risk);
-      notify(
-        "已暂停新仓，完整平仓 " +
-          closed +
-          " 笔，剩余 " +
-          risk.positions.length +
-          " 仓，未决 " +
-          risk.pending.length +
-          " 单",
-      );
-      setDesk(true);
-    },
-  });
-
-  const [confirm, setConfirm] = useState<ConfirmKind | null>(null);
-  const currentUniverse = status?.universe ?? cfgQ.data?.market.universe ?? "spot";
-  const switchMut = useMutation({
-    onError: failed,
-    mutationFn: (u: string) => api.switchUniverse(u),
-    onSuccess: (next) => {
+  const [confirm, setConfirm] = useState<typeof MARKETS[number]>();
+  const change = useMutation({
+    mutationFn: api.switchUniverse,
+    onSuccess(next) {
       useStore.getState().setStatus(next);
       return qc.invalidateQueries({ queryKey: ["config"] });
     },
   });
-  const onSwitchMarket = (u: string, label: string) => {
-    if (u === currentUniverse || switchMut.isPending) return;
-    setConfirm({ kind: "market", universe: u, label });
-  };
-
-  const halted = status?.halted ?? false;
-  const pnl = status?.dailyPnlUsdt ?? 0;
-  const feedLabel = status ? status.feedMode + " · " + status.feedStatus : "-";
-  const weightPct =
-    status && status.weightLimitPerMin > 0
-      ? Math.round((status.weightPerMin / status.weightLimitPerMin) * 100)
-      : 0;
-  // 风险消耗：今日亏损占当日熔断额度的比例（盈利时为 0），距熔断剩余 = 额度 + 今日盈亏。
-  const lossLimit = status?.dailyLossLimitUsdt ?? cfgQ.data?.risk.dailyLossLimitUsdt ?? 0;
-  const lossUsedPct = lossLimit > 0 ? Math.min(100, Math.max(0, (-pnl / lossLimit) * 100)) : 0;
-  const maxPos = cfgQ.data?.risk.maxOpenPositions ?? 0;
-  const tickAge = status?.lastTickAgeMs ?? 0;
-  const posRatio = maxPos > 0 && status ? status.openPositions / maxPos : 0;
-
-  return (
-    <header className="flex items-center gap-3 px-3 h-11 whitespace-nowrap overflow-x-auto overflow-y-hidden border-b border-line bg-panel shrink-0">
-      <div className="flex items-center gap-2">
-        <div className="w-6 h-6 bg-accent text-black flex items-center justify-center font-black text-sm shrink-0">
-          B
-        </div>
-        <div className="hidden xl:block leading-tight">
-          <div className="font-bold text-[13px] tracking-[0.18em]">小盘异动终端</div>
-          <div className="text-[9px] uppercase tracking-[0.22em] text-faint">Binance Trader</div>
-        </div>
+  return <>
+    <div className="terminal-tools">
+      <div className="market-switch" role="group" aria-label="市场切换">
+        <span>扫描市场</span>
+        {MARKETS.map(m => <button key={m.value} aria-pressed={m.value === status?.universe}
+          disabled={!status || disabled || change.isPending || status.feedMode === "offline"}
+          title={disabled ? "请先保存或放弃草稿" : m.label}
+          onClick={() => { if (m.value !== status?.universe) setConfirm(m); }}>{m.label}</button>)}
+        {status?.accountRevision && <span className="market-shared"><Globe2 />全账户共享</span>}
       </div>
-
-      <div className="flex items-center gap-2 ml-2">
-        <span className={"w-2 h-2 pulse-dot " + (wsConnected ? "bg-ok" : "bg-danger")} />
-        <span className="hidden lg:inline text-xs text-muted">
-          {wsConnected ? "WS 已连接" : "WS 重连中（REST 兜底）"}
-        </span>
-        {/* 异常才出声：正常运行不挂徽标，熔断与行情断开时才显示（行情正常时与 WS 点重复） */}
-        {halted ? <Badge tone="down">已熔断 · 暂停开仓</Badge> : null}
-        <Badge tone={status?.execMode === "live" || status?.pairMode==="live" ? "warn" : "muted"}>
-          {status?.pairMode === "live" ? "存量退出 LIVE" : status?.execMode === "live" ? "实盘 LIVE" : status?.feedMode === "offline" ? "离线演练" : "实盘未启用"}
-        </Badge>
-        {status && status.feedMode !== "offline" && status.feedStatus !== "connected" ? (
-          <Badge tone="warn">行情 {feedLabel}</Badge>
-        ) : null}
-      </div>
-
-      <div className="shrink-0 max-lg:order-last">
-        <Segmented
-          variant="primary"
-          ariaLabel="市场切换"
-          options={MARKETS.map((m) => ({ value: m.value, label: m.label }))}
-          value={currentUniverse}
-          disabled={switchMut.isPending || status?.feedMode === "offline"}
-          onChange={(u) => {
-            const m = MARKETS.find((x) => x.value === u);
-            if (m) onSwitchMarket(m.value, m.label);
-          }}
-        />
-      </div>
-
-      {/* 右侧指标组（单行制）：两字标签与数值同基线，无计量条、无火花线；
-          风险信号只靠数值变色（接近上限转 warn/danger），完整口径在 Tooltip。
-          顺序按重要性：今日盈亏 → 净值 → 持仓 →（系统）延迟 → 权重。 */}
-      <div className="ml-auto hidden xl:flex items-stretch divide-x divide-line">
-        <Metric
-          label="今日"
-          value={(pnl > 0 ? "+" : "") + Math.round(pnl).toLocaleString("en-US") + " USDT"}
-          valueClass={
-            lossUsedPct >= 80 ? "text-danger" : pnl > 0 ? "text-up" : pnl < 0 ? "text-down" : "text-primary"
-          }
-          tooltip={
-            "今日盈亏 " +
-            (pnl > 0 ? "+" : "") +
-            pnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) +
-            " USDT" +
-            (lossLimit > 0
-              ? " · 距熔断还剩 " +
-                Math.max(0, lossLimit + pnl).toLocaleString("en-US", { maximumFractionDigits: 0 }) +
-                "（额度 " +
-                lossLimit.toLocaleString("en-US", { maximumFractionDigits: 0 }) +
-                "）"
-              : "")
-          }
-        />
-        <Metric
-          label="影子权益"
-          value={status ? status.equityUsdt.toLocaleString("en-US", { maximumFractionDigits: 0 }) : "-"}
-          tooltip={
-            status
-              ? "影子权益 " +
-                status.equityUsdt.toLocaleString("en-US", { maximumFractionDigits: 0 }) +
-                (status.balanceSource === "unknown"
-                  ? " · 交易所余额未知"
-                  : (status.balanceSource === "exchange_available" ? " · 交易所可用 " : " · 影子现金 ") +
-                    status.balanceUsdt.toLocaleString("en-US", { maximumFractionDigits: 2 }) +
-                    " USDT")
-              : undefined
-          }
-        />
-        <div className="hidden min-[1640px]:flex items-stretch divide-x divide-line">
-          <Metric
-            label="持仓"
-            value={status ? status.openPositions + "/" + (maxPos > 0 ? maxPos : "-") : "-"}
-            valueClass={posRatio >= 1 ? "text-danger" : posRatio >= 0.7 ? "text-warn" : "text-primary"}
-            tooltip={
-              status && maxPos > 0
-                ? "持仓 " + status.openPositions + "/" + maxPos + "（上限 " + maxPos + "）"
-                : undefined
-            }
-          />
-          <Metric
-            label="延迟"
-            value={status ? tickAge + "ms" : "-"}
-            valueClass={tickAge > 5000 ? "text-danger" : tickAge > 2000 ? "text-warn" : "text-body"}
-            tooltip="行情 Tick 延迟"
-          />
-          <Metric
-            label="权重"
-            value={status ? weightPct + "%" : "-"}
-            valueClass={weightPct >= 90 ? "text-danger" : weightPct >= 70 ? "text-warn" : "text-body"}
-            tooltip={
-              status
-                ? "API 权重 " + status.weightPerMin + "/" + status.weightLimitPerMin + " (" + weightPct + "%)"
-                : undefined
-            }
-          />
-        </div>
-      </div>
-
-      <div className="ml-auto xl:ml-0 flex items-center gap-2 shrink-0">
-        <Button variant="outline" size="sm" onClick={() => setDesk(true)}>
-          <ShieldCheck className="w-3.5 h-3.5 text-accent" />
-          风控中心
-        </Button>
-        {desk && (
-          <Suspense fallback={null}>
-            <RiskDesk onClose={() => setDesk(false)} />
-          </Suspense>
-        )}
-        {notice && (
-          <button
-            className="fixed z-50 top-12 right-4 max-w-lg bg-panel2 border border-line2 rounded px-3 py-2 text-warn text-xs"
-            role="alert"
-            onClick={() => notify("")}
-          >
-            {notice}　×
-          </button>
-        )}
-        <span className="hidden lg:inline-flex" title="点击打开策略库管理实盘策略">
-          <button type="button" onClick={onOpenStrategies} className="cursor-pointer">
-            <Badge tone={activeStrategies > 0 ? "up" : "muted"}>
-              {activeStrategies > 0 ? `策略运行 (${activeStrategies})` : "策略未启用"}
-            </Badge>
-          </button>
-        </span>
-        <Button variant="outline" size="sm" onClick={onOpenStrategies}>
-          <Layers className="w-3.5 h-3.5" /> 策略库
-        </Button>
-        <Button variant="outline" size="sm" onClick={onOpenConfig}>
-          <Settings2 className="w-3.5 h-3.5" /> 设置
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={status?.execMode !== "live" && status?.pairMode !== "live"}
-          onClick={() => {
-            if (status?.pairMode === "live") setDesk(true);
-            else setConfirm({ kind: "closeAll" });
-          }}
-        >
-          <Trash2 className="w-3.5 h-3.5" /> {status?.pairMode === "live" ? "存量退出管理" : "紧急全平"}
-        </Button>
-        {halted ? (
-          <Button size="sm" onClick={() => setDesk(true)}>
-            查看原因
-          </Button>
-        ) : (
-          <Button
-            variant="destructive"
-            size="sm"
-            onClick={() => {
-              setConfirm({ kind: "kill" });
-            }}
-          >
-            <OctagonX className="w-3.5 h-3.5" /> 熔断
-          </Button>
-        )}
-      </div>
-      <ConfirmDialog
-        open={confirm !== null}
-        title={confirm?.kind === "kill" ? "触发熔断" : confirm?.kind === "closeAll" ? "紧急全平" : "切换市场"}
-        description={
-          confirm?.kind === "kill"
-            ? "熔断后将暂停所有新开仓策略，当前持仓保持不变。确认触发？"
-            : confirm?.kind === "closeAll"
-              ? "先冻结新仓，再尝试平掉所有本地持仓（共 " +
-                (status?.openPositions ?? 0) +
-                " 个），操作不可撤销。确认执行？"
-              : "切换到" +
-                (confirm?.label ?? "") +
-                "？将重连行情并重建监控池（约需十余秒），有持仓或在途委托时后端会拒绝切换。"
-        }
-        confirmText={
-          confirm?.kind === "kill" ? "触发熔断" : confirm?.kind === "closeAll" ? "紧急全平" : "确认切换"
-        }
-        danger={confirm?.kind !== "market"}
-        loading={killMut.isPending || closeAllMut.isPending || switchMut.isPending}
-        onClose={() => setConfirm(null)}
-        onConfirm={() => {
-          if (!confirm) return;
-          if (confirm.kind === "kill") killMut.mutate(true);
-          else if (confirm.kind === "closeAll") closeAllMut.mutate();
-          else switchMut.mutate(confirm.universe);
-          setConfirm(null);
-        }}
-      />
-    </header>
-  );
+      <LayoutToolbar />
+    </div>
+    {change.error && <div role="alert" className="terminal-alert">{change.error.message}
+      <button onClick={() => change.reset()} aria-label="关闭提示"><X /></button></div>}
+    {confirm && <ConfirmDialog open title="切换市场" confirmText="确认切换" loading={change.isPending || disabled}
+      description={"切换到" + confirm.label + (status?.multiMarket
+        ? "？所有运行账户的策略扫描都将切到新市场，原市场持仓和未决委托继续在后台管理。"
+        : "？将重连行情并重建监控池，有持仓或在途委托时后端会拒绝切换。")}
+      onClose={() => setConfirm(undefined)}
+      onConfirm={() => { change.mutate(confirm.value); setConfirm(undefined); }} />}
+  </>;
 }
 
-// 单行指标：两字标签与数值同一行、同一基线，整高撑满页头；完整口径在 Tooltip。
-function Metric({
-  label,
-  value,
-  valueClass,
-  tooltip,
-}: {
-  label: string;
-  value: string;
-  valueClass?: string;
-  tooltip?: string;
+export default function Header({ center, risk, onOpenStrategies }: {
+  center: ControlCenter; risk: RiskActions; onOpenStrategies: () => void;
 }) {
-  const inner = (
-    <div className="flex h-11 items-center gap-1.5 px-3">
-      <span className="text-[10px] text-muted">{label}</span>
-      <span className={"text-[13px] font-semibold tabular-nums " + (valueClass ?? "text-primary")}>{value}</span>
-    </div>
-  );
-  return <span title={tooltip}>{inner}</span>;
+  const status = useStore(s => s.status);
+  const wsConnected = useStore(s => s.wsConnected);
+  const panel = useTradePanel();
+  const [accounts, setAccounts] = useState(false);
+  const directory = useQuery({
+    queryKey: ["accounts", status?.accountRevision], queryFn: accountApi.list, retry: false, gcTime: 0,
+    enabled: !!status?.accountRevision, refetchInterval: accounts ? 2500 : 5000,
+  });
+  const summary = directory.data && !directory.error && directory.data.revision === status?.accountRevision
+    ? accountSummary(directory.data) : undefined;
+  const accountNotices = directory.error ? ["账户状态未知"] : !summary ? ["读取账户…"]
+    : [summary.liveBackground && "实盘后台 " + summary.liveBackground,
+       summary.failed && "后台异常 " + summary.failed,
+       summary.paused && "后台暂停 " + summary.paused].filter(Boolean);
+  const pair = status?.pairMode === "live";
+  const mode = status?.execMode ?? "off";
+  const manual = status?.manuallyPaused ?? status?.halted;
+  const count = status?.activeStrategies ?? 0;
+  const pnl = status?.dailyPnlUsdt;
+  const alerts = [
+    !wsConnected && "页面重连中",
+    status && status.feedMode !== "offline" && status.feedStatus !== "connected" && "后端行情 " + status.feedStatus,
+    status?.health?.tick === "critical" && "行情延迟 " + status.lastTickAgeMs + "ms",
+    status?.health?.weight === "critical" && "请求权重过高",
+    status?.halted && (status.emergencyHalted ? "紧急退出停开 · 需核对后恢复" : manual ? "人工暂停开仓" : "风控停开 · 可能自动恢复"),
+  ].filter(Boolean);
+  const shared = isSettings(center.page);
+  return <>
+    <header className="terminal-header">
+      <div className="terminal-top">
+        <button className="terminal-brand" aria-label="返回行情工作区" onClick={() => center.open(null)}>
+          <ChartCandlestick /><b>小盘异动终端</b>
+        </button>
+        {status?.accountId && status.accountRevision ?
+          <button aria-label="账户管理" aria-haspopup="dialog" className="terminal-account"
+            title={[modeLabels[mode], status.accountName, ...accountNotices].join(" · ")}
+            onClick={() => { setAccounts(true); void directory.refetch(); }}>
+            <span className="terminal-name"><span className={"terminal-mode " + mode}><Wallet />{modeLabels[mode]}</span>
+              <b>{status.accountName}</b><ChevronDown /></span>
+            <span className="terminal-count">
+              {summary && <span>运行中 {summary.running}</span>}
+              {!!accountNotices.length && <strong className={summary?.failed || summary?.liveBackground || directory.error ? "text-danger" : "text-warn"}>
+                {accountNotices.map(item => <span key={item}>{item}</span>)}
+              </strong>}
+            </span>
+          </button> :
+          <span className={"terminal-mode " + (pair ? "live" : mode)}>
+            {pair ? "存量退出 LIVE" : status?.feedMode === "offline" ? "离线演练" : modeLabels[mode]}
+          </span>}
+        <nav aria-label="主要功能" className="terminal-nav">
+          {status?.multiMarket && <button onClick={() => panel.open(status.universe, useStore.getState().selected)}>
+            <ArrowLeftRight />交易</button>}
+          <button aria-label="策略库" title={"启用扫描 " + count + " 个策略"} disabled={!status} onClick={onOpenStrategies}>
+            <Layers />策略库<small>{count}</small>
+          </button>
+          <button aria-label="风控中心" aria-pressed={!!center.page && !shared} onClick={center.openRisk}>
+            <ShieldCheck />风控中心<i className={status?.halted ? "bg-danger" : !wsConnected || !status ||
+              (center.page === "overview" && risk.stale) ? "bg-warn" : "bg-ok"} />
+          </button>
+          <button aria-pressed={shared} disabled={!status} onClick={() => center.open("market")}>
+            <Settings2 />设置
+          </button>
+        </nav>
+        <div className="terminal-summary">
+          <span title={"今日盈亏 (USDT) · 日亏上限 " + (status?.dailyLossLimitUsdt || "未设置")}>今日盈亏
+            <b className={healthColor(status?.health?.dailyLoss, !pnl ? "text-primary" : pnl < 0 ? "text-down" : "text-up")}>
+              {pnl === undefined ? "—" : (pnl > 0 ? "+" : "") + money(pnl)}
+            </b>
+          </span>
+          <span title={"影子权益 (USDT) · " + (status?.balanceSource === "unknown" ? "交易所余额未知" :
+            (status?.balanceSource === "exchange_available" ? "交易所可用 " : "影子现金 ") + (status ? money(status.balanceUsdt) : "—"))}>
+            影子权益<b className="text-primary">{status ? money(status.equityUsdt) : "—"}</b>
+          </span>
+        </div>
+        <div className="terminal-emergency">
+          <button disabled={!status || risk.pending} onClick={() => manual ? center.open("overview") : risk.ask("halt")}>
+            <CirclePause />{manual ? "查看停开" : "暂停开仓"}
+          </button>
+          <button disabled={(!status || mode === "off") && !pair || risk.pending}
+            onClick={() => pair ? center.open("worker") : risk.ask("close")}>
+            <OctagonAlert />{pair ? "存量退出管理" : "紧急全平"}
+          </button>
+        </div>
+      </div>
+      <MarketBar disabled={center.dirty || center.saving} />
+      {!!alerts.length && <div className="terminal-alert" role="status">{alerts.join("　·　")}
+        {status?.halted && <button onClick={() => center.open("overview")}>查看原因</button>}</div>}
+      {accounts && <Suspense fallback={null}>
+        <AccountManager list={directory} editing={center.dirty || center.saving} onClose={() => setAccounts(false)} onAuthorize={() => {
+          setAccounts(false); center.open("tools");
+        }} />
+      </Suspense>}
+      {panel.target && status?.multiMarket && <Suspense fallback={null}>
+        <TradingDesk key={status.accountRevision ?? mode} mode={mode} start={panel.target} onClose={panel.close} />
+      </Suspense>}
+    </header>
+    {center.page && <Suspense fallback={<p role="status" className="flex-1 p-5">加载工作区…</p>}>
+      <ControlWorkspace center={center} risk={risk} liveCount={summary?.liveBackground} />
+    </Suspense>}
+    {center.leave && <ConfirmDialog open title="还有未保存的修改" description="离开会放弃草稿。取消可继续编辑。"
+      confirmText="放弃并离开" onClose={() => center.resolveLeave(false)} onConfirm={() => center.resolveLeave(true)} />}
+    {risk.request && <RiskConfirmation risk={risk} />}
+  </>;
+}
+
+function RiskConfirmation({ risk }: { risk: RiskActions }) {
+  const { kind, target } = risk.request!;
+  const label = kind === "close" ? "紧急全平" : kind === "halt" ? "暂停开仓" : "恢复开仓";
+  const scope = target.accountName ? " · " + target.accountName + "。仅当前账户，其他后台账户不受影响。" : "。";
+  return <ConfirmDialog open title={label} confirmText={"确认" + label} danger={kind !== "resume"}
+    description={<>
+      <strong className={target.execMode === "live" ? "text-danger" : ""}>{modeLabels[target.execMode]}{scope}</strong><br />
+      {kind === "close" ? "先停开，" + (target.multiMarket ? "尝试撤单并" : "尝试") +
+        "退出所有受管持仓（快照 " + target.openPositions + " 仓）。请核对残仓、未决单及外部负债，操作不可撤销。"
+        : kind === "halt" ? pauseNotice
+        : "确认已核对风险锁、原委托、余额和仓位。解除停开后，已启用的策略可能重新开仓。"}
+      {kind === "halt" && target.pairMode === "live" && "同时向存量配对账本发送暂停指令。"}
+      {risk.blocked && !risk.pending && <span className="block mt-2 text-danger">账户或快照已变化，请取消后重新核对。</span>}
+    </>}
+    loading={risk.pending} onClose={risk.cancel} onConfirm={risk.submit} disabled={risk.blocked} />;
 }

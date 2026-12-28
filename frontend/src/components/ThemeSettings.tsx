@@ -3,7 +3,6 @@ import { useThemeStore, type AccentName, type SchemeName, type ThemeName } from 
 import { Button } from "./ui/button";
 import { Segmented } from "./ui/segmented";
 import { Tooltip } from "./ui/tooltip";
-import { Dialog } from "./ui/dialog";
 import { cn } from "../lib/utils";
 
 // 界面设置面板：主题/强调色/涨跌配色/缩放即时生效并持久化（localStorage）。
@@ -137,14 +136,6 @@ export function ThemeSettingsPanel() {
           </Button>
         </div>
       </div>
-  );
-}
-
-export default function ThemeSettings({ open, onClose }: { open: boolean; onClose: () => void }) {
-  return (
-    <Dialog open={open} onClose={onClose} title="界面设置" widthClass="w-[460px]">
-      <ThemeSettingsPanel />
-    </Dialog>
   );
 }
 

@@ -19,7 +19,7 @@ export function connectTerminal() {
     if (stopped) return;
     const signal = AbortSignal.timeout(9000);
     function load<T>(request: Promise<T>, apply: (value: T) => void) {
-      void request.then((value) => { if (!stopped) apply(value); }).catch(() => undefined);
+      void request.then((value) => { if (!stopped && !useStore.getState().accountChanging) apply(value); }).catch(() => undefined);
     }
     load(api.orders(200, signal), store.setOrders);
     load(api.signals(200, signal), store.setSignals);
@@ -127,6 +127,12 @@ export function connectTerminal() {
 
 function receive(msg: WsMessage) {
   const st = useStore.getState();
+  if (st.accountChanging) return;
+  // 状态帧通过内容校验切换。普通事件不能建立或更改账户身份，首帧前的错期事件也应丢弃。
+  if (msg.type !== "snapshot" && msg.type !== "status" && msg.type !== "log") {
+    const expected = st.status?.accountRevision ?? st.initialRevision ?? undefined;
+    if ((!st.status && !expected) || msg.accountRevision !== expected) return;
+  }
   switch (msg.type) {
     case "snapshot": {
       const frame = msg.data as TerminalFrame;

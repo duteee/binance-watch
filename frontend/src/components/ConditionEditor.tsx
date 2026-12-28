@@ -1,9 +1,12 @@
+import { useContext, useId, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
-import type { AtomCond, Condition, IndicatorMeta, ParamValue } from "../lib/types";
+import type { AtomCond, Condition, IndicatorMeta, IndicatorRef, ParamValue } from "../lib/types";
 import { defaultAtom } from "../lib/strategyTemplates";
+import { type RightOperand, switchOperand, thresholdValue } from "../lib/strategyDraft";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { ExprInput, FormulaContext } from "./ExprInput";
 
 export const selCls = "bg-input border border-line text-[11px] px-1.5 py-1 text-body cursor-pointer";
 const OPS: [string, string][] = [
@@ -11,14 +14,8 @@ const OPS: [string, string][] = [
   ["eq", "等于 ="], ["ne", "不等于 ≠"], ["crossUp", "上穿"], ["crossDown", "下穿"],
 ];
 
-function firstAtom(c: Condition): AtomCond {
-  if (c.atom) return c.atom;
-  if (c.not) return firstAtom(c.not);
-  const kids = c.all ?? c.any ?? [];
-  return kids.length ? firstAtom(kids[0]) : defaultAtom();
-}
-
-function condKind(c: Condition): "atom" | "all" | "any" | "not" {
+function condKind(c: Condition): "atom" | "expr" | "all" | "any" | "not" {
+  if (c.expr !== undefined) return "expr";
   if (c.atom) return "atom";
   if (c.not) return "not";
   if (c.any) return "any";
@@ -30,12 +27,34 @@ export function num(v: string): number {
   return isNaN(n) ? 0 : n;
 }
 
-// ParamValue 输入：数字解析为数，以 $ 开头视为参数引用原样保留字符串。
-function parseParam(text: string): ParamValue {
-  const t = text.trim();
-  if (t.startsWith("$")) return t;
-  const n = parseFloat(t);
-  return isNaN(n) ? t : n;
+// Preserve intermediate text such as "-" and "1." so users can enter a negative or decimal
+// number one key at a time. Do not turn invalid constants into a valid zero threshold.
+function ReferenceInput({ value, onChange, title, className }: {
+  value: ParamValue;
+  onChange: (next: ParamValue) => void;
+  title: string;
+  className: string;
+}) {
+  const [editing, setEditing] = useState<string>();
+  const params = Object.entries(useContext(FormulaContext).params ?? {});
+  const listId = useId();
+  return (
+    <>
+      <Input title={title} className={className} value={editing ?? String(value)} placeholder="数值或 $参数"
+        list={params.length ? listId : undefined}
+        onBlur={() => setEditing(undefined)}
+        onChange={(e) => {
+          setEditing(e.target.value);
+          const t = e.target.value.trim();
+          onChange(t && Number.isFinite(Number(t)) ? Number(t) : t);
+        }} />
+      {params.length > 0 && (
+        <datalist id={listId}>
+          {params.map(([key, v]) => <option key={key} value={"$" + key} label={String(v)} />)}
+        </datalist>
+      )}
+    </>
+  );
 }
 
 function ParamInputs({
@@ -51,16 +70,22 @@ function ParamInputs({
       {meta.params.map((pd) => (
         <label key={pd.name} className="inline-flex items-center gap-1 text-[10px] text-faint">
           {pd.label}
-          <Input
+          <ReferenceInput
             className="w-16 h-6 text-[11px] px-1.5"
-            value={String(params?.[pd.name] ?? pd.default)}
-            onChange={(e) => onChange({ ...(params ?? {}), [pd.name]: parseParam(e.target.value) })}
+            value={params?.[pd.name] ?? pd.default}
+            onChange={(v) => onChange({ ...(params ?? {}), [pd.name]: v })}
             title={`${pd.name}：数值或 $参数名`}
           />
         </label>
       ))}
     </>
   );
+}
+
+function indicatorText(ref: IndicatorRef, offset: number) {
+  const params = Object.entries(ref.params ?? {}).map(([key, value]) => key + "=" + value);
+  return ref.indicator + (params.length ? "(" + params.join(", ") + ")" : "")
+    + (ref.output ? "." + ref.output : "") + (offset ? "（前 " + offset + " 根）" : "");
 }
 
 function AtomEditor({
@@ -71,15 +96,36 @@ function AtomEditor({
   onChange: (a: AtomCond) => void;
 }) {
   const meta = metas.find((m) => m.name === atom.indicator);
-  const rightInd = atom.value.indicator;
+  const rightInd = atom.value?.indicator;
   const rightMeta = rightInd ? metas.find((m) => m.name === rightInd.indicator) : undefined;
   const set = (patch: Partial<AtomCond>) => onChange({ ...atom, ...patch });
+  const otherOperand = useRef<RightOperand | undefined>(undefined);
+  const changeOperand = (indicator: boolean) => {
+    if (indicator === !!rightInd) return;
+    const next = switchOperand(atom, otherOperand.current);
+    otherOperand.current = { value: atom.value, rightBarsAgo: atom.rightBarsAgo };
+    set(next);
+  };
+  if (!metas.length) {
+    const offset = atom.barsAgo ?? 0;
+    const right = rightInd ? indicatorText(rightInd, offset + (atom.rightBarsAgo ?? 0))
+      : atom.value?.const ?? (atom.value?.param !== undefined ? "$" + atom.value.param : "未填写");
+    return (
+      <div className="text-muted space-y-1">
+        <span>指标条件 · 只读</span>
+        <code className="block break-all text-body">
+          {indicatorText(atom, offset + (atom.leftBarsAgo ?? 0))} {OPS.find(([op]) => op === atom.op)?.[1] ?? atom.op} {right}
+        </code>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <select className={selCls} value={atom.indicator}
         onChange={(e) => set({ indicator: e.target.value, params: {}, output: undefined })}>
+        {!meta && <option value={atom.indicator}>{atom.indicator}（不在目录中）</option>}
         {metas.map((m) => (
-          <option key={m.name} value={m.name}>{m.label}{m.liveOnly ? "（仅实盘）" : ""}</option>
+          <option key={m.name} value={m.name}>{m.label}</option>
         ))}
       </select>
       <ParamInputs meta={meta} params={atom.params} onChange={(p) => set({ params: p })} />
@@ -93,26 +139,21 @@ function AtomEditor({
         {OPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
       </select>
       <span className="inline-flex items-center gap-1">
-        <Button size="xs" variant={!rightInd ? "default" : "ghost"}
-          onClick={() => set({ value: { const: atom.value.const ?? 0 } })}>常数</Button>
-        <Button size="xs" variant={rightInd ? "default" : "ghost"}
-          onClick={() => set({ value: { indicator: { indicator: "close", params: {} } } })}>指标</Button>
+        <Button size="xs" variant={!rightInd ? "default" : "ghost"} aria-pressed={!rightInd}
+          onClick={() => changeOperand(false)}>数值或参数</Button>
+        <Button size="xs" variant={rightInd ? "default" : "ghost"} aria-pressed={!!rightInd}
+          onClick={() => changeOperand(true)}>指标</Button>
       </span>
       {!rightInd ? (
-        <Input
-          className="w-24 h-6 text-[11px] px-1.5"
-          value={String(atom.value.const ?? (atom.value.param ? "$" + atom.value.param : ""))}
-          placeholder="数值或 $参数"
-          onChange={(e) => {
-            const t = e.target.value.trim();
-            if (t.startsWith("$")) set({ value: { param: t.slice(1) } });
-            else set({ value: { const: num(t) } });
-          }}
+        <ReferenceInput className="w-24 h-6 text-[11px] px-1.5" title="数值或 $参数名"
+          value={atom.value?.const ?? (atom.value?.param !== undefined ? "$" + atom.value.param : "")}
+          onChange={(v) => set({ value: thresholdValue(v) })}
         />
       ) : (
         <>
           <select className={selCls} value={rightInd.indicator}
             onChange={(e) => set({ value: { indicator: { indicator: e.target.value, params: {} } } })}>
+            {!rightMeta && <option value={rightInd.indicator}>{rightInd.indicator}（不在目录中）</option>}
             {metas.map((m) => <option key={m.name} value={m.name}>{m.label}</option>)}
           </select>
           <ParamInputs meta={rightMeta} params={rightInd.params}
@@ -125,30 +166,42 @@ function AtomEditor({
           ) : null}
         </>
       )}
-      <label className="inline-flex items-center gap-1 text-[10px] text-faint"
-        title="与往前 N 根 K 线的同一指标值比较（0 = 当前根）。例：现价 > 往前 3 根的收盘价；按策略周期计根数（1m 周期 1 根 = 1 分钟）">
-        往前
-        <Input className="w-12 h-6 text-[11px] px-1.5" type="number" min="0"
-          value={String(atom.barsAgo ?? 0)}
-          onChange={(e) => set({ barsAgo: Math.max(0, Math.round(num(e.target.value))) })} />
-        根
-      </label>
+      <div className="flex flex-wrap items-center gap-2 w-full text-[10px] text-muted">
+        <span>回看根数</span>
+        {([["barsAgo", "整项"], ["leftBarsAgo", "左侧另加"], ["rightBarsAgo", "右侧另加"]] as const)
+          .map(([key, label]) => key === "rightBarsAgo" && !rightInd ? null : (
+            <label key={key} className="inline-flex items-center gap-1">
+              {label}
+              <Input className="w-14 h-6 text-[11px] px-1.5" type="number" min="0"
+                value={String(atom[key] ?? 0)}
+                onChange={(e) => set({ [key]: Math.max(0, Math.round(num(e.target.value))) })} />
+            </label>
+          ))}
+        <span className="text-faint">0 为当前根，整项偏移同时作用于两侧指标</span>
+      </div>
     </div>
   );
 }
 
 export function ConditionEditor({
-  value, metas, onChange, depth = 0,
+  value, metas, onChange, depth = 0, exit = false,
 }: {
   value: Condition;
   metas: IndicatorMeta[];
   onChange: (c: Condition) => void;
   depth?: number;
+  exit?: boolean;
 }) {
   const kind = condKind(value);
+  const leaf = useRef<Condition>({});
+  const childKeys = useRef<number[]>([]);
+  const keyCounter = useRef(0);
   const toKind = (k: typeof kind) => {
     if (k === kind) return;
-    if (k === "atom") onChange({ atom: firstAtom(value) });
+    if (k === "atom" || k === "expr") {
+      leaf.current = { ...leaf.current, ...value };
+      onChange(k === "atom" ? { atom: leaf.current.atom ?? defaultAtom() } : { expr: leaf.current.expr ?? "close > ma(20)" });
+    }
     else if (k === "not") onChange({ not: value });
     else {
       const kids = kind === "all" || kind === "any" ? (value.all ?? value.any ?? []) : [value];
@@ -156,38 +209,45 @@ export function ConditionEditor({
     }
   };
   const kids = value.all ?? value.any ?? [];
+  while (childKeys.current.length < kids.length) childKeys.current.push(keyCounter.current++);
   const updateChildren = (next: Condition[]) => {
     if (kind === "all" || kind === "any") onChange({ [kind]: next });
   };
   return (
-    <div className={cn("border border-line2 bg-base/60 p-2 space-y-2", depth > 0 && "ml-3")}>
-      <div className="flex items-center gap-1">
-        {([["atom", "单条件"], ["all", "全部满足"], ["any", "任一满足"], ["not", "非 NOT"]] as const).map(([k, l]) => (
-          <Button key={k} size="xs" variant={kind === k ? "default" : "ghost"} onClick={() => toKind(k)}>{l}</Button>
+    <div className={cn("border border-line2 bg-base/60 p-2 space-y-2", depth > 0 && depth < 4 && "sm:ml-2")}>
+      <div className="flex flex-wrap items-center gap-1">
+        {([["atom", "单条件"], ["expr", "公式"], ["all", "全部满足"], ["any", "任一满足"], ["not", "非 NOT"]] as const).map(([k, l]) => (
+          (k === "atom" || k === "expr") && kind !== "atom" && kind !== "expr" ? null :
+          <Button key={k} size="xs" aria-pressed={kind === k} variant={kind === k ? "default" : "ghost"} onClick={() => toKind(k)}>{l}</Button>
         ))}
+        {value.not && <Button size="xs" variant="outline" onClick={() => onChange(value.not!)}>取消取反</Button>}
+        {kids.length === 1 && <Button size="xs" variant="outline" onClick={() => onChange(kids[0])}>取消分组</Button>}
       </div>
+      {kind === "expr" && <ExprInput className="h-12" ariaLabel="条件公式" exit={exit}
+        value={value.expr ?? ""} onChange={(expr) => onChange({ expr })} />}
       {kind === "atom" && value.atom ? (
         <AtomEditor atom={value.atom} metas={metas} onChange={(a) => onChange({ atom: a })} />
       ) : null}
       {kind === "not" && value.not ? (
-        <ConditionEditor value={value.not} metas={metas} depth={depth + 1}
+        <ConditionEditor value={value.not} metas={metas} depth={depth + 1} exit={exit}
           onChange={(c) => onChange({ not: c })} />
       ) : null}
       {(kind === "all" || kind === "any") ? (
         <>
           <div className="space-y-2">
             {kids.map((ch, i) => (
-              <div key={i} className="flex items-start gap-1">
+              <div key={childKeys.current[i]} className="flex items-start gap-1">
                 <div className="flex-1 min-w-0">
-                  <ConditionEditor value={ch} metas={metas} depth={depth + 1}
+                  <ConditionEditor value={ch} metas={metas} depth={depth + 1} exit={exit}
                     onChange={(c) => {
                       const next = [...kids];
                       next[i] = c;
                       updateChildren(next);
                     }} />
                 </div>
-                <Button size="icon" variant="ghost" className="shrink-0 mt-1"
+                <Button size="icon" variant="ghost" className="shrink-0 mt-1" aria-label="删除条件"
                   onClick={() => {
+                    childKeys.current.splice(i, 1);
                     const next = kids.filter((_, x) => x !== i);
                     updateChildren(next);
                   }}>
@@ -196,10 +256,14 @@ export function ConditionEditor({
               </div>
             ))}
           </div>
-          <div className="flex gap-1">
+          <div className="flex flex-wrap gap-1">
             <Button size="xs" variant="outline"
               onClick={() => updateChildren([...kids, { atom: defaultAtom() }])}>
               <Plus className="w-3 h-3" /> 加条件
+            </Button>
+            <Button size="xs" variant="outline"
+              onClick={() => updateChildren([...kids, { expr: "close > ma(20)" }])}>
+              <Plus className="w-3 h-3" /> 加公式
             </Button>
             <Button size="xs" variant="outline"
               onClick={() => updateChildren([...kids, { all: [{ atom: defaultAtom() }] }])}>

@@ -1,8 +1,32 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { backtestRange, mapBtMarkers, MAX_BARS, mergePage } from "../src/lib/chartData.ts";
+import { backtestRange, chartPaneSizes, mapBtMarkers, MAX_BARS, mergePage } from "../src/lib/chartData.ts";
 import { supportsLive } from "../src/lib/timeframes.ts";
 import { templateStrategy, hotPoolMaStrategy } from "../src/lib/strategyTemplates.ts";
+
+test("volume always has its own share of chart height when indicators are toggled", () => {
+  for (const macd of [false, true]) {
+    for (const kdj of [false, true]) {
+      const sizes = chartPaneSizes(macd, kdj);
+      assert.equal(sizes.volume, 13);
+      assert.equal(sizes.macd > 0, macd);
+      assert.equal(sizes.kdj > 0, kdj);
+      assert.ok(sizes.price > sizes.volume);
+      assert.equal(sizes.price + sizes.volume + sizes.macd + sizes.kdj, 100);
+    }
+  }
+});
+
+test("observation markers distinguish pending stages while retaining old markers", () => {
+  const markers = [
+    { time: 2, kind: "armed", side: "LONG", stage: 1, stageCount: 2 },
+    { time: 3, kind: "armed", side: "LONG", stage: 2, stageCount: 2 },
+    { time: 4, kind: "armed", side: "SHORT" },
+  ];
+  const bars = markers.map(({ time }) => ({ ts: time }));
+  assert.deepEqual(mapBtMarkers(markers, bars).map((m) => m.text), ["观1/2", "观2/2", "观"]);
+  assert.deepEqual(mapBtMarkers(markers, bars, false), []);
+});
 
 test("only candles from the same view merge, sorted and deduplicated", () => {
   const start = { key: "BTC|1m", rows: [{ ts: 200, close: 100 }] };

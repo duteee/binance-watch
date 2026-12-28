@@ -1,10 +1,13 @@
 import { cn } from "../../lib/utils";
 
-export function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+export function Switch({ checked, onChange, disabled, ...label }: {
+  checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; "aria-label"?: string; id?: string;
+}) {
   return (
     <button
       type="button"
       role="switch"
+      {...label}
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}

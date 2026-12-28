@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Wallet, X } from "lucide-react";
 import { api } from "../lib/api";
+import { marketLabels, modeLabels } from "../lib/trading";
 import { fmtBase, fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtUsdt } from "../lib/format";
 import type { Position } from "../lib/types";
 import { useStore } from "../lib/store";
@@ -36,6 +37,7 @@ function distTo(cur: number, target: number): number {
 
 export default function PositionsPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const positions = useStore((s) => s.positions);
+  const status = useStore((s) => s.status);
   const symbols = useStore((s) => s.symbols);
   const tickOf = (sym: string) => symbols.find((x) => x.symbol === sym)?.tickSize;
   const select = useStore((s) => s.select);
@@ -61,7 +63,7 @@ export default function PositionsPanel({ embedded = false }: { embedded?: boolea
       <div className="overflow-auto flex-1 min-h-0">
         {positions.length === 0 ? (
           <div className={cn("px-3 text-center text-xs text-faint", embedded ? "py-2" : "py-6")}>
-            空仓 — 等待异动信号触发（价格急涨 / 量价齐升 / 急跌）
+            当前空仓。可手动开仓，或启用并授权策略自动交易。
           </div>
         ) : (
           <table className="w-full text-[11px]">
@@ -81,16 +83,17 @@ export default function PositionsPanel({ embedded = false }: { embedded?: boolea
                 const up = p.unrealizedPnlUsdt >= 0;
                 return (
                   <tr
-                    key={p.symbol}
-                    onClick={() => select(p.symbol)}
+                    key={p.entryClientId || p.symbol}
+                    onClick={() => {if (!p.universe || p.universe === status?.universe) select(p.symbol)}}
                     className="border-b border-line hover:bg-panel2 cursor-pointer"
                   >
                     <td className="px-2 py-1.5">
                       <span className="font-semibold">{fmtBase(p.symbol)}</span>
+                      {p.universe && <small className="text-muted ml-1">{marketLabels[p.universe]}{p.marginMode === "isolated" ? "逐仓" : ""}</small>}
                       <Badge tone={p.side === "SHORT" ? "down" : "up"} className="ml-1.5">{p.side === "SHORT" ? "空" : "多"}</Badge>
                       {p.signalType ? <span className="block text-[10px] text-faint">{p.signalType}</span> : null}
                     </td>
-                    <td className="px-2 py-1.5 text-right tabular-nums">{p.qty.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
+                    <td className="px-2 py-1.5 text-right tabular-nums">{p.qty.toLocaleString("en-US", { maximumFractionDigits: 12 })}</td>
                     <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap">
                       {fmtPriceTick(p.entryPrice, tickOf(p.symbol))} → {fmtPriceTick(p.currentPrice, tickOf(p.symbol))}
                     </td>
@@ -111,7 +114,7 @@ export default function PositionsPanel({ embedded = false }: { embedded?: boolea
                           </span>
                         </>
                       ) : (
-                        <span className="text-[10px] text-faint">策略规则控制</span>
+                        <span className="text-[10px] text-faint">{p.strategyId ? "策略退出" : "本地风控"}</span>
                       )}
                     </td>
                     <td className="px-2 py-1.5 text-right tabular-nums text-muted">{holdText(p.entryTs, now)}</td>
@@ -143,9 +146,10 @@ export default function PositionsPanel({ embedded = false }: { embedded?: boolea
           pendingClose ? (
             <>
               平掉 <b className="text-primary">{fmtSymbol(pendingClose.symbol)}</b> 的{pendingClose.side === "SHORT" ? "空" : "多"}头持仓（数量{" "}
-              {pendingClose.qty.toLocaleString("en-US", { maximumFractionDigits: 4 })}，入场 {fmtPrice(pendingClose.entryPrice)} → 现价{" "}
+              {pendingClose.qty.toLocaleString("en-US", { maximumFractionDigits: 12 })}，入场 {fmtPrice(pendingClose.entryPrice)} → 现价{" "}
               {fmtPrice(pendingClose.currentPrice)}，当前浮盈 {fmtPct(pendingClose.unrealizedPnlPct)} / {fmtUsdt(pendingClose.unrealizedPnlUsdt)}）。
-              若实盘通道已启用，这会真实下平仓单。确认执行？
+              {modeLabels[status?.execMode ?? "off"]} · {status?.accountName && status.accountName + " · "}
+              {marketLabels[pendingClose.universe ?? ""]}，确认执行平仓？
             </>
           ) : ""
         }

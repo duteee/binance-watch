@@ -30,6 +30,7 @@ function orderStatusLabel(status: string): string {
 const AUDIT_KIND_META: Record<string, { label: string; tone: "up" | "down" | "warn" | "accent" | "muted" }> = {
   ACTIVATED: { label: "异动激活", tone: "accent" },
   ARMED: { label: "观察待确认", tone: "warn" },
+  STRATEGY_WARNING: { label: "策略数据提示", tone: "warn" },
   ENTRY_FILLED: { label: "开仓成交", tone: "up" },
   ENTRY_REJECTED: { label: "入场拦截", tone: "down" },
   REVERSE: { label: "多空反手", tone: "accent" },
@@ -461,7 +462,7 @@ export default function LogsPanel({ embedded = false }: { embedded?: boolean } =
                 <span className="text-faint tabular-nums shrink-0">{fmtTime(o.ts)}</span>
               </Tooltip>
               <button onClick={() => select(o.symbol)} className="font-semibold text-accent-hover hover:underline cursor-pointer shrink-0">
-                {fmtSymbol(o.symbol)}
+                {o.universe ? o.universe + " · " : ""}{fmtSymbol(o.symbol)}
               </button>
               <Badge tone={o.side === "SELL" ? "down" : "up"} className="shrink-0">{o.side === "SELL" ? "卖出" : "买入"}</Badge>
               <span className="text-body tabular-nums shrink-0">
@@ -470,7 +471,7 @@ export default function LogsPanel({ embedded = false }: { embedded?: boolean } =
                   : "委托 @ " + fmtPrice(o.price)}
               </span>
               <Badge tone={o.status === "FILLED" ? "muted" : "warn"} className="shrink-0">
-                {orderStatusLabel(o.status)}{o.mode === "live" ? " · 实盘" : ""}
+                {orderStatusLabel(o.status)}{o.mode === "live" ? " · 实盘" : o.mode === "paper" ? " · 本地模拟" : o.mode === "demo" ? " · 官方模拟" : ""}
               </Badge>
               {o.reason ? <span className="text-muted truncate">{o.reason}</span> : null}
               {o.error ? <span className="text-danger truncate">{o.error}</span> : null}

@@ -1,4 +1,28 @@
+export interface RadarReading {
+  tags: string[];
+  ts: string;
+  change1mPct: number;
+  change5mPct: number;
+  volumeRatio: number;
+  spreadPct: number;
+}
+
+export interface RadarEvent extends RadarReading {
+  symbol: string;
+  universe: string;
+  price: number;
+  tickSize: number;
+}
+
+export interface RadarHistory {
+  universe: string;
+  events: RadarEvent[];
+  storageError: boolean;
+}
+
 export interface Snapshot {
+  radar?: RadarReading;
+  volumeAlert?: boolean;
   exitOnly?: boolean;
   symbol: string;
   price: number;
@@ -49,6 +73,8 @@ export interface Signal {
 }
 
 export interface Order {
+  clientOrderId?: string;
+  universe?: string;
   id: number;
   symbol: string;
   side: string;
@@ -66,6 +92,9 @@ export interface Order {
 }
 
 export interface Position {
+  marginMode?: string;
+  leverage?: number;
+  exposureUsdt?: number;
   entryClientId?: string;
   protection?: string;
   universe?: string;
@@ -87,11 +116,21 @@ export interface Position {
   entryTs: string;
 }
 
+export type HealthLevel = "" | "warning" | "critical";
 export interface Status {
+  accountId?: string;
+  accountName?: string;
+  accountRevision?: string;
+  health?: Record<"tick" | "weight" | "positions" | "dailyLoss", HealthLevel>;
+  maxOpenPositions?: number;
+  budgetWarning?: string;
+  multiMarket?: boolean;
   pairMode?:string;
   balanceSource?: string;
   running: boolean;
   halted: boolean;
+  manuallyPaused?: boolean;
+  emergencyHalted?: boolean;
   feedMode: string;
   feedStatus: string;
   lastTickAgeMs: number;
@@ -159,6 +198,8 @@ export interface ScannerConfig {
 }
 
 export interface AppConfig {
+  /** GET 返回的原始 ETag。保存时随草稿提交，不随后台轮询更新。 */
+  settingsETag?: string;
   server: { addr: string };
   market: MarketConfig;
   scanner: ScannerConfig;
@@ -186,6 +227,7 @@ export interface TerminalFrame {
 
 export interface WsMessage {
   type: string;
+  accountRevision?: string;
   data?: unknown;
 }
 
@@ -230,13 +272,23 @@ export interface AtomCond {
   op: string; // gt|ge|lt|le|eq|ne|crossUp|crossDown
   value: ValueRef;
   barsAgo?: number;
+  leftBarsAgo?: number;
+  rightBarsAgo?: number;
 }
 
 export interface Condition {
+  expr?: string;
   all?: Condition[];
   any?: Condition[];
   not?: Condition;
   atom?: AtomCond;
+}
+
+export interface EntryStage {
+  name?: string;
+  withinBars: number;
+  when?: Condition;
+  whenExpr?: string;
 }
 
 export interface EntryRule {
@@ -249,6 +301,7 @@ export interface EntryRule {
   confirm?: Condition;
   confirmExpr?: string;
   confirmWithinBars?: number;
+  stages?: EntryStage[];
   cooldownMin?: number;
   note?: string;
 }
@@ -269,16 +322,34 @@ export interface PriceRule {
   value: number;
 }
 
+export interface StrategySource {
+  symbol?: string;
+  timeframe?: string;
+  expr: string;
+}
+
+export interface StrategyRanking {
+  symbols?: string[];
+  timeframe?: string;
+  expr: string;
+  order?: "asc" | "desc";
+  minMembers?: number;
+}
+
 export interface StrategyDef {
   id: string;
   name: string;
   version: number;
+  switchRevision?: number;
   description?: string;
   enabled: boolean;
   timeframe: string;
   scope: { type: string; symbols?: string[] };
   activation?: ActivationConfig;
   params?: Record<string, number>;
+  variables?: Record<string, string>;
+  sources?: Record<string, StrategySource>;
+  rankings?: Record<string, StrategyRanking>;
   entryRules: EntryRule[];
   exits: {
     takeProfit?: PriceRule;
@@ -313,6 +384,7 @@ export interface IndicatorMeta {
   label: string;
   params: IndicatorParamDef[];
   outputs: string[];
+  exprNames?: string[];
   liveOnly?: boolean;
 }
 
@@ -339,6 +411,8 @@ export interface BtTrade {
 }
 
 export interface BtMarker {
+  stage?: number;
+  stageCount?: number;
   time: number;
   index: number;
   kind: string; // entryLong|entryShort|exitLong|exitShort|reverseLong|reverseShort|scaleOut|activated|armed
@@ -376,7 +450,33 @@ export interface BtMetrics {
   avgHoldBars: number;
 }
 
+export interface RankingSnapshot {
+  name: string;
+  timeframe: string;
+  closedAt: number;
+  order: string;
+  rows: { symbol: string; rank: number; score: number }[];
+  missing?: string[];
+  excluded?: string[];
+  error?: string;
+}
+
+export interface MarketSnapshot {
+  asOf: number;
+  sources: {
+    name: string;
+    symbol: string;
+    timeframe: string;
+    closedAt: number;
+    value?: number | boolean;
+    error?: string;
+  }[];
+  rankings: RankingSnapshot[];
+}
+
 export interface BacktestResult {
+  warnings?: string[];
+  marketSnapshot?: MarketSnapshot;
   strategyId: string;
   symbol: string;
   interval: string;
@@ -392,6 +492,89 @@ export interface BacktestResult {
   candles?: Candle[];
   equityCurve: { time: number; equity: number }[];
   metrics: BtMetrics;
+}
+
+export type PortfolioAllocation = "equal" | "strategy" | "weights";
+export type MembershipMode = "fixed" | "recorded" | "inline" | "rebuild";
+
+export interface MembershipCoverage {
+  universe: string;
+  enabled: boolean;
+  available: boolean;
+  firstAt: number;
+  lastAt: number;
+}
+
+export interface PoolSnapshot {
+  at: number;
+  until?: number;
+  symbols: string[];
+  excluded?: string[];
+  unknown?: boolean;
+}
+
+export interface PortfolioRequest {
+  universe: string;
+  strategy: StrategyDef;
+  startTime?: number;
+  endTime?: number;
+  capital: number;
+  feeRate: number;
+  slippageBps: number;
+  portfolio: {
+    symbols?: string[];
+    allocation: PortfolioAllocation;
+    weights?: Record<string, number>;
+    maxPositions: number;
+    maxPositionPct: number;
+    reservePct: number;
+  };
+  membership: {
+    mode: MembershipMode;
+    snapshots?: PoolSnapshot[];
+    candidates?: string[];
+  };
+}
+
+export interface PortfolioResult {
+  strategyId: string;
+  interval: string;
+  symbols: string[];
+  portfolio: Partial<PortfolioRequest["portfolio"]>;
+  bars: number;
+  startTime: number;
+  endTime: number;
+  initialCapital: number;
+  finalEquity: number;
+  openAtEnd: boolean;
+  unclosedPositions: number;
+  metrics: BtMetrics;
+  warnings?: string[];
+  membershipMode: MembershipMode;
+  membership: PoolSnapshot[];
+  unknownBars: number;
+  peakPositions: number;
+  totalFeesUsdt: number;
+  trades: (BtTrade & { symbol: string })[];
+  equityCurve: { time: number; equity: number; cash: number; invested: number; positions: number }[];
+  contributions: {
+    symbol: string;
+    pnlUsdt: number;
+    feesUsdt: number;
+    tradeCount: number;
+    entries: number;
+    skipped: number;
+    peakNotionalUsdt: number;
+    unrealizedUsdt?: number;
+  }[];
+  allocations: {
+    time: number;
+    symbol: string;
+    side: string;
+    requestedUsdt: number;
+    allocatedUsdt: number;
+    reason?: string;
+  }[];
 }
 
 export interface ActiveTarget {
@@ -412,6 +595,8 @@ export interface ActiveTarget {
 }
 
 export interface TradeRecord {
+  entryNotionalUsdt?: number;
+  universe?: string;
   id: number;
   symbol: string;
   side: string;

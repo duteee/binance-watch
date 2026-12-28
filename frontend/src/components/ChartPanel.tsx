@@ -2,9 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Check, ChevronDown, ChevronRight, Download, Flame, Plus, RotateCcw, Ruler, Trash2, X } from "lucide-react";
-import { createChart, LineStyle, TickMarkType, type IChartApi, type IPriceLine, type ISeriesApi, type SeriesMarker, type UTCTimestamp } from "lightweight-charts";
+import {
+  CandlestickSeries, createChart, createSeriesMarkers, HistogramSeries, LineSeries, LineStyle, TickMarkType,
+  type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp,
+} from "lightweight-charts";
 import { api } from "../lib/api";
-import { backtestRange, BT_RANGE_OPTS, mapBtMarkers, MAX_BARS, mergePage, type BtRangeKey, type CandleWindow } from "../lib/chartData";
+import { MarketSnapshotPanel } from "./MarketSnapshotPanel";
+import { backtestRange, BT_RANGE_OPTS, chartPaneSizes, mapBtMarkers, MAX_BARS, mergePage, type BtRangeKey, type CandleWindow } from "../lib/chartData";
 import { TF_SECONDS } from "../lib/timeframes";
 import { fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTick, fmtUsdt, fmtVol, tickDecimals } from "../lib/format";
 import type { BtActivation, BtTrade, Candle } from "../lib/types";
@@ -311,6 +315,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const volRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const macdHistRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const difRef = useRef<ISeriesApi<"Line"> | null>(null);
@@ -498,6 +503,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       height: el.clientHeight || 230,
       layout: {
         background: { color: "transparent" },
+        panes: { separatorColor: cc0.line, separatorHoverColor: cc0.line2 },
         textColor: cc0.faint,
         fontSize: 11
       },
@@ -519,34 +525,37 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
         secondsVisible: false,
         tickMarkFormatter: (time: UTCTimestamp, tickMarkType: TickMarkType) => fmtAxisTick(time as number, tickMarkType)
       },
-      rightPriceScale: { borderColor: cc0.line }
+      rightPriceScale: { borderColor: cc0.line, scaleMargins: { top: 0.04, bottom: 0.04 } }
     });
-    const candles = chart.addCandlestickSeries({
+    const candles = chart.addSeries(CandlestickSeries, {
       upColor: cc0.up,
       downColor: cc0.down,
       borderVisible: false,
       wickUpColor: cc0.up,
       wickDownColor: cc0.down
     });
-    const vols = chart.addHistogramSeries({
+    markersRef.current = createSeriesMarkers(candles);
+    const bollUpper = chart.addSeries(LineSeries, { color: "#8b93a7", lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false });
+    const bollMid = chart.addSeries(LineSeries, { color: "#5e6673", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+    const bollLower = chart.addSeries(LineSeries, { color: "#8b93a7", lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false });
+
+    // 分区共享时间轴，分别裁剪价格、成交量和指标，拖动价格轴也不会跨区绘制。
+    const volumePane = chart.addPane();
+    const vols = volumePane.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" },
-      priceScaleId: "",
       color: cc0.line2
     });
-    const bollUpper = chart.addLineSeries({ color: "#8b93a7", lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false });
-    const bollMid = chart.addLineSeries({ color: "#5e6673", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-    const bollLower = chart.addLineSeries({ color: "#8b93a7", lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false });
-    const volMa = chart.addLineSeries({ priceScaleId: "", color: "#e6b800", lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false });
-    const macdHist = chart.addHistogramSeries({
-      priceScaleId: "macd",
-      color: cc0.up
-    });
-    const dif = chart.addLineSeries({ priceScaleId: "macd", color: cc0.accent, lineWidth: 2 });
-    const dea = chart.addLineSeries({ priceScaleId: "macd", color: "#4da3ff", lineWidth: 1 });
+    const volMa = volumePane.addSeries(LineSeries, { color: "#e6b800", lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false });
+    vols.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0 } });
+    const macdPane = chart.addPane();
+    const macdHist = macdPane.addSeries(HistogramSeries, { color: cc0.up });
+    const dif = macdPane.addSeries(LineSeries, { color: cc0.accent, lineWidth: 2 });
+    const dea = macdPane.addSeries(LineSeries, { color: "#4da3ff", lineWidth: 1 });
+    const kdjPane = chart.addPane();
     const kdjAuto = () => ({ priceRange: { minValue: 0, maxValue: 100 } });
-    const kLine = chart.addLineSeries({ priceScaleId: "kdj", color: "#f0b90b", lineWidth: 2, autoscaleInfoProvider: kdjAuto });
-    const dLine = chart.addLineSeries({ priceScaleId: "kdj", color: "#4da3ff", lineWidth: 1, autoscaleInfoProvider: kdjAuto });
-    const jLine = chart.addLineSeries({ priceScaleId: "kdj", color: "#a06bff", lineWidth: 1, autoscaleInfoProvider: kdjAuto });
+    const kLine = kdjPane.addSeries(LineSeries, { color: "#f0b90b", lineWidth: 2, autoscaleInfoProvider: kdjAuto });
+    const dLine = kdjPane.addSeries(LineSeries, { color: "#4da3ff", lineWidth: 1, autoscaleInfoProvider: kdjAuto });
+    const jLine = kdjPane.addSeries(LineSeries, { color: "#a06bff", lineWidth: 1, autoscaleInfoProvider: kdjAuto });
     chartRef.current = chart;
     candleRef.current = candles;
     volRef.current = vols;
@@ -593,6 +602,8 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       measureStartLineRef.current = null;
       measureEndLineRef.current = null;
       ro.disconnect();
+      markersRef.current?.detach();
+      markersRef.current = null;
       chart.remove();
       chartRef.current = null;
       candleRef.current = null;
@@ -618,7 +629,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
     if (!chart || !series) return;
     const cc = chartColors();
     chart.applyOptions({
-      layout: { textColor: cc.faint },
+      layout: { textColor: cc.faint, panes: { separatorColor: cc.line, separatorHoverColor: cc.line2 } },
       grid: { vertLines: { color: cc.line }, horzLines: { color: cc.line } },
       crosshair: {
         vertLine: { color: cc.accent, labelBackgroundColor: cc.accent },
@@ -642,6 +653,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   // 快捷键：1-5 切换常用周期（1m/5m/15m/1h/1d），R 回到最新（输入框中不拦截）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector("main[inert]")) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
       if (e.key >= "1" && e.key <= "5") {
@@ -696,7 +708,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   }, [measureMode, measureAnchorTs, measureEndTs, candles]);
 
   // 当前选中币种有持仓时，在图上画入场/止盈/止损三条价格线，持仓变化时先移除旧线再重建。
-  const selPos = positions.find((p) => p.symbol === selected);
+  const selPos = positions.find((p) => p.symbol === selected && (!p.universe || p.universe === universe));
   useEffect(() => {
     const series = candleRef.current;
     if (!series || !selPos) return;
@@ -715,21 +727,18 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selPos?.symbol, selPos?.entryPrice, selPos?.takeProfitPrice, selPos?.stopLossPrice]);
 
-  // 指标开关变化时重新分配各价格标尺占比：K 线主图（含均线）在上，MACD/KDJ 分区在下，成交量贴主图底部。
+  // 开关只调整分区可见性和比例，保留当前的时间窗口与各序列引用。
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const macdH = showMacd ? 0.2 : 0;
-    const kdjH = showKdj ? 0.2 : 0;
-    const ind = macdH + kdjH;
-    chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.02, bottom: ind + 0.02 } });
-    chart.priceScale("").applyOptions({ scaleMargins: { top: Math.max(0, 1 - ind - 0.13), bottom: ind } });
-    if (showMacd) {
-      chart.priceScale("macd").applyOptions({ scaleMargins: { top: 1 - ind + 0.015, bottom: kdjH + 0.015 } });
-    }
-    if (showKdj) {
-      chart.priceScale("kdj").applyOptions({ scaleMargins: { top: 1 - kdjH + 0.015, bottom: 0.015 } });
-    }
+    const [price, volume, macd, kdj] = chart.panes();
+    const sizes = chartPaneSizes(showMacd, showKdj);
+    price.setStretchFactor(sizes.price);
+    volume.setStretchFactor(sizes.volume);
+    macd.setVisible(showMacd);
+    kdj.setVisible(showKdj);
+    if (showMacd) macd.setStretchFactor(sizes.macd);
+    if (showKdj) kdj.setStretchFactor(sizes.kdj);
   }, [showMacd, showKdj]);
 
   // 切换币种/周期先清空悬浮栏与索引，等新数据到达后由数据 effect 回落到最新一根。
@@ -807,7 +816,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       mas.forEach((m, mi) => {
         let s = seriesMap.get(m.period);
         if (!s) {
-          s = chart.addLineSeries({
+          s = chart.addSeries(LineSeries, {
             color: m.color,
             lineWidth: 1,
             priceLineVisible: false,
@@ -911,15 +920,15 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   // 交易与回测标记统一渲染：按时间升序合并当前实盘持仓入场点与选中策略回测标记（含入池/观察/B/S/反手/平仓），
   // 严格校验 btValid 归属当前币种与周期，杜绝跨币种残留标记。
   useEffect(() => {
-    const series = candleRef.current;
-    if (!series) return;
+    const markers = markersRef.current;
+    if (!markers) return;
     if (candles.length === 0) {
-      series.setMarkers([]);
+      markers.setMarkers([]);
       return;
     }
     const ccTheme = chartColors();
     const posMarkers: SeriesMarker<UTCTimestamp>[] = [];
-    const posNow = !isCustomHist ? positions.find((p) => p.symbol === selected) : undefined;
+    const posNow = !isCustomHist ? positions.find((p) => p.symbol === selected && (!p.universe || p.universe === universe)) : undefined;
     if (posNow) {
       const t = Date.parse(posNow.entryTs) / 1000;
       if (isFinite(t)) {
@@ -945,7 +954,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
     }
     const btMarkers = btValid && btValid.interval === tf ? mapBtMarkers(btValid.markers, candles, showPoolMarkers) : [];
     const merged = [...posMarkers, ...btMarkers].sort((a, b) => (a.time as number) - (b.time as number));
-    series.setMarkers(merged);
+    markers.setMarkers(merged);
   }, [candles, selected, tf, positions, btValid, showPoolMarkers, isCustomHist, themeKey]);
 
   const selStrat = btStratDef;
@@ -1486,11 +1495,18 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
                   metrics: bt.metrics,
                   trades: bt.trades,
                   activations: acts,
+                  warnings: bt.warnings,
+                  marketSnapshot: bt.marketSnapshot,
                 };
                 downloadFile(JSON.stringify(payload, null, 2), "application/json;charset=utf-8", "json");
               };
               return (
                 <>
+                  {bt.warnings?.length ? (
+                    <div role="status" className="mb-1 max-h-16 overflow-y-auto text-warn">
+                      {bt.warnings.map((warning, i) => <div key={i}>{warning}</div>)}
+                    </div>
+                  ) : null}
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
                     <span className="text-muted font-semibold">
                       回测 · {fmtSymbol(bt.symbol)} · {stratName} · {bt.interval} · {bt.bars} 根
@@ -1516,6 +1532,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
                       标记: <b className="text-up">B</b>开多 <b className="text-down">S</b>开空 <b className="text-up">反多</b>/<b className="text-down">反空</b> 平多/平空 <b className="text-accent">入池</b> <span style={{ color: "#a855f7" }}>观</span>
                     </span>
                   </div>
+                  <MarketSnapshotPanel snapshot={bt.marketSnapshot} symbol={bt.symbol} />
                   <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
                     <button
                       type="button"

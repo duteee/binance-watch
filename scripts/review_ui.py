@@ -118,13 +118,13 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             )
 
         def text():
-            return js('document.querySelector(".risk-screen")?.innerText') or ""
+            return js('document.querySelector(".control-workspace")?.innerText') or ""
 
-        def click(label, selector=".risk-screen button"):
+        def click(label, selector=".control-workspace button"):
             action = (
                 "(()=>{const b=Array.from(document.querySelectorAll(" + json.dumps(selector)
-                + ")).find(b=>b.innerText.trim()===" + json.dumps(label)
-                + "&&!b.disabled); if(!b)return false; b.click();return true})()"
+                + ")).find(b=>[b.innerText.trim(),b.ariaLabel].includes(" + json.dumps(label)
+                + ")&&!b.disabled); if(!b)return false; b.click();return true})()"
             )
             for _ in range(40):
                 if js(action):
@@ -140,10 +140,11 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         call("Page.navigate", url=addr + "/?view=drafts")
         # The offline server owns an in-memory configuration. A blank loss
         # limit must not become an explicit zero when the form is saved.
-        click("设置", "header button")
+        click("风控中心", "header button")
+        click("风险限额")
         def set_loss_limit(value):
             assert js("""(() => {
-                const el = document.querySelector('aside input[aria-label="当日亏损熔断 (USDT)"]');
+                const el = document.querySelector('#setting-dailyLossLimitUsdt');
                 if (!el) return false;
                 Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, """
                       + json.dumps(value) + """);
@@ -151,14 +152,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 return true;
             })()""")
         set_loss_limit("")
-        assert js("""[...document.querySelectorAll('aside button')].some(b =>
-                     b.innerText.trim() === '保存并热更新' && b.disabled)""")
+        assert js("""[...document.querySelectorAll('.cc-bottom button')].some(b =>
+                     b.innerText.trim() === '核对并保存' && b.disabled)""")
         set_loss_limit("2600")
-        click("保存并热更新", "aside button")
+        click("核对并保存")
+        click("保存并热更新", "dialog[open] button")
         with urlopen(addr + "/api/config", timeout=2) as response:
             saved = json.load(response)
         assert saved["risk"]["dailyLossLimitUsdt"] == 2600 and saved["execution"]["mode"] == "off"
         print("settings rejected blank loss limit and saved complete offline form OK")
+        click("关闭风控中心")
         click("策略库", "header button")
         click("新建", "button")
         assert js("document.body.innerText.includes('新建策略') && document.body.innerText.includes('条件组')")
@@ -173,7 +176,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         })()""")
         time.sleep(0.15)
         assert js("""[...document.querySelectorAll('[role="switch"]')].some(s =>
-            s.parentElement.innerText.includes("实盘启用") && s.disabled && s.getAttribute("aria-checked") === "false")""")
+            s.parentElement.innerText.includes("启用扫描") && s.disabled && s.getAttribute("aria-checked") === "false")""")
         click("创建策略", "aside button")
         click("", 'aside button[title="复制策略"]')
         copied = """[...document.querySelectorAll("aside input")].some(e =>
@@ -200,13 +203,13 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             ),
         )
         assert "影子权益" in text()
-        click("暂停新仓")
-        click("确认操作")
+        click("暂停开仓", "header button")
+        click("确认暂停开仓", "dialog[open] button")
         time.sleep(0.15)
         print("halt", text()[:90])
         assert "禁止新增风险" in text()
         click("核对后恢复")
-        click("确认操作")
+        click("确认恢复开仓", "dialog[open] button")
         assert "禁止新增风险" not in text()
         for retired in ["期现配对演练", "组合验证", "持续配对", "核对后启用配对", "折扣凯利"]:
             assert retired not in text(), retired
@@ -245,10 +248,10 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 mobile=False,
             )
             time.sleep(0.12)
-            for label in ["故障演练", "账户与风控"]:
+            for label in ["故障演练", "风险概览"]:
                 click(label)
                 assert js(
-                    "Array.from(document.querySelectorAll('.risk-screen,.rd-body')).every(e=>e.scrollWidth<=e.clientWidth)"
+                    "Array.from(document.querySelectorAll('.control-workspace,.cc-body')).every(e=>e.scrollWidth<=e.clientWidth)"
                 ), (label, width, text()[:120])
                 assert label in text()
                 if width == 390 and label == "故障演练":
@@ -256,7 +259,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             print(
                 width,
                 js(
-                    "Array.from(document.querySelectorAll('.risk-screen,.rd-body')).map(e=>[e.clientWidth,e.scrollWidth])"
+                    "Array.from(document.querySelectorAll('.control-workspace,.cc-body')).map(e=>[e.clientWidth,e.scrollWidth])"
                 ),
             )
         w.close()

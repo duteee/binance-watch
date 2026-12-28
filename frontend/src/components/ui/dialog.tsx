@@ -41,7 +41,7 @@ export function Dialog({
       onClick={(e) => {
         if (e.target === ref.current) onClose();
       }}
-      className={cn("m-auto max-h-[92vh] w-full overflow-auto border border-line2 bg-panel p-0 text-primary shadow-2xl max-w-[94vw] backdrop:bg-black/70", widthClass)}
+      className={cn("terminal-dialog m-auto w-full overflow-auto border border-line2 bg-panel p-0 text-primary shadow-2xl backdrop:bg-black/70", widthClass)}
     >
       <div className="flex items-center justify-between gap-3 px-4 h-11 border-b border-line">
         <div className="text-[11px] font-bold tracking-[0.14em] uppercase">{title}</div>

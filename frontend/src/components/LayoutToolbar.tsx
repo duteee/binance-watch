@@ -68,7 +68,7 @@ export default function LayoutToolbar() {
   };
 
   return (
-    <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-panel px-2 py-1">
+    <div className="terminal-layout flex items-center gap-2">
       <label className="flex shrink-0 items-center gap-1.5">
         <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-faint">预设布局</span>
         <select
@@ -113,7 +113,7 @@ export default function LayoutToolbar() {
           </button>
         </Tooltip>
         {panelMenuOpen ? (
-          <div role="menu" className="absolute left-0 top-full z-50 mt-1 w-48 border border-line2 bg-raised py-1 shadow-xl">
+          <div role="menu" className="absolute right-0 top-full z-50 mt-1 w-48 border border-line2 bg-raised py-1 shadow-xl">
             <div className="px-2 py-1 text-[10px] text-faint">点击切换窗口显示 / 隐藏</div>
             {PANEL_IDS.map((id) => {
               const M = PANEL_META[id];

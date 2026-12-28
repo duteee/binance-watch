@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Terminal } from "lucide-react";
 import { useStore } from "../lib/store";
+import { healthColor, money } from "../lib/riskFormat";
 import { useLogStore } from "../lib/logStore";
 import { fmtTaipeiTime } from "../lib/format";
 import { Tooltip } from "./ui/tooltip";
@@ -37,7 +38,8 @@ export default function Footer() {
   const weightUsed = status?.weightPerMin ?? 0;
   const weightLimit = status?.weightLimitPerMin ?? 0;
   const weightPct = weightLimit > 0 ? Math.round((weightUsed / weightLimit) * 100) : 0;
-  const weightClass = weightPct >= 95 ? "text-danger" : weightPct >= 75 ? "text-warn" : "text-body";
+  const weight = status?.health?.weight;
+  const weightClass = healthColor(weight);
   const tickAge = status?.lastTickAgeMs ?? 0;
   const feedOk = status?.feedStatus === "connected";
   const pnl = status?.dailyPnlUsdt ?? 0;
@@ -64,13 +66,13 @@ export default function Footer() {
           </button>
         </Tooltip>
 
-        <span className="flex shrink-0 items-center gap-1.5" title="WebSocket 连接状态（断开时自动重连，REST 轮询兜底）">
+        <span className="flex shrink-0 items-center gap-1.5" title="网页与后端的 WebSocket 连接。断开后页面会重连并尝试通过 HTTP 获取快照。">
           <span className={cn("h-1.5 w-1.5", wsConnected ? "bg-ok" : "bg-danger pulse-dot")} />
-          <span className="text-muted">{wsConnected ? "WS 已连接" : "WS 重连中"}</span>
+          <span className="text-muted">{wsConnected ? "页面已连接" : "页面重连中"}</span>
         </span>
 
-        <span className="hidden shrink-0 items-center gap-1.5 md:flex" title="行情源状态">
-          <span className="text-faint">行情</span>
+        <span className="hidden shrink-0 items-center gap-1.5 md:flex" title="最近一次快照中，后端与交易所的行情连接状态">
+          <span className="text-faint">后端行情</span>
           <span className={feedOk ? "text-body" : "text-warn"}>{status ? status.feedMode + " · " + status.feedStatus : "-"}</span>
         </span>
 
@@ -78,14 +80,14 @@ export default function Footer() {
           <span className="text-faint">权重</span>
           <span className={cn("tabular-nums", weightClass)}>{weightUsed}/{weightLimit || "-"}</span>
           <span className="flex h-[6px] w-12 overflow-hidden bg-line">
-            <span className={cn("h-full", weightPct >= 95 ? "bg-danger" : weightPct >= 75 ? "bg-warn" : "bg-ok")} style={{ width: Math.min(100, weightPct) + "%" }} />
+            <span className={cn("h-full", weight === "critical" ? "bg-danger" : weight === "warning" ? "bg-warn" : "bg-ok")} style={{ width: Math.min(100, weightPct) + "%" }} />
           </span>
           <span className={cn("tabular-nums", weightClass)}>{weightLimit > 0 ? weightPct + "%" : "-"}</span>
         </span>
 
-        <span className="hidden shrink-0 items-center gap-1.5 lg:flex" title="行情 Tick 延迟（距最近一笔行情的时间）">
+        <span className="hidden shrink-0 items-center gap-1.5 lg:flex" title="后端生成快照时，距行情池最近一次报价的时间">
           <span className="text-faint">Tick</span>
-          <span className={cn("tabular-nums", tickAge > 5000 ? "text-danger" : tickAge > 2000 ? "text-warn" : "text-body")}>{status ? tickAge + "ms" : "-"}</span>
+          <span className={cn("tabular-nums", healthColor(status?.health?.tick))}>{status ? tickAge + "ms" : "-"}</span>
         </span>
 
         <span className="hidden shrink-0 items-center gap-1.5 xl:flex" title="监控池币种数 / 当前持仓数">
@@ -97,7 +99,7 @@ export default function Footer() {
           <span className="hidden items-center gap-1.5 md:flex" title="今日盈亏（USDT）">
             <span className="text-faint">今日</span>
             <span className={cn("tabular-nums font-medium", pnl > 0 ? "text-up" : pnl < 0 ? "text-down" : "text-body")}>
-              {(pnl > 0 ? "+" : "") + Math.round(pnl).toLocaleString("en-US") + " USDT"}
+              {(pnl > 0 ? "+" : "") + money(pnl) + " USDT"}
             </span>
           </span>
           <span className="tabular-nums text-muted" title="台北时间（UTC+8）">{fmtTaipeiTime(now / 1000, true)}<span className="text-faint"> 台北</span></span>

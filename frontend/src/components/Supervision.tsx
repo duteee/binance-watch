@@ -168,7 +168,7 @@ function Wallet({ v }: { v: AccountState }) {
     </div>
   );
 }
-export function AccountControls({ r }: { r: RiskSnapshot }) {
+export function AccountControls({ r, stale }: { r: RiskSnapshot; stale: boolean }) {
   const qc = useQueryClient();
   const [action, set] = useState("");
   const [symbol, sym] = useState("");
@@ -182,6 +182,11 @@ export function AccountControls({ r }: { r: RiskSnapshot }) {
     },
   });
   const marks = r.positions.filter((p) => r.locks["discrepancy:" + p.symbol]);
+  const busy = review.isPending || stale;
+  const canReset = !!r.locks.drawdown && !!r.locks.manual && !r.positions.length && !r.pending.length;
+  const canSubmit = action === "import-exit"
+    ? !!r.account && !!order.trim() && marks.some(p => p.symbol === symbol)
+    : action === "ack" ? r.account?.review && r.account.ready : canReset;
   if (!r.account && !r.locks.drawdown) return null;
   return (
     <>
@@ -196,17 +201,18 @@ export function AccountControls({ r }: { r: RiskSnapshot }) {
       )}
       <div className="rd-line rd-left">
         {r.account?.review && (
-          <button disabled={!r.account.ready} onClick={() => set("ack")}>
+          <button disabled={busy || !r.account.ready} onClick={() => set("ack")}>
             确认账户流水
           </button>
         )}
         {r.locks.drawdown && (
-          <button disabled={!r.locks.manual || !!r.positions.length} onClick={() => set("reset-drawdown")}>
+          <button disabled={busy || !canReset} onClick={() => set("reset-drawdown")}>
             重置回撤基准
           </button>
         )}
         {marks.length > 0 && r.account && (
           <button
+            disabled={busy}
             onClick={() => {
               set("import-exit");
               sym(marks[0].symbol);
@@ -238,7 +244,7 @@ export function AccountControls({ r }: { r: RiskSnapshot }) {
           )}
           <div className="rd-line rd-left">
             <button
-              disabled={review.isPending || (action === "import-exit" && !order)}
+              disabled={busy || !canSubmit}
               onClick={() => review.mutate()}
             >
               确认{actions[action]}

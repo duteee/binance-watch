@@ -97,7 +97,7 @@ test:
 	$(GO) test ./...
 
 test-frontend:
-	$(NODE) --test frontend/tests/terminal.test.mjs frontend/tests/chart.test.mjs
+	$(NODE) --test frontend/tests/terminal.test.mjs frontend/tests/chart.test.mjs frontend/tests/strategyDraft.test.mjs frontend/tests/settings.test.mjs
 
 test-qlib:
 	$(PYTHON) -m unittest discover -s binance_qlib -p "test_*.py"

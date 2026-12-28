@@ -8,11 +8,14 @@ export interface RiskSnapshot {
   asOf: string;
   lastReconcile: string;
   halted: boolean;
+  canResume: boolean;
+  budgetWarning?: string;
   mode: string;
   universe: string;
   locks: Record<string, string>;
   pending: {
     clientOrderId: string;
+    universe?: string;
     kind: string;
     symbol: string;
     side: string;
@@ -21,6 +24,7 @@ export interface RiskSnapshot {
     refPrice: number;
   }[];
   positions: Position[];
+  spotDust?: Record<string, { qty: number; costUsdt: number }>;
   cash: number;
   equity: number;
   gross: number;

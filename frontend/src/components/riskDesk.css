@@ -1,27 +1,4 @@
-.risk-screen {
-  position: fixed;
-  inset: 0;
-  margin: auto;
-  padding: 0;
-  width: min(1180px, 96vw);
-  height: min(880px, 94dvh);
-  background: var(--c-panel);
-  color: var(--c-text);
-  border: 1px solid var(--c-line2);
-  border-radius: 12px;
-  box-shadow: 0 28px 84px #0006;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-}
-.risk-screen[open] {
-  display: flex;
-  flex-direction: column;
-}
-.risk-screen::backdrop {
-  background: rgb(5 9 14 / 66%);
-  backdrop-filter: blur(2px);
-}
-.risk-screen :is(.rd-bar, .rd-line, .rd-head, nav, .rd-notice, summary) {
+.risk-screen :is(.rd-line, .rd-head, .rd-notice, summary) {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -32,15 +9,6 @@
 }
 .risk-screen .rd-left {
   justify-content: flex-start;
-}
-.risk-screen .rd-bar {
-  padding: 14px 22px 8px;
-  color: var(--c-accent);
-}
-.risk-screen h2 {
-  font-size: 17px;
-  font-weight: 600;
-  color: var(--c-text);
 }
 .risk-screen h3 {
   font-size: 14px;
@@ -72,40 +40,6 @@
   color: var(--c-accent);
   background: color-mix(in srgb, var(--c-accent) 8%, var(--c-panel));
   border-color: color-mix(in srgb, var(--c-accent) 35%, var(--c-line));
-}
-.risk-screen .rd-close {
-  margin-left: auto;
-  background: none;
-  border: 0;
-  padding: 5px;
-}
-.risk-screen nav {
-  padding: 0 22px;
-  gap: 6px 18px;
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--c-line2);
-}
-.risk-screen nav button,
-.risk-screen nav button[aria-pressed="true"] {
-  border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  padding: 11px 2px;
-  background: none;
-  font-weight: 550;
-}
-.risk-screen nav button[aria-pressed="true"] {
-  border-color: var(--c-accent);
-}
-.risk-screen .rd-body {
-  overflow: auto;
-  padding: 18px 22px 24px;
-  display: flex;
-  flex-direction: column;
-  gap: 15px;
-}
-.risk-screen .rd-body > * {
-  flex-shrink: 0;
 }
 .risk-screen .rd-head {
   background: var(--c-panel2);
@@ -147,17 +81,6 @@
   display: grid;
   gap: 10px;
 }
-.risk-screen .rd-track {
-  height: 6px;
-  border-radius: 3px;
-  background: var(--c-active);
-  overflow: hidden;
-}
-.risk-screen .rd-track i {
-  height: 100%;
-  display: block;
-  background: var(--c-warn);
-}
 .risk-screen .rd-notice {
   padding: 10px 12px;
   background: color-mix(in srgb, var(--c-warn) 7%, var(--c-panel));
@@ -184,34 +107,34 @@
 .risk-screen .rd-metrics .rd-up {
   color: var(--c-up);
 }
-.risk-screen .rd-table {
+:is(.risk-screen, .cc-box) .rd-table {
   border: 1px solid var(--c-line);
   border-radius: 7px;
   overflow: auto;
   max-height: 250px;
 }
-.risk-screen table {
+:is(.risk-screen, .cc-box) table {
   border-collapse: collapse;
   width: 100%;
   white-space: nowrap;
   font-size: 12px;
 }
-.risk-screen :is(th, td) {
+:is(.risk-screen, .cc-box) :is(th, td) {
   text-align: right;
   padding: 9px 11px;
   border-bottom: 1px solid var(--c-line);
 }
-.risk-screen :is(th, td):first-child {
+:is(.risk-screen, .cc-box) :is(th, td):first-child {
   text-align: left;
 }
-.risk-screen th {
+:is(.risk-screen, .cc-box) th {
   font-weight: 500;
   color: var(--c-muted);
   background: var(--c-panel2);
   position: sticky;
   top: 0;
 }
-.risk-screen .rd-empty {
+.cc-box .rd-empty {
   padding: 35px 8px;
   text-align: center;
   color: var(--c-muted);
@@ -254,31 +177,16 @@
 .risk-screen .rd-line > span {
   overflow-wrap: anywhere;
 }
-.risk-screen details[open] > summary {
+:is(.risk-screen details, details.risk-screen)[open] > summary {
   color: var(--c-accent);
 }
 .risk-screen summary::before {
   content: "▸";
 }
-.risk-screen details[open] > summary::before {
+:is(.risk-screen details, details.risk-screen)[open] > summary::before {
   content: "▾";
 }
 @media (max-width: 850px) {
-  .risk-screen nav {
-    padding: 0 12px;
-    gap: 0 12px;
-  }
-  .risk-screen nav button,
-  .risk-screen nav button[aria-pressed="true"] {
-    font-size: 12px;
-    padding: 8px 0;
-  }
-  .risk-screen nav svg {
-    display: none;
-  }
-  .risk-screen .rd-body {
-    padding: 12px;
-  }
   .risk-screen .rd-metrics {
     grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
   }

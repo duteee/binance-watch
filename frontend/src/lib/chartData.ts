@@ -2,6 +2,14 @@ import type { SeriesMarker, UTCTimestamp } from "lightweight-charts";
 import type { BtMarker, Candle } from "./types";
 import { TF_SECONDS } from "./timeframes.ts";
 
+// 隐藏的副图将高度让给主图，成交量始终有独立的空间。
+export function chartPaneSizes(showMacd: boolean, showKdj: boolean) {
+  const volume = 13;
+  const macd = showMacd ? 20 : 0;
+  const kdj = showKdj ? 20 : 0;
+  return { price: 100 - volume - macd - kdj, volume, macd, kdj };
+}
+
 export type BtRangeKey = "2000b" | "24h" | "3d" | "7d" | "14d" | "30d" | "custom";
 export const BT_RANGE_OPTS: { key: BtRangeKey; label: string; sec?: number }[] = [
   { key: "2000b", label: "近2000根" },
@@ -118,7 +126,8 @@ export function mapBtMarkers(raw: BtMarker[] | undefined, candles: Candle[], sho
             out.push({
               ...base, size: 1.0,
               position: m.side === "SHORT" ? "aboveBar" : "belowBar",
-              shape: "circle", color: "#a855f7", text: "观",
+              shape: "circle", color: "#a855f7",
+              text: m.stage && m.stageCount && m.stageCount > 1 ? "观" + m.stage + "/" + m.stageCount : "观",
             });
           }
           break;

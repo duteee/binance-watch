@@ -2,25 +2,16 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Flame, Radar } from "lucide-react";
 import { api } from "../lib/api";
-import { fmtPct, fmtPriceTick, fmtSymbol, fmtTime } from "../lib/format";
+import { fmtPct, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTime } from "../lib/format";
 import { useStore } from "../lib/store";
 import { Badge } from "./ui/badge";
 import { cn } from "../lib/utils";
-import type { Snapshot } from "../lib/types";
+import type { RadarReading } from "../lib/types";
 
-type FilterMode = "all" | "strategy" | "radar";
+type FilterMode = "all" | "strategy" | "radar" | "history";
+type RadarRow = RadarReading & { symbol: string; price: number; tickSize?: number };
 
-interface RadarHit {
-  snap: Snapshot;
-  tags: string[];
-}
-
-/**
- * 活跃目标池独立窗口：
- *   1) 策略活跃池（后端 liveRunner）：展示通过策略「动态异动激活（Hot Pool）」进入活跃期、观察期（ARMED）或持仓中的标的；
- *   2) 实时异动雷达（前端即时计算）：展示此刻正在触发急涨/急跌/放量阈值的标的（即使尚未到收盘或未开启实盘也能第一时间捕捉）。
- * 点击任意行自动联动走势图切换到该标的。
- */
+// 策略状态和异动均由后端产生。客户端只做选择、排序和展示。
 export default function ActivePoolPanel() {
   const activeTargets = useStore((s) => s.activeTargets);
   const symbols = useStore((s) => s.symbols);
@@ -28,55 +19,44 @@ export default function ActivePoolPanel() {
   const select = useStore((s) => s.select);
   const [mode, setMode] = useState<FilterMode>("all");
 
-  const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: 5000 });
-  const sc = cfgQ.data?.scanner;
-  const legacyThr = cfgQ.data?.strategy;
-  const thr = sc?.alertChange1mPct != null
-    ? {
-        priceChange1mPct: sc.alertChange1mPct,
-        priceDrop5mPct: sc.alertDrop5mPct ?? 4,
-        volumeSurgeRatio: sc.alertVolumeRatio ?? 5,
-        spreadExpandPct: sc.alertSpreadPct ?? 1.5,
-      }
-    : legacyThr;
-
-  const tickOf = useMemo(() => {
-    const m = new Map<string, number>();
+  const universe = useStore((s) => s.status?.universe ?? "");
+  const connected = useStore((s) => s.wsConnected);
+  const history = useQuery({
+    queryKey: ["radar", universe, connected],
+    queryFn: ({ signal }) => api.radar(universe, signal),
+    enabled: mode === "history" && !!universe,
+    refetchInterval: 3000,
+    refetchOnWindowFocus: "always",
+    refetchOnReconnect: "always",
+    refetchOnMount: "always",
+  });
+  const tickOf = useMemo(() => new Map(symbols.map((s) => [s.symbol, s.tickSize])), [symbols]);
+  const radarHits = useMemo(() => {
+    const hits: RadarRow[] = [];
     for (const s of symbols) {
-      if (s.tickSize) m.set(s.symbol, s.tickSize);
+      if (s.radar?.tags.length) {
+        hits.push({ ...s.radar, symbol: s.symbol, price: s.price, tickSize: s.tickSize });
+      }
     }
-    return m;
+    return hits.sort((a, b) => Math.abs(b.change1mPct) - Math.abs(a.change1mPct));
   }, [symbols]);
-
-  const radarHits = useMemo<RadarHit[]>(() => {
-    if (!thr) return [];
-    const activeSet = new Set(activeTargets.map((t) => t.symbol));
-    const hits: RadarHit[] = [];
-    for (const s of symbols) {
-      const tags: string[] = [];
-      if (thr.priceChange1mPct > 0 && s.change1mPct >= thr.priceChange1mPct) tags.push("1m急涨");
-      if (thr.priceDrop5mPct > 0 && s.change5mPct <= -thr.priceDrop5mPct) tags.push("5m急跌");
-      if (thr.volumeSurgeRatio > 0 && s.volumeRatio >= thr.volumeSurgeRatio && s.change1mPct > 0) tags.push("量价齐升");
-      if (thr.spreadExpandPct > 0 && s.spreadPct >= thr.spreadExpandPct) tags.push("价差异动");
-      if (tags.length > 0 && !activeSet.has(s.symbol)) {
-        hits.push({ snap: s, tags });
-      }
-    }
-    hits.sort((a, b) => Math.abs(b.snap.change1mPct) - Math.abs(a.snap.change1mPct));
-    return hits;
-  }, [symbols, thr, activeTargets]);
-
+  const otherHits = useMemo(() => {
+    const active = new Set(activeTargets.map((t) => t.symbol));
+    return radarHits.filter((s) => !active.has(s.symbol));
+  }, [activeTargets, radarHits]);
+  const rows = mode === "history" ? history.data?.events ?? [] : mode === "all" ? otherHits : radarHits;
   const showStrategy = mode === "all" || mode === "strategy";
-  const showRadar = mode === "all" || mode === "radar";
+  const showRadar = mode !== "strategy";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
       <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-line px-2 py-1">
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-0.5">
           {([
-            ["all", `全部 (${activeTargets.length + radarHits.length})`],
+            ["all", `全部 (${activeTargets.length + otherHits.length})`],
             ["strategy", `策略池 (${activeTargets.length})`],
             ["radar", `实时异动 (${radarHits.length})`],
+            ["history", "历史"],
           ] as [FilterMode, string][]).map(([k, label]) => (
             <button
               key={k}
@@ -93,7 +73,18 @@ export default function ActivePoolPanel() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto divide-y divide-line">
+      <div key={mode} className="min-h-0 flex-1 overflow-auto divide-y divide-line">
+        {mode === "history" && (
+          <div className="px-2 py-1.5 text-[10px] text-faint">
+            <span>后端记录 · 当前市场最近 200 条 · UTC+8</span>
+            {history.data?.storageError && <div className="text-warn">历史存储异常，部分记录可能仅保存在内存中。</div>}
+            {history.isError ? (
+              <div className="text-warn">历史同步失败，正在重试。{history.data && "当前为上次同步结果。"}</div>
+            ) : !universe || history.isPending ? (
+              <div>正在同步异动记录…</div>
+            ) : !rows.length ? <div>当前市场暂无异动记录。</div> : null}
+          </div>
+        )}
         {showStrategy && activeTargets.length > 0 ? (
           <div className="divide-y divide-line">
             {activeTargets.map((t) => {
@@ -137,7 +128,7 @@ export default function ActivePoolPanel() {
                     </span>
                   </div>
                   <div className="mt-0.5 flex items-center justify-between text-[9px] text-faint">
-                    <span className="truncate">{t.reason}</span>
+                    <span className="truncate" title={t.reason}>{t.reason}</span>
                     {t.activatedAt ? <span className="shrink-0 tabular-nums">{fmtTime(t.activatedAt)}</span> : null}
                   </div>
                 </button>
@@ -146,17 +137,19 @@ export default function ActivePoolPanel() {
           </div>
         ) : null}
 
-        {showRadar && radarHits.length > 0 ? (
+        {showRadar && rows.length > 0 ? (
           <div className="divide-y divide-line">
-            {radarHits.map(({ snap, tags }) => {
+            {rows.map((snap, i) => {
+              const available = tickOf.has(snap.symbol);
               const isSel = snap.symbol === selected;
               return (
                 <button
-                  key={"radar|" + snap.symbol}
+                  key={mode === "history" ? snap.ts + "|" + snap.symbol + "|" + i : snap.symbol}
+                  disabled={!available}
                   type="button"
                   onClick={() => select(snap.symbol)}
                   className={cn(
-                    "w-full text-left px-2 py-1.5 border-l-2 hover:bg-panel2 cursor-pointer",
+                    "w-full text-left px-2 py-1.5 border-l-2 enabled:hover:bg-panel2 enabled:cursor-pointer",
                     isSel ? "border-l-accent bg-panel2" : "border-l-transparent"
                   )}
                 >
@@ -165,17 +158,24 @@ export default function ActivePoolPanel() {
                       <Radar className="w-3 h-3 text-warn shrink-0" />
                       <span className="text-[12px] font-semibold text-body truncate">{fmtSymbol(snap.symbol)}</span>
                     </span>
-                    <span className="flex items-center gap-1 shrink-0">
-                      {tags.map((tag) => (
+                    <span className="flex flex-wrap justify-end gap-1">
+                      {snap.tags.map((tag) => (
                         <Badge key={tag} tone={tag.includes("跌") ? "down" : "warn"}>{tag}</Badge>
                       ))}
                     </span>
                   </div>
-                  <div className="mt-0.5 flex items-center justify-between text-[10px] text-muted tabular-nums">
+                  {mode === "history" && (
+                    <div className="mt-0.5 text-[10px] tabular-nums text-faint">
+                      {fmtTaipeiDate(Date.parse(snap.ts) / 1000)} {fmtTime(snap.ts)}
+                      {!available && " · 已移出监控池"}
+                    </div>
+                  )}
+                  <div className="mt-0.5 flex flex-wrap items-center justify-between text-[10px] text-muted tabular-nums">
                     <span>
                       1m <span className={snap.change1mPct >= 0 ? "text-up" : "text-down"}>{fmtPct(snap.change1mPct)}</span>
                       {" · "}5m <span className={snap.change5mPct >= 0 ? "text-up" : "text-down"}>{fmtPct(snap.change5mPct)}</span>
                       {" · "}量比 {snap.volumeRatio.toFixed(1)}x
+                      {snap.tags.includes("价差异动") && <> · 价差 {snap.spreadPct.toFixed(2)}%</>}
                     </span>
                     <span className="text-body font-medium">{fmtPriceTick(snap.price, snap.tickSize)}</span>
                   </div>
@@ -185,12 +185,9 @@ export default function ActivePoolPanel() {
           </div>
         ) : null}
 
-        {((showStrategy ? activeTargets.length : 0) + (showRadar ? radarHits.length : 0)) === 0 ? (
+        {mode !== "history" && !((showStrategy && activeTargets.length) || (showRadar && rows.length)) ? (
           <div className="px-3 py-5 text-center text-[11px] leading-relaxed text-faint">
-            当前暂无活跃目标标的。
-            <div className="mt-1 text-[10px]">
-              启用带「动态异动激活」的策略后，只有突发拉升/暴跌的币种才会进入此窗口跟踪，横盘死水票自动过滤。
-            </div>
+            {mode === "radar" ? "当前没有正在触发的异动，可在「历史」回看。" : "当前暂无活跃目标。"}
           </div>
         ) : null}
       </div>
