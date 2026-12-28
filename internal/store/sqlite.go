@@ -16,7 +16,8 @@ import (
 	"time"
 
 	"binance-trader/internal/model"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed sqlite_schema.sql
@@ -36,6 +37,19 @@ type Database struct {
 	root      string
 	dailyMu   sync.Mutex
 	dailyPath string
+	annotator atomic.Pointer[JournalAnnotator]
+}
+
+// JournalAnnotator returns optional private JSON metadata for the same
+// journal row. It must be pure, bounded, and never perform I/O.
+type JournalAnnotator func(account string, record any) []byte
+
+func (db *Database) SetJournalAnnotator(fn JournalAnnotator) {
+	if fn == nil {
+		db.annotator.Store(nil)
+		return
+	}
+	db.annotator.Store(&fn)
 }
 
 // PortfolioStore atomically commits a recovery image and any corresponding order
@@ -56,9 +70,10 @@ type StateReportStore interface {
 // SQLiteStore binds every operation to one account. Closing one account does
 // not interrupt another account's commands or the process-wide writer.
 type SQLiteStore struct {
-	db     *sql.DB
-	id     string
-	closed atomic.Bool
+	db        *sql.DB
+	id        string
+	closed    atomic.Bool
+	annotator *atomic.Pointer[JournalAnnotator]
 }
 
 var (
@@ -69,10 +84,12 @@ var (
 	_ PortfolioStore   = (*SQLiteStore)(nil)
 )
 
-func (db *Database) SQL() *sql.DB                   { return db.sql }
-func (db *Database) Close() error                   { return db.sql.Close() }
-func (db *Database) Account(id string) *SQLiteStore { return &SQLiteStore{db: db.sql, id: id} }
-func (s *SQLiteStore) Close() error                 { s.closed.Store(true); return nil }
+func (db *Database) SQL() *sql.DB { return db.sql }
+func (db *Database) Close() error { return db.sql.Close() }
+func (db *Database) Account(id string) *SQLiteStore {
+	return &SQLiteStore{db: db.sql, id: id, annotator: &db.annotator}
+}
+func (s *SQLiteStore) Close() error { s.closed.Store(true); return nil }
 func (s *SQLiteStore) ready() error {
 	if s.closed.Load() {
 		return os.ErrClosed
@@ -90,6 +107,27 @@ const (
 	backupReader
 	imageReader
 )
+
+// OpenLedgerReader sees committed WAL pages without occupying the trading
+// connection. An unnamed in-memory database has no second connection.
+func OpenLedgerReader(db *sql.DB) (*sql.DB, error) {
+	var path string
+	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, nil
+	}
+	reader, err := openConnection(path, backupReader)
+	if err != nil {
+		return nil, err
+	}
+	if err := reader.Ping(); err != nil {
+		_ = reader.Close()
+		return nil, err
+	}
+	return reader, nil
+}
 
 // Apply connection-scoped options through the DSN, even after driver reconnects.
 // Escaping is important on Windows and for directories containing # or ?.
@@ -292,14 +330,49 @@ type executor interface {
 	Exec(string, ...any) (sql.Result, error)
 }
 
+// An optional projection can never veto a trade. Prepare it before acquiring
+// the writer and keep the original record on invalid or oversized metadata.
+func (s *SQLiteStore) annotation(record any) (data []byte) {
+	if s.annotator == nil {
+		return nil
+	}
+	fn := s.annotator.Load()
+	if fn == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			data = nil
+		}
+	}()
+	data = (*fn)(s.id, record)
+	if len(data) == 0 || len(data) > maxLogLine || data[0] != '[' || !json.Valid(data) {
+		return nil
+	}
+	return data
+}
+
+// Only a failed statement, before any COMMIT, may request a retry without
+// optional bytes. Do not retry an ambiguous write, a check or an I/O error.
+func annotationTooLarge(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && (e.Code() == sqlite3.SQLITE_FULL || e.Code() == sqlite3.SQLITE_TOOBIG)
+}
+
 // table is always a constant from the journal list, never a request parameter.
-func appendSQL(exec executor, id, table string, record any) error {
+func appendSQL(exec executor, id, table string, record any, annotation []byte) error {
 	raw, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
 	if len(raw)+1 > maxLogLine {
 		return fmt.Errorf("record exceeds %d byte replay limit", maxLogLine)
+	}
+	const field = `,"_notice":`
+	if len(annotation) > 0 && len(raw)+len(field)+len(annotation)+1 <= maxLogLine && raw[0] == '{' {
+		raw = append(raw[:len(raw)-1], field...)
+		raw = append(raw, annotation...)
+		raw = append(raw, '}')
 	}
 	_, err = exec.Exec("INSERT INTO "+table+"(account_id,body) VALUES(?,?)", id, string(raw))
 	return err
@@ -308,7 +381,12 @@ func (s *SQLiteStore) append(table string, record any) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	return appendSQL(s.db, s.id, table, record)
+	note := s.annotation(record)
+	err := appendSQL(s.db, s.id, table, record, note)
+	if err != nil && len(note) > 0 && annotationTooLarge(err) {
+		return appendSQL(s.db, s.id, table, record, nil)
+	}
+	return err
 }
 func (s *SQLiteStore) AppendOrder(o model.Order) error       { return s.append("orders", o) }
 func (s *SQLiteStore) AppendSignal(v model.Signal) error     { return s.append("signals", v) }

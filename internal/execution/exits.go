@@ -15,13 +15,25 @@ import (
 // ExitRequest carries the position observed when the exit was decided.
 // Zero-valued entry fields are for unconditional local closes only.
 type ExitRequest struct {
-	Symbol, Reason string
-	EntryTS        time.Time
-	EntryClientID  string
-	ExpectedQty    float64 // Multi-market manual confirmation, zero for strategy exits.
-	Fraction       float64
-	ScaleOutStep   int
-	Metrics        map[string]float64
+	Symbol, Reason  string
+	EntryTS         time.Time
+	EntryClientID   string
+	ExpectedQty     float64 // Multi-market manual confirmation, zero for strategy exits.
+	Fraction        float64
+	ScaleOutStep    int
+	Metrics         map[string]float64
+	TriggerActivity *model.Activity `json:"-"`
+}
+
+// TriggerActivities preserves the original rule, price, key and observation
+// time without reconstructing a strategy event from the free-form reason.
+func (e ExitRequest) TriggerActivities(mode string) []model.Activity {
+	if e.TriggerActivity == nil {
+		return nil
+	}
+	a := *e.TriggerActivity
+	a.Mode = mode
+	return []model.Activity{a}
 }
 
 func (m *Manager) ClosePosition(ctx context.Context, symbol, reason string) (*model.Order, float64, error) {
@@ -40,7 +52,8 @@ func (m *Manager) ExitPosition(ctx context.Context, exit ExitRequest) (*model.Or
 	}
 	m.channelMu.RLock()
 	defer m.channelMu.RUnlock()
-	if m.broker.Mode() == "off" {
+	mode := m.broker.Mode()
+	if mode == "off" {
 		return nil, 0, fmt.Errorf("交易通道未启用")
 	}
 	m.mu.Lock()
@@ -87,6 +100,7 @@ func (m *Manager) ExitPosition(ctx context.Context, exit ExitRequest) (*model.Or
 	if pos.Side == "SHORT" {
 		side = "BUY"
 	}
+	prior := exit.TriggerActivities(mode)
 	if b, ok := m.broker.(*BinanceBroker); ok {
 		if pos.TPPrice > 0 || pos.SLPrice > 0 {
 			// A crash between cancelling protection and submitting the exit must
@@ -100,7 +114,12 @@ func (m *Manager) ExitPosition(ctx context.Context, exit ExitRequest) (*model.Or
 				return nil, 0, err
 			}
 		}
-		if err := b.cancelProtection(ctx, pos, dust); err != nil {
+		if err := b.cancelProtection(ctx, pos, dust, func(id string) {
+			a := protectionActivity(pos, b.cfg.Market.Universe, id, "CANCELED")
+			a.Original = new(model.ActivityPublication)
+			prior = append(prior, a)
+			m.emit("activity", a)
+		}); err != nil {
 			m.setLock("protection:"+symbol, "撤销保护单未确认，需立即核对")
 			return nil, 0, err
 		}
@@ -115,7 +134,7 @@ func (m *Manager) ExitPosition(ctx context.Context, exit ExitRequest) (*model.Or
 	if err != nil {
 		return nil, 0, err
 	}
-	return m.submitReserved(ctx, in, exit.Metrics)
+	return m.submitReserved(ctx, in, exit.Metrics, prior...)
 }
 
 // CloseAll freezes entries before draining outstanding submissions.

@@ -92,7 +92,7 @@ func (s *Server) applySettingsIfCurrent(patch config.Config, expected string) (c
 		return config.Config{}, errStaleSettings
 	}
 	if cur.Execution.Mode != patch.Execution.Mode && (cur.Execution.Mode == "paper" || cur.Execution.Mode == "demo" || patch.Execution.Mode == "paper" || patch.Execution.Mode == "demo" || cur.Binance.MultiMarket) {
-		return config.Config{}, fmt.Errorf("切换交易环境需要在服务端设置 BT_EXEC_MODE 并重启，避免跨环境使用账本")
+		return config.Config{}, fmt.Errorf("请通过账户管理切换交易环境，当前通道不支持直接更换账本")
 	}
 	saveShared := selected == nil || sharedSettingsChanged(cur, patch)
 	updated := cur
@@ -155,6 +155,7 @@ func (s *Server) applySettingsIfCurrent(patch config.Config, expected string) (c
 func publicConfig(c config.Config) config.Config {
 	c.Notify.WebhookURL = ""
 	c.Market.ProxyURL = ""
+	c.Market.NoProxy = nil
 	if c.Market.ExcludeSymbols == nil {
 		c.Market.ExcludeSymbols = []string{}
 	}

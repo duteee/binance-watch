@@ -36,6 +36,7 @@ type AccountInfo struct {
 	Available        bool   `json:"available"`
 	Reason           string `json:"reason,omitempty"`
 	Running          bool   `json:"running"`
+	AutoTrade        bool   `json:"autoTrade"`
 	Halted           bool   `json:"halted"`
 	ManuallyPaused   bool   `json:"manuallyPaused"`
 	EmergencyHalted  bool   `json:"emergencyHalted"`
@@ -69,7 +70,6 @@ type Manager struct {
 	strategyDir string
 	emitter     atomic.Pointer[func(string, string, any)]
 	eligible    func(string) bool
-	controlled  bool
 	start       Start
 	drains      map[string]func()
 	closed      bool
@@ -99,7 +99,7 @@ func open(db *store.Database, root, strategyDir string, cfg func() config.Config
 	}
 	m := &Manager{
 		db: db, reg: reg, cfg: cfg, strategyDir: strategyDir, eligible: eligible,
-		controlled: strings.TrimSpace(os.Getenv("BT_CONTROL_TOKEN")) != "", drains: make(map[string]func()),
+		drains: make(map[string]func()),
 	}
 	if emit != nil {
 		// The compatibility callback lacks account identity. Do not publish
@@ -207,24 +207,36 @@ func liveExposures(db *store.Database, selected string) (map[string]bool, error)
 
 func (m *Manager) SQL() *sql.DB { return m.db.SQL() }
 
-func (m *Manager) liveAllowed() bool {
-	c := m.cfg()
-	return m.controlled && c.Binance.LiveTrading && c.Binance.MultiMarket
+func liveAllowed(c config.Config, p config.Permissions) bool {
+	return p.Controlled && c.Binance.LiveTrading && c.Binance.MultiMarket
 }
 
-func (m *Manager) permits(mode string) error {
+// CanDisableLive also checks flat live desks, which can still accept work.
+// The caller holds the selection gate through the settings commit.
+func (m *Manager) CanDisableLive() error {
+	for _, s := range m.Running() {
+		if s.Mode == trading.Live {
+			return errors.New("仍有实盘账户在运行，请先切换到模拟账户并关闭所有实盘账户的后台运行")
+		}
+	}
+	return nil
+}
+
+func (m *Manager) permits(id, mode string) error {
+	c := m.cfg()
+	p := c.AccountPermissions(id)
 	switch mode {
 	case trading.Paper:
 		return nil
 	case trading.Live:
-		if !m.liveAllowed() {
-			return errors.New("实盘需服务端开启 multiMarket、liveTrading 并设置控制令牌")
+		if !liveAllowed(c, p) {
+			return errors.New("请在「设置 → 操作授权」设置控制口令并开启实盘准入")
 		}
 	case trading.Demo:
-		if !m.controlled {
-			return errors.New("请先在服务端设置 BT_CONTROL_TOKEN")
+		if !p.Controlled {
+			return errors.New("请先在「设置 → 操作授权」设置控制口令")
 		}
-		if m.cfg().Binance.PortfolioMargin {
+		if c.Binance.PortfolioMargin {
 			return errors.New("官方模拟不支持组合保证金")
 		}
 	default:
@@ -234,6 +246,9 @@ func (m *Manager) permits(mode string) error {
 }
 
 func scoped(c config.Config, p profiles.Profile) config.Config {
+	if c.Permissions != nil {
+		c.AccountID = p.ID
+	}
 	c.Execution.Mode = p.Mode
 	c.Binance.LiveTrading = p.Mode == trading.Live && c.Binance.LiveTrading
 	if p.Capital > 0 {
@@ -291,7 +306,7 @@ func (m *Manager) credentials(p profiles.Profile) (string, string, error) {
 	if p.Archived {
 		return "", "", errors.New("账户已归档")
 	}
-	if err := m.permits(p.Mode); err != nil {
+	if err := m.permits(p.ID, p.Mode); err != nil {
 		return "", "", err
 	}
 	if p.Mode == trading.Paper {
@@ -306,7 +321,7 @@ func (m *Manager) credentials(p profiles.Profile) (string, string, error) {
 	}
 	key, secret := m.defaults(p.Mode)
 	if key == "" || secret == "" {
-		return "", "", errors.New("服务端未设置对应环境的密钥")
+		return "", "", errors.New("默认账户未配置密钥，请在账户管理中添加账户")
 	}
 	if err := m.reg.CheckCredentials(key, secret); err != nil {
 		return "", "", err
@@ -369,7 +384,8 @@ func newRevision() string {
 func (m *Manager) List() (Directory, error) {
 	state := m.current.Load()
 	s := state.active
-	v := Directory{ActiveID: s.ID, Revision: s.Revision, LiveAllowed: m.liveAllowed(), Controlled: m.controlled, AutoTrade: os.Getenv("BT_AUTO_TRADE") == "1"}
+	c := m.cfg()
+	v := Directory{ActiveID: s.ID, Revision: s.Revision}
 	ps, err := m.reg.List()
 	if err != nil {
 		return v, err
@@ -383,7 +399,16 @@ func (m *Manager) List() (Directory, error) {
 			v.Accounts = append(v.Accounts, AccountInfo{Profile: p, Reason: "已归档"})
 			continue
 		}
-		row := AccountInfo{Profile: p, Available: true, ActiveStrategies: counts[p.ID]}
+		grants := c.AccountPermissions(p.ID)
+		row := AccountInfo{Profile: p, Available: true, ActiveStrategies: counts[p.ID],
+			AutoTrade: p.Mode == trading.Paper || grants.Controlled && grants.AutoTrade}
+		if p.ID == s.ID {
+			v.Controlled, v.LiveAllowed, v.AutoTrade = grants.Controlled, liveAllowed(c, grants), row.AutoTrade
+			if c.Permissions == nil {
+				// Older callers expose one service-wide signed switch here.
+				v.AutoTrade = grants.AutoTrade
+			}
+		}
 		if running := state.byID[p.ID]; running != nil {
 			risk := running.Desk.RiskSnapshot()
 			row.Running, row.Halted = true, risk.Halted
@@ -413,7 +438,7 @@ func (m *Manager) Create(name, mode string, capital float64, key, secret string)
 	if err := m.checkPublicName(name); err != nil {
 		return err
 	}
-	if err := m.permits(mode); err != nil {
+	if err := m.permits(m.Active().ID, mode); err != nil {
 		return err
 	}
 	if mode != trading.Paper {

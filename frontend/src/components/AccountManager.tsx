@@ -68,7 +68,7 @@ export default function AccountManager({ list, onClose, onAuthorize, editing }: 
         {list.error && <div role="alert" className="flex flex-wrap items-center gap-3 text-danger">
           {list.error.message}
           <Button size="sm" variant="outline" onClick={() => void list.refetch()}>重新加载</Button>
-          <Button size="sm" variant="outline" onClick={onAuthorize}>风控中心</Button>
+          <Button size="sm" variant="outline" onClick={onAuthorize}>操作授权</Button>
         </div>}
         {data && !list.error && data.revision !== revision && (
           <div role="alert">当前账户已更改，请刷新页面后重新确认。
@@ -89,16 +89,16 @@ export default function AccountManager({ list, onClose, onAuthorize, editing }: 
               <RefreshCw size={13} className={list.isFetching ? "animate-spin" : ""} /> 刷新
             </Button>
           </div>}
-          {data.controlled && !page && <div className={cn("flex flex-wrap gap-2 items-center bg-panel2 py-1.5 px-3", locked ? "text-warn" : "text-muted")}>
+          {!page && <div className={cn("flex flex-wrap gap-2 items-center bg-panel2 py-1.5 px-3", locked ? "text-warn" : "text-muted")}>
             <ShieldCheck size={14} />
-            {locked ? "请在风控中心载入控制令牌后再操作。入口在「更多工具」。" : "控制令牌已在本页载入"}
-            <Button size="sm" className="ml-auto" variant="outline" disabled={pending} onClick={onAuthorize}>风控中心</Button>
+            {!data.controlled ? "本地模拟可直接使用。添加币安账户前请先设置控制口令。" : locked ? "请先解锁本页，再管理账户。" : "本页已解锁，可管理实盘准入与交易权限。"}
+            <Button size="sm" className="ml-auto" variant="outline" disabled={pending} onClick={onAuthorize}>操作授权</Button>
           </div>}
           {feedback && <p role={feedback.error ? "alert" : "status"} className={cn("p-2 bg-panel2", feedback.error ? "text-danger" : "text-ok")}>{feedback.text}</p>}
           {page ? (
             <div className="max-w-[500px] mx-auto py-1.5">
               {page.kind === "create"
-                ? <CreateAccount data={data} pending={pending} back={() => changePage(null)} run={run} />
+                ? <CreateAccount data={data} pending={pending} back={() => changePage(null)} run={run} onAuthorize={onAuthorize} />
                 : <ManageProfile data={data} page={page} blockedSwitch={blockedSwitch} pending={pending} back={() => changePage(null)} run={run} />}
             </div>
           ) : (
@@ -134,9 +134,9 @@ function AccountActivity({ profile }: { profile: AccountProfile }) {
 function AutoTradeNote({ enabled }: { enabled: boolean }) {
   return (
     <p className="text-muted">
-      官方模拟与实盘的策略自动开仓
-      <strong className={enabled ? "text-warn" : "text-body"}>{enabled ? "已开启（BT_AUTO_TRADE=1）" : "未开启（需设置 BT_AUTO_TRADE=1）"}</strong>
-      。此开关不影响本地模拟。
+      此账户的策略自动开仓
+      <strong className={enabled ? "text-warn" : "text-body"}>{enabled ? "已开启" : "未开启"}</strong>
+      。在「设置 → 操作授权」管理当前账户的交易权限。
     </p>
   );
 }
@@ -155,7 +155,7 @@ function ProfileList({ data, blocked, blockedSwitch, changePage, run, editing }:
   return (
     <>
       <div className="space-y-1 text-[11px]">
-        <AutoTradeNote enabled={data.autoTrade} />
+        {profiles[0]?.mode !== "paper" && <AutoTradeNote enabled={data.autoTrade} />}
         {editing && <p className="text-warn">请先保存或放弃设置草稿，再切换账户。</p>}
         <p className={blockedSwitch ? "text-warn" : "text-muted"}>
           {blockedSwitch ? "当前账户有持仓或未决委托，请先结清或开启后台运行后再切换。" :
@@ -186,7 +186,8 @@ function ProfileList({ data, blocked, blockedSwitch, changePage, run, editing }:
                 </div>
                 <div className="text-[11px] text-muted flex flex-wrap gap-x-2">
                   <ModeLabel mode={profile.mode} />
-                  {profile.default && <span>{profile.mode === "paper" ? "默认账户" : "环境变量密钥"}</span>}
+                  {profile.default && <span>默认账户</span>}
+                  {profile.mode !== "paper" && profile.available && profile.autoTrade && <span className="text-warn">允许自动开仓</span>}
                   {profile.capital > 0 && <span>初始资金 {profile.capital.toLocaleString("en-US", { maximumFractionDigits: 8 })} USDT</span>}
                 </div>
                 <AccountActivity profile={profile} />
@@ -235,7 +236,7 @@ function ProfileList({ data, blocked, blockedSwitch, changePage, run, editing }:
 
 type FormProps = { data: AccountList; pending: boolean; back: () => void; run: Run };
 
-function CreateAccount({ data, pending, back, run }: FormProps) {
+function CreateAccount({ data, pending, back, run, onAuthorize }: FormProps & { onAuthorize: () => void }) {
   const [mode, setMode] = useState<AccountMode>("paper");
   const [name, setName] = useState("");
   const [capital, setCapital] = useState("100");
@@ -268,7 +269,9 @@ function CreateAccount({ data, pending, back, run }: FormProps) {
             ? m === "live" ? "text-danger border-danger bg-danger/5" : "text-accent border-accent bg-panel2"
             : "border-transparent")}>{modeLabels[m]}</button>)}
       </div>
-      {blocked ? <p role="alert" className="p-3 bg-panel2 text-warn">{blocked}</p> : <>
+      {blocked ? <div role="alert" className="flex flex-wrap items-center gap-2 p-3 bg-panel2 text-warn">{blocked}
+        <Button variant="outline" size="sm" className="ml-auto" disabled={pending} onClick={onAuthorize}>前往操作授权</Button>
+      </div> : <>
         <div className="grid sm:grid-cols-2 gap-3">
           <label>账户名称<Input className="mt-1 h-9" value={name} autoComplete="off" disabled={pending}
             placeholder="输入易于区分的名称" onChange={e => setName(e.target.value)} /></label>
@@ -335,7 +338,7 @@ function ManageProfile({ data, page, pending, back, run, blockedSwitch }: FormPr
     (operating && (profile.running !== page.profile.running || profile.halted !== page.profile.halted ||
       profile.manuallyPaused !== page.profile.manuallyPaused || profile.emergencyHalted !== page.profile.emergencyHalted ||
       profile.openPositions !== page.profile.openPositions || profile.pendingOrders !== page.profile.pendingOrders ||
-      profile.activeStrategies !== page.profile.activeStrategies)) ||
+      profile.activeStrategies !== page.profile.activeStrategies || profile.autoTrade !== page.profile.autoTrade)) ||
     (kind === "activate" && (active?.id !== source?.id || active?.background !== source?.background ||
       active?.name !== source?.name || active?.mode !== source?.mode));
   const restriction = changed ? "账户状态已变化，请返回列表重新核对。"
@@ -379,7 +382,7 @@ function ManageProfile({ data, page, pending, back, run, blockedSwitch }: FormPr
         <p>{active?.background
           ? <strong className={active.mode === "live" ? "text-danger" : "text-warn"}>原账户切走后将继续在后台运行。</strong>
           : "原账户切走后停止运行。"}其他后台账户保持运行。</p>
-        <p>切换会刷新连接此服务的所有页面。请先保存草稿。{data.controlled && "刷新后需重新载入控制令牌。"}</p>
+        <p>切换会刷新连接此服务的所有页面。请先保存草稿。{data.controlled && "刷新后需重新解锁。"}</p>
       </>}
       {kind === "backgroundOn" && <p>
         {isCurrent ? "切走后此账户将继续管理持仓并执行已启用的策略。" : "此账户将立即在后台运行，管理持仓并执行已启用的策略，当前账户保持不变。"}
@@ -389,7 +392,7 @@ function ManageProfile({ data, page, pending, back, run, blockedSwitch }: FormPr
         ? "仅关闭切走后的后台运行。当前账户会继续管理持仓并执行策略，需先结清持仓和未决委托才能切走。"
         : "此账户将停止后台运行和策略扫描，保留账本及策略开关。当前账户保持不变。"}</p>}
       {operating && <div className="space-y-1 text-[11px]">
-        <AutoTradeNote enabled={data.autoTrade} />
+        {profile.mode !== "paper" && <AutoTradeNote enabled={profile.autoTrade ?? data.autoTrade} />}
         <p className="text-muted">市场、行情池和异动雷达全局共享。风控、委托参数和策略开关按账户独立保存。修改其他账户已启用的策略版本前，请先复制另存。</p>
       </div>}
       {requiresConsent && <label className="flex gap-2 items-start text-danger">

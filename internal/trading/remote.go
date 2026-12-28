@@ -424,6 +424,10 @@ func (d *Desk) send(ctx context.Context, o intent) (*model.Order, error) {
 			return d.cancelUnsent(o, err)
 		}
 	}
+	d.emitReservation(&o)
+	if err := d.entryPermission(o.Ticket, o.strategyEntry()); err != nil {
+		return d.cancelUnsent(o, err)
+	}
 	return d.entryReport(ctx, o, "POST")
 }
 func (d *Desk) Cancel(ctx context.Context, mode, id string) (*model.Order, error) {

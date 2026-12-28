@@ -18,6 +18,12 @@ from ui_jobs import DEFAULTS, load_settings, prepare, save_settings
 
 
 class ProxyTests(unittest.TestCase):
+    def setUp(self):
+        # 让本机的排除列表不影响离线测试的路由。
+        env = patch.dict(os.environ, {"no_proxy": "", "NO_PROXY": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_validate(self):
         self.assertEqual(normalize_proxy("  "), "")
         self.assertEqual(normalize_proxy(" localhost:1234 "), "http://localhost:1234")
@@ -46,7 +52,9 @@ class ProxyTests(unittest.TestCase):
             self.assertTrue(bypass_proxy("198.51.100.1", 443, exclusions))
             self.assertFalse(bypass_proxy("edge.example", 443, exclusions))
             self.assertFalse(bypass_proxy("notcorp.example", 443, exclusions))
-            self.assertEqual(resolve_proxy("localhost:9999")[0].netloc, "localhost:9999")
+            manual, rules = resolve_proxy("localhost:9999")
+            self.assertEqual(manual.netloc, "localhost:9999")
+            self.assertEqual(rules, exclusions)
             os.environ["socks5_proxy"] = "http://localhost:8080"
             with self.assertRaises(ValueError):
                 resolve_proxy("")
@@ -73,12 +81,31 @@ class ProxyTests(unittest.TestCase):
         pairs = [dict(symbol="AAAUSDT", baseAsset="AAA", quoteAsset="USDT", status="TRADING")]
         answers = [json.dumps({"symbols": pairs}), json.dumps([dict(symbol="AAAUSDT", quoteVolume="300000")])]
         for flags, expected in [([], "localhost:8080"), (["--proxy", "localhost:8181"], "localhost:8181")]:
-            with patch.dict(os.environ, {"socks5_proxy": "localhost:8080"}), redirect_stdout(io.StringIO()), \
+            with patch.dict(os.environ, {"socks5_proxy": "localhost:8080", "no_proxy": "corp.example"}), redirect_stdout(io.StringIO()), \
                     patch("public_data.get", side_effect=answers) as fetch:
                 self.assertEqual(download.main(["--dry-run", *flags]), 0)
             self.assertEqual([call.args[1]._proxy.netloc for call in fetch.call_args_list], [expected] * 2)
+            self.assertTrue(all(call.args[1]._bypass == "corp.example" for call in fetch.call_args_list))
 
-    def test_connect_for_archives_and_api_even_with_no_proxy(self):
+    def test_explicit_proxy_respects_exclusions_on_each_connection(self):
+        for name, target, port, direct in [
+            ("*", ARCHIVE_HOST, 443, True),
+            ("*.corp.example", "Corp.Example.", 443, True),
+            ("corp.example", "notcorp.example", 443, False),
+            ("[2001:db8::1]:443", "2001:db8:0::1", 443, True),
+            ("198.51.100.0/24", "198.51.100.2", 443, True),
+            ("198.51.100.0/24", "api.example", 443, False),
+            ("edge.example:8443", "edge.example", 443, False),
+        ]:
+            with self.subTest(name=name, target=target):
+                self.assertEqual(bypass_proxy(target, port, name), direct)
+        with patch.dict(os.environ, {"no_proxy": "*"}), patch("data_proxy.HTTPSConnection") as https, \
+                DownloadPool(1, "http://localhost:8123") as pool:
+            pool._handler().connection(ARCHIVE_HOST)
+            self.assertEqual(https.call_args.args, (ARCHIVE_HOST,))
+            https.return_value.set_tunnel.assert_not_called()
+
+    def test_connect_for_non_excluded_archives_and_api(self):
         # 本机代理拒绝 CONNECT 即结束，实际测试中不向目标站发包。
         seen = []
 
@@ -94,7 +121,7 @@ class ProxyTests(unittest.TestCase):
             thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
             thread.start()
             try:
-                with patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}), \
+                with patch.dict(os.environ, {"no_proxy": "corp.example"}), \
                         patch("transfers.HTTPSHandler", side_effect=AssertionError("unexpected default route")), \
                         DownloadPool(2, f"http://127.0.0.1:{server.server_port}") as pool:
                     for host in (ARCHIVE_HOST, "api.example.invalid"):
@@ -138,9 +165,10 @@ class ProxyTests(unittest.TestCase):
                 super().handle()
 
             def do_GET(self):
-                if self.path == "/redirect":
+                if self.path in ("/redirect", "/excluded"):
                     self.send_response(302)
-                    self.send_header("Location", "https://target.invalid:8443/next")
+                    target = "skip.invalid" if self.path == "/excluded" else "target.invalid"
+                    self.send_header("Location", f"https://{target}:8443/next")
                     self.end_headers()
                     return
                 self.send_response(200)
@@ -152,6 +180,8 @@ class ProxyTests(unittest.TestCase):
 
         real_lookup = socket.getaddrinfo
         def local_lookup(host, *args, **kwargs):
+            if host == "skip.invalid":
+                raise OSError("direct excluded target")
             self.assertEqual(host, "127.0.0.1")
             return real_lookup(host, *args, **kwargs)
 
@@ -160,7 +190,8 @@ class ProxyTests(unittest.TestCase):
             thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
             thread.start()
             try:
-                with patch.object(socket, "getaddrinfo", local_lookup), patch("transfers.time.sleep"), \
+                with patch.dict(os.environ, {"no_proxy": "skip.invalid:8443"}), \
+                        patch.object(socket, "getaddrinfo", local_lookup), patch("transfers.time.sleep"), \
                         patch.object(ssl.SSLContext, "wrap_socket", side_effect=lambda sock, **kw: sock.dup()) as tls, \
                         patch("transfers.create_tls_context", return_value=ssl.create_default_context()), \
                         patch("transfers.HTTPSHandler", side_effect=AssertionError("unexpected direct route")), \
@@ -168,11 +199,13 @@ class ProxyTests(unittest.TestCase):
                     url = f"https://{ARCHIVE_HOST}/sample.zip"
                     for target in (url, url + ".CHECKSUM", "https://api.invalid/redirect"):
                         self.assertEqual(pool.executor.submit(pool.read, target).result(timeout=4), b"ok")
+                    with self.assertRaisesRegex(OSError, "direct excluded target"):
+                        pool.read("https://api.invalid/excluded")
                     with self.assertRaisesRegex(OSError, "SOCKS5"):
                         get("https://refused.invalid/file", pool)
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertEqual(seen, [(ARCHIVE_HOST, 443)] * 2 + [("api.invalid", 443), ("target.invalid", 8443)]
+        self.assertEqual(seen, [(ARCHIVE_HOST, 443)] * 2 + [("api.invalid", 443), ("target.invalid", 8443), ("api.invalid", 443)]
                          + [("refused.invalid", 443)] * 4)
-        self.assertEqual([c.kwargs["server_hostname"] for c in tls.call_args_list], [s[0] for s in seen[:4]])
+        self.assertEqual([c.kwargs["server_hostname"] for c in tls.call_args_list], [s[0] for s in seen[:5]])

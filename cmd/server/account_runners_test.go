@@ -58,6 +58,7 @@ func localOrderBook(t *testing.T) *atomic.Int64 {
 }
 
 func TestParallelPaperStrategiesHeadless(t *testing.T) {
+	t.Setenv("BT_PROXY_SCOPE", "")
 	for _, k := range []string{"BT_EXEC_MODE", "BT_CONTROL_TOKEN", "BT_MASTER_KEY", "BT_AUTO_TRADE", "BT_UNIVERSE", "BT_WEBHOOK_URL", "BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET", "http_proxy", "https_proxy", "all_proxy", "socks5_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS5_PROXY"} {
 		t.Setenv(k, "")
 	}
@@ -116,6 +117,16 @@ func TestParallelPaperStrategiesHeadless(t *testing.T) {
 	}
 	if b == nil {
 		t.Fatal("second account not scheduled")
+	}
+	group.notifications = headlessNotifications(t, db.SQL(), a.ID, b.ID)
+	defer group.notifications.Close()
+	db.SetJournalAnnotator(group.journalAnnotation)
+	defer db.SetJournalAnnotator(nil)
+	// Keep the notification table unwritable through both entries, account
+	// switching, a manual close and the unattended strategy stop.
+	if _, err = db.SQL().Exec(`CREATE TRIGGER block_notify BEFORE INSERT ON notification_outbox
+ BEGIN SELECT RAISE(ABORT,'notification outage'); END`); err != nil {
+		t.Fatal(err)
 	}
 	def := marketDefinition("close > 0")
 	def.Sources = nil
@@ -280,4 +291,16 @@ func TestParallelPaperStrategiesHeadless(t *testing.T) {
 	if _, ok := group.byID.Load(b.ID); !ok {
 		t.Fatal("foreground stopped too")
 	}
+	for _, id := range []string{a.ID, b.ID} {
+		var count int
+		if err := db.SQL().QueryRow(`SELECT
+ (SELECT coalesce(sum(json_array_length(body,'$._notice')),0) FROM signals WHERE account_id=?) +
+ (SELECT coalesce(sum(json_array_length(body,'$._notice')),0) FROM orders WHERE account_id=?)`, id, id).Scan(&count); err != nil || count != 3 {
+			t.Fatalf("account %s missing journal bindings: events=%d err=%v", id, count, err)
+		}
+	}
+	if _, err = db.SQL().Exec("DROP TRIGGER block_notify"); err != nil {
+		t.Fatal(err)
+	}
+	verifyHeadlessMessages(t, group.notifications, a.ID, b.ID)
 }

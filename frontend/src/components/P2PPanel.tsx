@@ -436,7 +436,7 @@ export default function P2PPanel({ d, confirm }: Props) {
         </div>
         {data.isFetching && <small>正在读取…</small>}
         {data.error && (
-          <p className="text-danger">{data.error.message}。请核查授权并在「风控中心 → 更多工具」载入控制令牌。</p>
+          <p className="text-danger">{data.error.message}。请在「设置 → 操作授权」解锁本页并核对当前账户的 P2P 权限。</p>
         )}
         {d.p2pUnknown && (
           <div className="td-book text-warn">

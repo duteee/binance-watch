@@ -49,17 +49,16 @@ func (d *Desk) validate(t Ticket, automatic bool) error {
 			if t.Action == "OPEN" && !t.Borrow {
 				return errors.New("杠杆做空需明确授权借币")
 			}
-		case "options":
-			if t.Action == "OPEN" && !d.allowShortOption {
-				return errors.New("期权卖方开仓未授权")
-			}
 		}
+	}
+	if err := d.entryPermission(t, automatic); err != nil {
+		return err
 	}
 	if t.Universe == "margin" {
 		if t.MarginMode != "cross" && t.MarginMode != "isolated" {
 			return errors.New("请选择全仓或逐仓")
 		}
-		if t.Borrow && (!d.allowBorrow || t.Action != "OPEN") {
+		if t.Borrow && t.Action != "OPEN" {
 			return errors.New("未授权自动借币")
 		}
 	} else if t.MarginMode != "" || t.Borrow {
@@ -96,7 +95,7 @@ func (d *Desk) Place(ctx context.Context, t Ticket) (*model.Order, error) {
 	defer d.routeMu.RUnlock()
 	return d.submit(ctx, t, model.Signal{Reason: "手动委托"}, 0, false)
 }
-func (d *Desk) submit(ctx context.Context, t Ticket, s model.Signal, scale int, automatic bool) (*model.Order, error) {
+func (d *Desk) submit(ctx context.Context, t Ticket, s model.Signal, scale int, automatic bool, prior ...model.Activity) (*model.Order, error) {
 	if err := d.validate(t, automatic); err != nil {
 		return nil, err
 	}
@@ -167,7 +166,7 @@ func (d *Desk) submit(ctx context.Context, t Ticket, s model.Signal, scale int, 
 		qty = i.size(t.Amount, budgetPrice, b.fx, t.Type == "MARKET")
 	}
 	now := time.Now()
-	o := intent{Ticket: t, Info: i, Extreme: b.price(t.buy()), Signal: s, Scale: scale,
+	o := intent{Ticket: t, Info: i, Extreme: b.price(t.buy()), Signal: s, Scale: scale, priorActivities: prior,
 		Order: model.Order{Symbol: t.Symbol, Universe: t.Universe, ClientID: id, Side: "SELL", Type: t.Type, Mode: t.Mode, Qty: qty, Price: t.Price, TS: now, UpdateTS: now, Status: "SUBMITTING", Reason: s.Reason}}
 	if err = o.reprice(a, b, price, budgetPrice); err != nil {
 		return nil, err
@@ -182,13 +181,25 @@ func (d *Desk) submit(ctx context.Context, t Ticket, s model.Signal, scale int, 
 		return nil, err
 	}
 	defer d.release(id)
+	return d.dispatchReserved(ctx, o, b)
+}
+
+// Only a fresh reservation reaches this point. A resting paper order may
+// match again on every poll, and a restored order is never a new submission.
+func (d *Desk) dispatchReserved(ctx context.Context, o intent, b book) (*model.Order, error) {
 	if o.Order.Status == "WAITING" {
+		// reserve prepared the exact observation before any trigger can
+		// change quantity, price or attribution.
+		if n := len(o.priorActivities); n != 0 {
+			d.emit("activity", o.priorActivities[n-1])
+		}
 		return &o.Order, nil
 	}
-	if d.x.mode == Paper {
-		return d.match(o, b)
+	if d.x.mode != Paper {
+		return d.send(ctx, o)
 	}
-	return d.send(ctx, o)
+	d.emitReservation(&o)
+	return d.match(o, b)
 }
 
 func (o *intent) reprice(a account, b book, price, budgetPrice float64) error {
@@ -282,6 +293,9 @@ func (d *Desk) reserve(o *intent, a account, b book) error {
 		}
 		o.Ticket.Borrow = h.Borrow
 	} else {
+		if err := d.entryPermission(t, o.strategyEntry()); err != nil {
+			return err
+		}
 		if held {
 			return errors.New("已有同方向仓位")
 		}
@@ -368,6 +382,11 @@ func (d *Desk) reserve(o *intent, a account, b book) error {
 		o.SubmittedAt = time.Now()
 		o.Order.UpdateTS = o.SubmittedAt
 	}
+	if o.Order.Status == "WAITING" {
+		a := o.orderActivity(d.orderOwnerLocked(*o))
+		a.Original = new(model.ActivityPublication)
+		o.priorActivities = append(o.priorActivities, a)
+	}
 	d.s.Pending[id] = *o
 	d.busy[id] = true
 	if err := d.saveReservation(o); err != nil {
@@ -453,7 +472,7 @@ func (d *Desk) exitPosition(ctx context.Context, e execution.ExitRequest) (*mode
 	qty := execution.RoundDown(p.Qty*e.Fraction, h.Info.Step)
 	t := Ticket{Mode: d.x.mode, RequestID: requestID(), Action: "CLOSE", Side: p.Side, EntryID: p.EntryClientID, Universe: p.Universe, Symbol: p.Symbol, Type: "MARKET", Qty: qty, MarginMode: p.MarginMode, ExpectedQty: p.Qty}
 	t.Portfolio = d.x.usesPM(p.Universe)
-	o, err := d.submit(ctx, t, model.Signal{Reason: e.Reason, StrategyID: p.StrategyID, Metrics: e.Metrics}, e.ScaleOutStep, true)
+	o, err := d.submit(ctx, t, model.Signal{Reason: e.Reason, StrategyID: p.StrategyID, Metrics: e.Metrics}, e.ScaleOutStep, true, e.TriggerActivities(d.x.mode)...)
 	if err != nil || o == nil {
 		return o, 0, err
 	}

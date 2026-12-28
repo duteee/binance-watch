@@ -38,7 +38,7 @@ export default function RiskDesk({ center, risk }: { center: ControlCenter; risk
   if (!r || !status || r.mode !== status.execMode) return <>
     {result}
     <div className="cc-alert" role={error ? "alert" : "status"}>{error?.message || (r ? "账户环境不一致，等待重新核对…" : "正在读取账户快照…")}
-      {error && <button onClick={() => center.open("tools")}>操作授权</button>}</div>
+      {error && <button onClick={() => center.open("access")}>前往操作授权</button>}</div>
   </>;
 
   const available = !stale && status.balanceSource === "exchange_available" && status.universe === r.universe &&

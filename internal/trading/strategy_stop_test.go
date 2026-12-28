@@ -2,6 +2,7 @@ package trading
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -62,7 +63,9 @@ func stopAndRestart(t *testing.T, lib *strategyx.SQLiteStore, def *strategyx.Str
 func TestStrategyStopAfterReservationBeforeDispatch(t *testing.T) {
 	for _, mode := range []string{Live, Paper} {
 		t.Run(mode, func(t *testing.T) {
-			d, lib, def, sig, _ := strategyOrderFixture(t, mode)
+			d, lib, def, sig, db := strategyOrderFixture(t, mode)
+			var saved, live []model.Activity
+			recordDeskJournal(t, db, d, &saved, &live)
 			ctx := t.Context()
 			in := ticket(mode, "spot")
 			i, err := d.x.instrument(ctx, in.Universe, in.Symbol)
@@ -97,6 +100,16 @@ func TestStrategyStopAfterReservationBeforeDispatch(t *testing.T) {
 			}
 			if d.Halted() || d.Cash() != d.cfg().Risk.CapitalUSDT || len(d.s.Open)+len(d.s.Pending) != 0 {
 				t.Fatal("unsubmitted entry was booked", d.RiskSnapshot())
+			}
+			// The simulated fill was projected before the transaction checked
+			// admission. Only committed facts can be replayed.
+			var committed string
+			if err := db.SQL().QueryRow(`SELECT json_extract(body,'$._notice') FROM orders WHERE client_id=?`, id).Scan(&committed); err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(live)
+			if err != nil || len(live) != 1 || live[0].Kind != "order.cancelled" || committed != string(want) {
+				t.Fatal("unsent strategy reservation announced a submission", committed, live)
 			}
 			if mode == Paper {
 				sig.SwitchRevision = def.SwitchRevision

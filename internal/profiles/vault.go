@@ -32,6 +32,10 @@ type sealed struct {
 }
 
 func openVault(path string, create bool) (*vault, error) {
+	return openPurposeVault(path, create, "binance-trader/profiles/v1")
+}
+
+func openPurposeVault(path string, create bool, purpose string) (*vault, error) {
 	var master []byte
 	var err error
 	if value := os.Getenv("BT_MASTER_KEY"); value != "" {
@@ -48,7 +52,7 @@ func openVault(path string, create bool) (*vault, error) {
 		}
 	}
 	defer clear(master)
-	keys, err := hkdf.Key(sha256.New, master, nil, "binance-trader/profiles/v1", 64)
+	keys, err := hkdf.Key(sha256.New, master, nil, purpose, 64)
 	if err != nil {
 		return nil, errMaster
 	}
@@ -62,6 +66,16 @@ func openVault(path string, create bool) (*vault, error) {
 		return nil, errMaster
 	}
 	return &vault{cipher: aead, tagKey: bytes.Clone(keys[32:])}, nil
+}
+
+// ChannelCipher separates notification secrets from trading credentials even
+// when an installation supplies a single external master key.
+func ChannelCipher(root string, create bool) (cipher.AEAD, error) {
+	v, err := openPurposeVault(filepath.Join(root, "notifications.key"), create, "binance-trader/notifications/v1")
+	if err != nil {
+		return nil, errors.New("无法读取消息渠道密钥，请检查原数据目录及运行用户")
+	}
+	return v.cipher, nil
 }
 
 // A new file is created only before the first encrypted account is inserted.

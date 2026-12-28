@@ -121,10 +121,26 @@ func (d *Desk) P2P(ctx context.Context, q P2PRequest) (P2PResult, error) {
 	defer d.p2pMu.Unlock()
 	if q.Mode == Paper {
 		d.mu.Lock()
-		out, err := d.paperP2P(q)
-		d.mu.Unlock()
+		now := time.Now().UnixMilli()
+		var expired, changed P2POrder
+		// Writes between polls must still enforce the escrow deadline.
+		if q.Action != "HISTORY" && q.Action != "SEARCH" {
+			var err error
+			expired, err = d.expireP2P(now)
+			if err != nil {
+				d.mu.Unlock()
+				return P2PResult{}, err
+			}
+		}
+		out, err := d.paperP2P(q, now)
 		if err == nil && out.Message != "" {
-			d.RecordAudit(model.AuditEvent{Kind: "P2P_PAPER", Symbol: "USDT/CNY", Reason: out.Message})
+			orders := d.s.P2P.Orders
+			changed = orders[len(orders)-1]
+		}
+		d.mu.Unlock()
+		prior := d.emitPaperP2P(expired)
+		if changed.ID != "" {
+			d.recordTradeActivity(model.AuditEvent{Kind: "P2P_PAPER", Symbol: "USDT/CNY", Reason: out.Message}, d.paperP2PActivity(changed), prior...)
 		}
 		return out, err
 	}
@@ -164,29 +180,26 @@ func (d *Desk) savePaperWallet(next p2pState) error {
 	}
 	return nil
 }
-func (d *Desk) expireP2P(now int64) error {
+func (d *Desk) expireP2P(now int64) (P2POrder, error) {
 	s := d.s.P2P
 	if s == nil {
-		return nil
+		return P2POrder{}, nil
 	}
 	if o := s.active(); o != nil && o.Status == "UNPAID" && now >= o.Deadline {
 		next := *s
 		next.Orders = slices.Clone(s.Orders)
 		next.refund(o)
-		next.active().Status = "EXPIRED"
-		return d.savePaperWallet(next)
-	}
-	return nil
-}
-func (d *Desk) paperP2P(q P2PRequest) (P2PResult, error) {
-	out := P2PResult{Wallet: map[string]float64{}, Locked: map[string]float64{}, Orders: []P2POrder{}, Ads: paperAds()}
-	now := time.Now().UnixMilli()
-	// 后台轮询负责推进超时，写操作在两次轮询之间也必须复核截止时间。
-	if q.Action != "HISTORY" && q.Action != "SEARCH" {
-		if err := d.expireP2P(now); err != nil {
-			return P2PResult{}, err
+		expired := next.active()
+		expired.Status = "EXPIRED"
+		if err := d.savePaperWallet(next); err != nil {
+			return P2POrder{}, err
 		}
+		return *expired, nil
 	}
+	return P2POrder{}, nil
+}
+func (d *Desk) paperP2P(q P2PRequest, now int64) (P2PResult, error) {
+	out := P2PResult{Wallet: map[string]float64{}, Locked: map[string]float64{}, Orders: []P2POrder{}, Ads: paperAds()}
 	s := *d.s.P2P
 	active := s.active()
 	switch q.Action {

@@ -10,7 +10,7 @@ import (
 
 func clearProxyEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"socks5_proxy", "https_proxy", "http_proxy", "all_proxy", "no_proxy", "REQUEST_METHOD"} {
+	for _, key := range []string{"socks5_proxy", "https_proxy", "http_proxy", "all_proxy", "no_proxy", "REQUEST_METHOD", "BT_PROXY_SCOPE"} {
 		t.Setenv(key, "")
 		t.Setenv(strings.ToUpper(key), "")
 	}
@@ -111,9 +111,55 @@ func TestMarketProxyPriorityAndBypass(t *testing.T) {
 		}
 		cfg.Market.ProxyURL = "socks5://localhost:9999"
 		checkProxy("public.example", cfg.Market.ProxyURL)
+		checkProxy("test.corp.example", "")
+		checkProxy("edge.example:8443", "")
+		checkProxy("198.51.100.4", "")
 		for _, local := range []string{"localhost:1234", "127.0.0.2", "[::1]", "[fd00::1]", "[::ffff:10.1.1.1]",
 			"10.1.2.3", "192.168.4.1", "172.31.1.2", "169.254.1.2", "redis", "status.local", "host.internal"} {
 			checkProxy(local, "")
 		}
+	}
+}
+
+func TestManualProxyCombinesFileAndEnvironmentAcrossUpdates(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("NO_PROXY", "env.example")
+	t.Setenv("BT_PROXY_SCOPE", "all")
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := `{"market":{"proxyUrl":"socks5h://127.0.0.1:1080","noProxy":["file.example","edge.example:8443"]}}`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NO_PROXY", "*")
+	t.Setenv("BT_PROXY_SCOPE", "")
+	patch := m.Get()
+	patch.Market.NoProxy[0] = "forged.example"
+	patch.Market.ProxyURL = ""
+	if _, err := m.Update(patch); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetUniverseRuntime("coinm"); err != nil {
+		t.Fatal(err)
+	}
+	p := m.Get().Network()
+	if err := p.CheckPrivate("dapi.binance.com"); err != nil {
+		t.Fatal(err)
+	}
+	tr := p.Transport(false)
+	for host, direct := range map[string]bool{"env.example": true, "file.example": true, "edge.example:8443": true, "forged.example": false} {
+		req, _ := http.NewRequest("GET", "https://"+host, nil)
+		u, err := tr.Proxy(req)
+		if err != nil || (u == nil) != direct {
+			t.Fatalf("%s routed to %v: %v", host, u, err)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(raw), "env.example") || strings.Contains(string(raw), "forged.example") ||
+		!strings.Contains(string(raw), "file.example") || !strings.Contains(string(raw), "socks5h://127.0.0.1:1080") {
+		t.Fatal("persisted proxy configuration changed", err)
 	}
 }

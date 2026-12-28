@@ -4,19 +4,20 @@ info:
   version: 2.0.0
   description: |
     终端 API，HTTP 与 WebSocket 都校验浏览器来源。
-    除健康检查外，非回环请求都需在 Authorization 请求头携带 Bearer 控制令牌。
-    本机设置 BT_CONTROL_TOKEN、启用实盘、以官方模拟启动或启用存量实盘退出时，
-    所有非 GET 请求和读取 /api/backtests/jobs 下的记录及结果也需要令牌。
+    除健康检查和解锁外，非回环请求都需在 Authorization 请求头携带 Bearer 凭据。
+    本机设置控制口令、启用实盘、以官方模拟启动或启用存量实盘退出时，除解锁和首次本机设置外，
+    所有非 GET 请求、读取 /api/backtests/jobs 下的记录及结果、读取 /api/notifications 也需要令牌。
     仅本机未开启这些选项时允许无令牌控制。缺少授权或来源不符返回 403。
 
     多账户模式下，先从 GET /api/status 取得当前前台账户的 accountId、accountName 和 accountRevision。
     前台账户始终运行。其他账户可显式开启后台运行，与前台账户共享行情并分别管理策略、风控和委托。
     持仓、委托、风控及交易接口仅操作前台账户。后台账户可从账户目录中查看并按 ID 暂停新开仓。
-    除策略校验外，所有写请求须在 X-Account-Revision 发送用户确认操作时的账户版本。
+    除解锁和策略校验外，所有写请求须在 X-Account-Revision 发送用户确认操作时的账户版本。
     账户切换或服务重启都会更换版本，即使账户 ID 与上次相同。版本缺失或不匹配返回 409。
     响应头或 WebSocket 状态的版本改变后应丢弃旧缓存和待确认操作，重新读取并确认，禁止自动重发。
-    未启用多账户的旧通道省略账户字段，写请求仍带非空账户版本时返回 409，避免重启前的指令落入旧通道。
-    多账户服务在获取账户操作锁前读取请求体。账户管理和交易中心上限为 8 KiB，其余由该锁保护的操作上限为 8 MiB。
+    未启用多账户的旧通道省略账户版本，消息订阅归属 legacy。写请求仍带非空账户版本时返回 409，避免重启前的指令落入旧通道。
+    多账户服务在获取账户操作锁前读取请求体。账户管理和交易中心上限为 8 KiB，消息通知上限为 128 KiB，
+    其余由该锁保护的操作上限为 8 MiB。发送测试消息另有限制，请求体最多 8 KiB。
     手动开仓须携带确认时的市场。单仓平仓须原样传回持仓的 entryTs。
 servers:
   - url: /
@@ -24,6 +25,95 @@ security:
   - bearer: []
   - {}
 paths:
+  /api/control:
+    get:
+      summary: 读取操作授权状态和设置版本
+      description: version 用于并发控制。configured 表示已设置口令，authorized 表示本次凭据有效。解锁后可读取当前账户权限、实盘准入和待确认的代理地址。
+      responses:
+        '200': { description: 操作授权状态，不含口令或凭据 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/control/unlock:
+    post:
+      summary: 在本机或 HTTPS 上验证口令并解锁
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password, writeOnly: true }
+      responses:
+        '200': { description: session 为本页使用的 Bearer 凭据，仅保存在内存中 }
+        '400': { description: 口令错误或格式无效 }
+        '429': { description: 尝试过于频繁 }
+  /api/control/password:
+    post:
+      summary: 本机同源首次设置或解锁后修改控制口令
+      description: 首次使用无需凭据。修改后其他页面及旧控制令牌失效。限制 256 字节，不接受首尾空格。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, version]
+              properties:
+                password: { type: string, minLength: 12, format: password, writeOnly: true }
+                version: { type: integer, minimum: 0 }
+      responses:
+        '200': { description: session 为新凭据 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '412': { description: 操作授权已变化 }
+  /api/control/live:
+    put:
+      summary: 确认全终端实盘准入
+      description: 启用时应传入当前代理地址，未使用代理时留空。运行中仍有实盘账户时禁止关闭。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, enabled, confirm]
+              properties:
+                version: { type: integer, minimum: 0 }
+                enabled: { type: boolean }
+                proxy: { type: string }
+                confirm: { type: string, enum: [live-access] }
+      responses:
+        '200': { description: 已保存，不自动切换账户 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 账户版本或运行状态不允许此操作 }
+        '412': { description: 操作授权已变化 }
+  /api/control/permission:
+    put:
+      summary: 更改当前签名账户的单项权限
+      description: confirm 为 mode、account 和 name 用英文冒号连接后的字符串。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, name, enabled, confirm]
+              properties:
+                version: { type: integer, minimum: 0 }
+                name: { type: string, enum: [autoTrade, borrow, optionShort, leverage, p2pAgent, p2pMerchant] }
+                enabled: { type: boolean }
+                confirm: { type: string }
+      responses:
+        '200': { description: 已生效，关闭自动开仓不阻断已有仓位的退出 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '412': { description: 操作授权已变化 }
   /api/accounts:
     get:
       summary: 读取当前账户、运行权限和全部账户元数据
@@ -50,7 +140,7 @@ paths:
       summary: 添加独立账本的账户，保持当前账户不变
       description: |
         新账户的策略扫描默认关闭。本地模拟须提供正数本金，不提交 API 凭据。
-        官方模拟和实盘需设置 BT_CONTROL_TOKEN，提交互不相同且未被占用的 API Key 和 Secret。
+        官方模拟和实盘需设置控制口令，提交互不相同且未被占用的 API Key 和 Secret。
         凭据仅允许经 HTTPS 或本机回环连接提交，后端加密保存。实盘还须 liveAllowed 为真并确认 live-create。
         所有账户管理命令须提交单个 JSON 对象，最多 8192 字节。受理后断开连接不会撤销命令。
       parameters:
@@ -525,6 +615,148 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/AccountConflict' }
         '412': { description: 完整表单版本过期，未修改配置 }
+  /api/notifications:
+    get:
+      summary: 读取当前账户的消息订阅、可用渠道、队列状态和投递记录
+      description: |
+        读取订阅和已提交的正文需要与保存订阅相同的控制权限。服务端按前台账户筛选渠道及记录。
+        预设渠道仅公开编号和名称。界面添加的渠道还提供 managed 编辑信息。事件和模板变量以响应中的 events 和 fields 为准。
+        队列计数只包含当前账户。通知存储或恢复异常时，若仍能读取快照，返回 200 并标记 reliability.degraded。
+        无法读取快照时返回 503，此时队列状态未知。
+      responses:
+        '200':
+          description: 当前账户的订阅快照及最近至多 50 条投递记录
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationView' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/NotificationsUnavailable' }
+    put:
+      summary: 按优先级整体替换当前账户的消息订阅
+      description: |
+        提交单个 JSON 对象，最多 128 KiB。使用开始编辑时读取的订阅 version，空 rules 数组清空订阅。
+        同一事件对每个渠道只采用第一条命中的已启用订阅，冷却期间也不会改用下一条。
+        账户版本或订阅版本冲突时重新读取并人工核对，禁止自动重试。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version, rules]
+              properties:
+                version: { $ref: '#/components/schemas/NotificationVersion' }
+                rules: { $ref: '#/components/schemas/NotificationRules' }
+      responses:
+        '200':
+          description: 已保存，返回新的订阅版本
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version]
+                properties:
+                  version: { $ref: '#/components/schemas/NotificationVersion' }
+        '400': { $ref: '#/components/responses/InvalidNotificationRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '412':
+          description: 订阅版本过期，未覆盖已保存的订阅
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/APIError' }
+        '503': { $ref: '#/components/responses/NotificationsUnavailable' }
+  /api/notifications/channel:
+    put:
+      summary: 添加或更新当前账户的采风渠道
+      description: 新增时省略 id，version 为 0，必填发送令牌。编辑时使用本地 id 和原版本，留空保留令牌。更换根证书需要重新提交令牌。地址和外部编号不可原地修改。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, remoteId, version]
+              properties:
+                id: { $ref: '#/components/schemas/NotificationUUID' }
+                name: { type: string, maxLength: 48 }
+                remoteId: { $ref: '#/components/schemas/NotificationUUID' }
+                version: { type: integer, minimum: 0 }
+                token: { type: string, writeOnly: true, format: password }
+                address: { type: string, default: 'https://localhost:18444' }
+                certificate: { type: string, writeOnly: true, description: PEM 格式根证书，最大 64 KiB }
+                clearCA: { type: boolean }
+      responses:
+        '200': { description: 渠道已保存，不发送测试或创建订阅 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '412': { description: 渠道版本或归属不符 }
+        '503': { $ref: '#/components/responses/NotificationsUnavailable' }
+    delete:
+      summary: 删除当前账户未被订阅且没有待投递消息的渠道
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, version, confirm]
+              properties:
+                id: { $ref: '#/components/schemas/NotificationUUID' }
+                version: { type: integer, minimum: 1 }
+                confirm: { type: string, description: 必须等于本地渠道 id }
+      responses:
+        '200': { description: 渠道已删除 }
+        '400': { description: 仍有订阅、待处理消息或未明确确认 }
+        '412': { description: 渠道版本或归属不符 }
+  /api/notifications/test:
+    post:
+      summary: 确认向当前账户的指定外部渠道发送测试消息
+      description: |
+        提交单个 JSON 对象，最多 8 KiB。channel 和 confirm 必须填写同一个可用渠道编号。
+        每次请求会单独排队，真实外发的固定正文含账户编号、环境和时间。不会创建订阅或发起交易。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [channel, confirm]
+              properties:
+                channel: { $ref: '#/components/schemas/NotificationUUID' }
+                confirm: { $ref: '#/components/schemas/NotificationUUID' }
+      responses:
+        '202':
+          description: 仅表示已在本机排队。通过 GET /api/notifications 的 recent 核对采风回执和最终状态。
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state]
+                properties:
+                  state: { type: string, enum: [queued] }
+        '400': { $ref: '#/components/responses/InvalidNotificationRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/NotificationsUnavailable' }
   /api/universe:
     post:
       summary: 切换行情市场，不改变当前交易账户
@@ -1135,7 +1367,7 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: 服务端 BT_CONTROL_TOKEN，仅通过 Authorization 请求头发送，与交易所 API Key 分开管理。
+      description: 解锁得到的 session 或兼容旧部署的控制令牌，仅通过 Authorization 请求头发送。
   parameters:
     AccountID:
       name: id
@@ -1185,6 +1417,16 @@ components:
               message: { type: string }
     InvalidAccountRequest:
       description: JSON 无效、请求过大、存在未知字段、缺少后台开关或创建实盘、归档、暂停的确认无效
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    InvalidNotificationRequest:
+      description: 请求体过大、格式错误、含未知字段、订阅校验失败、渠道不可用或测试确认不匹配
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    NotificationsUnavailable:
+      description: 通知存储暂不可用
       content:
         application/json:
           schema: { $ref: '#/components/schemas/APIError' }
@@ -1249,6 +1491,150 @@ components:
       type: string
       pattern: '^[a-f0-9]{32}$'
       description: 不透明的账户运行版本。服务重启和实际切换账户时重新生成，独立于 configVersion 和策略版本。
+    NotificationUUID:
+      type: string
+      format: uuid
+      pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+    NotificationVersion:
+      type: integer
+      format: int64
+      minimum: 0
+      description: 当前账户的订阅版本，初始为 0，每次成功保存加 1，独立于账户运行版本。
+    NotificationRules:
+      type: array
+      maxItems: 64
+      items: { $ref: '#/components/schemas/NotificationRule' }
+    NotificationFilter:
+      type: array
+      maxItems: 100
+      uniqueItems: true
+      description: 各项最多 160 字节，禁止控制字符或全为空白。只有规则 ID 保留首尾空格，标的按大写校验及保存。
+      items: { type: string, minLength: 1, maxLength: 160 }
+    NotificationRule:
+      type: object
+      additionalProperties: false
+      required: [name, channels, events]
+      description: |
+        名称在账户内唯一，禁止控制字符及首尾空白。事件从 events 目录选取 kind，测试消息不可订阅。
+        新增或修改已启用的订阅时，所有渠道均须可用。渠道失效后仍可原样保留、停用或删除原订阅。
+        用 symbols 筛选标的、strategies 筛选策略 ID、ruleIds 筛选规则 ID。各组留空不限，同组任选，跨组全需满足。
+        方向按委托买卖或策略持仓多空匹配。模板留空使用默认文案，变量使用单层花括号，禁止空字符。
+      properties:
+        name: { type: string, minLength: 1, maxLength: 48 }
+        enabled: { type: boolean, default: false }
+        channels:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/NotificationUUID' }
+        events:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items: { type: string, example: order.submitting }
+        symbols: { $ref: '#/components/schemas/NotificationFilter' }
+        strategies: { $ref: '#/components/schemas/NotificationFilter' }
+        ruleIds: { $ref: '#/components/schemas/NotificationFilter' }
+        markets:
+          type: array
+          uniqueItems: true
+          items: { type: string, enum: [spot, margin, futures, coinm, options, convert, p2p] }
+        sides:
+          type: array
+          uniqueItems: true
+          items: { type: string, enum: [BUY, SELL, LONG, SHORT] }
+        actions:
+          type: array
+          uniqueItems: true
+          items: { type: string, enum: [OPEN, CLOSE] }
+        modes:
+          type: array
+          uniqueItems: true
+          items: { type: string, enum: ['off', paper, demo, live] }
+        cooldownSeconds: { type: integer, minimum: 0, maximum: 86400, default: 0 }
+        template: { type: string, maxLength: 2000, example: '【{mode}】{title} · {symbol} {side}' }
+    NotificationView:
+      type: object
+      required: [account, version, rules, channels, events, fields, recent, dropped, suppressed, reliability]
+      properties:
+        account:
+          oneOf:
+            - { $ref: '#/components/schemas/AccountID' }
+            - { type: string, enum: [legacy] }
+        version: { $ref: '#/components/schemas/NotificationVersion' }
+        rules: { $ref: '#/components/schemas/NotificationRules' }
+        channels:
+          type: array
+          maxItems: 32
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { $ref: '#/components/schemas/NotificationUUID' }
+              name: { type: string, minLength: 1, maxLength: 48 }
+              managed:
+                type: object
+                properties:
+                  version: { type: integer }
+                  remoteId: { $ref: '#/components/schemas/NotificationUUID' }
+                  address: { type: string }
+                  customCA: { type: boolean }
+        events:
+          type: array
+          items:
+            type: object
+            required: [kind, title]
+            properties:
+              kind: { type: string, example: order.submitting }
+              title: { type: string, example: 开始提交委托 }
+        fields:
+          type: array
+          description: 模板变量名，不含花括号
+          items: { type: string, example: symbol }
+        recent:
+          type: array
+          maxItems: 50
+          items: { $ref: '#/components/schemas/NotificationDelivery' }
+        reliability: { $ref: '#/components/schemas/NotificationReliability' }
+        dropped: { type: integer, minimum: 0, description: 本次进程运行期间当前账户未能保留的事件数，转入后备缓冲时不计入 }
+        suppressed: { type: integer, minimum: 0, description: 本次进程运行期间当前账户因冷却跳过的投递数 }
+        warning: { type: string, description: 渠道配置、通知存储或恢复异常的说明 }
+    NotificationReliability:
+      type: object
+      required: [buffered, staged, recovered, retries, degraded, overflow]
+      description: |
+        buffered 和 staged 是当前积压量。recovered、retries 和 overflow 自本次后端进程启动起累计。
+        断电时仍在内存的事件可能丢失。只能依据已有的交易流水补建部分投递记录，补建后仍须核对投递状态。
+      properties:
+        buffered: { type: integer, minimum: 0, description: 内存中等待写入持久队列的事件数 }
+        staged: { type: integer, minimum: 0, description: 已暂存且等待转入发件箱的事件数 }
+        recovered: { type: integer, minimum: 0, description: 根据已有交易流水补建的投递记录数 }
+        retries: { type: integer, minimum: 0, description: 暂存或入库失败后的重试次数，不包含渠道发送重试 }
+        degraded: { type: boolean, description: 通知存储出现故障或恢复暂不可用，可能由服务全局故障引起 }
+        overflow: { type: integer, minimum: 0, description: 高速缓冲满时转入后备缓冲的事件数 }
+    NotificationDelivery:
+      type: object
+      required: [id, kind, channel, state, message, createdAt, updatedAt, attempts]
+      description: 采风受理后，receipt 记录采风返回的投递回执编号。已送达表示渠道发送成功，无法据此确认收件人已读。
+      properties:
+        id: { type: integer, format: int64, description: 本地投递记录编号 }
+        kind: { type: string, description: 订阅事件代码或 test }
+        channel: { type: string, description: 创建记录时的渠道名称 }
+        state:
+          type: string
+          enum: [queued, retrying, accepted, sent, failed, cancelled, expired, unconfirmed]
+          description: |
+            queued 为本地排队，retrying 为等待重试，accepted 为采风已受理且正在等待回执，sent 为渠道确认发送成功。
+            failed 表示失败，cancelled 表示取消，expired 表示本地提交期限已过。
+            unconfirmed 表示已受理但无法确认最后状态，请按回执编号核对。
+        code: { type: string, description: 最近一次状态的原因代码 }
+        receipt: { $ref: '#/components/schemas/NotificationUUID' }
+        message: { type: string, maxLength: 2000, description: 本地渲染后的纯文本，正文校验失败时为空 }
+        createdAt: { type: integer, format: int64, description: 创建时间，Unix 毫秒 }
+        updatedAt: { type: integer, format: int64, description: 更新时间，Unix 毫秒 }
+        attempts: { type: integer, minimum: 0, description: 请求次数，包含回执查询 }
     AccountDirectory:
       type: object
       required: [activeId, revision, accounts, liveAllowed, controlled, autoTrade]
@@ -1260,7 +1646,7 @@ components:
           items: { $ref: '#/components/schemas/AccountProfile' }
         liveAllowed: { type: boolean, description: 服务端已启用 multiMarket 和 liveTrading 并设置控制令牌 }
         controlled: { type: boolean, description: 服务端已设置控制令牌，不表示本次请求已经授权 }
-        autoTrade: { type: boolean, description: 服务端是否设置 BT_AUTO_TRADE=1，控制官方模拟及实盘的策略自动开仓授权。此开关不影响本地模拟。 }
+        autoTrade: { type: boolean, description: 当前账户策略自动开仓授权，本地模拟始终可用 }
     AccountProfile:
       type: object
       required: [id, name, mode, capital, default, archived, background, available, running, halted, manuallyPaused, openPositions, pendingOrders, activeStrategies]
@@ -1271,6 +1657,7 @@ components:
         capital: { type: number, minimum: 0, description: 账本初始资金（USDT），零表示使用服务端配置，与当前余额无关 }
         default: { type: boolean, description: 由系统预置的账户，不能归档 }
         archived: { type: boolean }
+        autoTrade: { type: boolean, description: 此账户的策略自动开仓授权 }
         background: { type: boolean, description: 启用后台运行，切走后继续运行。此设置在服务重启后保留。 }
         available: { type: boolean, description: 本地权限及凭据检查通过。交易所连通性需另行测试。 }
         reason: { type: string, description: 账户不可用时的说明 }

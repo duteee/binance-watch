@@ -55,10 +55,22 @@ func TestAutoExpiryAndReplay(t *testing.T) {
 			var px atomic.Int64
 			d := fakeDesk(t, &c, dir, &px)
 			key, h := expiring(d, tc.u, tc.suffix, tc.side, at)
+			h.Position.StrategyID, h.Position.RuleID = "expiry-owner", "entry"
+			d.s.Open[key] = h
 			if err := d.save(); err != nil {
 				t.Fatal(err)
 			}
 			d = fakeDesk(t, &c, dir, &px)
+			var audits []model.AuditEvent
+			var trades []model.TradeRecord
+			d.emit = func(kind string, v any) {
+				switch kind {
+				case "audit":
+					audits = append(audits, v.(model.AuditEvent))
+				case "trade":
+					trades = append(trades, v.(model.TradeRecord))
+				}
+			}
 			d.x.public.Transport = transport(func(r *http.Request) (*http.Response, error) {
 				if r.Method != "GET" || r.Header.Get("X-MBX-APIKEY") != "" {
 					t.Error("private settlement call")
@@ -80,6 +92,11 @@ func TestAutoExpiryAndReplay(t *testing.T) {
 			})
 			d.poll(context.Background())
 			d.settleExpired(context.Background(), key, h)
+			if len(audits) != 1 || audits[0].Kind != "SETTLEMENT" || audits[0].StrategyID != h.Position.StrategyID ||
+				audits[0].RuleID != h.Position.RuleID || audits[0].Universe != tc.u || audits[0].Side != tc.side || audits[0].Symbol != h.Position.Symbol ||
+				len(trades) != 1 || trades[0].Universe != tc.u || trades[0].NetPnL != audits[0].PnL {
+				t.Fatal("lost, duplicated or misattributed expiry", audits, trades)
+			}
 			d = fakeDesk(t, &c, dir, &px)
 			out := d.View()
 			if len(out.Settlements) != 1 || len(out.Risk.Positions) != 0 || out.Risk.Halted || out.Settlements[0].Price != tc.price || math.Abs(out.Settlements[0].Net-tc.net) > 1e-7 || math.Abs(d.Cash()-100000-tc.net) > 1e-7 {

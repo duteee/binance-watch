@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"binance-trader/internal/network"
 )
 
 const demoKey = "local-only-key"
@@ -30,6 +32,47 @@ const positionsJSON = `[{"symbol":"BTCUSDT","positionAmt":"-1","entryPrice":"150
 func loopConfig(t *testing.T, srv *httptest.Server) Config {
 	t.Helper()
 	return Config{APIBase: srv.URL, WSBase: "ws" + strings.TrimPrefix(srv.URL, "http") + "/private", APIKey: demoKey, Secret: demoSecret, Dir: t.TempDir()}
+}
+
+func TestUserStreamUsesPrivateProxyForLeaseAndReconnect(t *testing.T) {
+	t.Setenv("BT_PROXY_SCOPE", "all")
+	t.Setenv("no_proxy", "corp.example")
+	hits := make(chan string, 4)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || strings.Contains(r.RequestURI, demoListenKey) || r.Header.Get("X-MBX-APIKEY") != "" {
+			t.Error("unexpected request or exposed private credentials")
+		}
+		hits <- r.Host
+		http.Error(w, "no tunnel", 403)
+	}))
+	defer proxy.Close()
+	env := network.ReadEnvironment()
+	cfg := Config{APIKey: demoKey, Secret: demoSecret, Network: env.Resolve(proxy.URL, nil)}
+	b, err := newBinance(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// Only the local proxy receives these CONNECT requests.
+	b.rest = "https://account.invalid"
+	if _, err := b.lease(ctx, http.MethodPut); err == nil || len(hits) != 1 || <-hits != "account.invalid:443" {
+		t.Fatal("listen key renewal did not use the proxy")
+	}
+	lease := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"listenKey":"%s"}`, demoListenKey)
+	}))
+	defer lease.Close()
+	b.rest, b.client, b.ws = lease.URL, lease.Client(), "wss://stream.invalid/private/ws/"
+	for range 2 {
+		if _, err := b.Subscribe(ctx); err == nil || strings.Contains(err.Error(), demoListenKey) || len(hits) != 1 || <-hits != "stream.invalid:443" {
+			t.Fatal("private WebSocket did not use the proxy, or exposed listenKey")
+		}
+	}
+	cfg.Network = env.Resolve(proxy.URL, []string{streamHost})
+	if _, err := newBinance(cfg); err == nil {
+		t.Fatal("accepted direct route for private stream")
+	}
 }
 
 func TestSignedSnapshotAndReadOnlyStream(t *testing.T) {

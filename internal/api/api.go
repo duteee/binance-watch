@@ -12,6 +12,7 @@ import (
 
 	"binance-trader/internal/account"
 	"binance-trader/internal/config"
+	"binance-trader/internal/control"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/hedge"
 	"binance-trader/internal/model"
@@ -64,6 +65,7 @@ type brokerBox struct {
 	bal    *balanceCache
 }
 type Server struct {
+	access        *control.Store
 	accounts      *portfolios.Manager
 	accountGate   sync.RWMutex
 	commands      commandScope

@@ -117,6 +117,9 @@ const (
 )
 
 type Signal struct {
+	Publication *ActivityPublication `json:"-"`
+	JournalMode string               `json:"-"`
+
 	Universe        string             `json:"universe,omitempty"`
 	ExitPolicy      []byte             `json:"exitPolicy,omitempty"`
 	ID              int64              `json:"id"`
@@ -157,6 +160,10 @@ type Order struct {
 	Err        string    `json:"error,omitempty"`
 	TS         time.Time `json:"ts"`
 	UpdateTS   time.Time `json:"updateTs"`
+
+	// Only the order journal receives these facts. Keep runtime snapshots,
+	// public JSON and the comparability of Order unchanged.
+	JournalActivities *[]Activity `json:"-"`
 }
 
 type Position struct {
@@ -199,6 +206,7 @@ type HealthLevels struct {
 }
 
 type Status struct {
+	RiskCause        string       `json:"-"` // 后端监控使用的固定分类，不含账户或交易所错误原文
 	AccountID        string       `json:"accountId,omitempty"`
 	AccountName      string       `json:"accountName,omitempty"`
 	AccountRevision  string       `json:"accountRevision,omitempty"`
@@ -310,6 +318,8 @@ type ActiveTarget struct {
 
 // TradeRecord 已平仓复盘台账：完整关联一次开仓→平仓闭环（MFE/MAE、净盈亏、持仓时长与指标上下文）。
 type TradeRecord struct {
+	Publication *ActivityPublication `json:"-"`
+
 	EntryNotionalUSDT float64            `json:"entryNotionalUsdt,omitempty"`
 	Universe          string             `json:"universe,omitempty"`
 	ID                int64              `json:"id"`
@@ -340,17 +350,24 @@ type TradeRecord struct {
 
 // AuditEvent 全链路决策留痕事件（激活/观察/入场/风控拒单/反手/分批/退出/对账），供事后逐笔复盘。
 type AuditEvent struct {
-	ID         int64              `json:"id"`
-	TS         time.Time          `json:"ts"`
-	Kind       string             `json:"kind"` // ACTIVATED|ARMED|ENTRY_FILLED|ENTRY_REJECTED|REVERSE|SCALE_OUT|EXIT_FILLED|EXIT_FAILED|RECONCILE|HALT
-	Symbol     string             `json:"symbol"`
-	Side       string             `json:"side,omitempty"`
-	StrategyID string             `json:"strategyId,omitempty"`
-	RuleID     string             `json:"ruleId,omitempty"`
-	Price      float64            `json:"price,omitempty"`
-	Qty        float64            `json:"qty,omitempty"`
-	PnL        float64            `json:"pnlUsdt,omitempty"`
-	Reason     string             `json:"reason"`
-	Detail     string             `json:"detail,omitempty"`
-	Metrics    map[string]float64 `json:"metrics,omitempty"`
+	Publication       *ActivityPublication `json:"-"`
+	JournalMode       string               `json:"-"`
+	JournalActivities *[]Activity          `json:"-"`
+	// ObservationKey identifies a strategy bar and stage across runner restarts.
+	// It is projected into the private delivery key, not the public audit fields.
+	ObservationKey string             `json:"-"`
+	Universe       string             `json:"universe,omitempty"`
+	ID             int64              `json:"id"`
+	TS             time.Time          `json:"ts"`
+	Kind           string             `json:"kind"` // ACTIVATED|ARMED|ENTRY_FILLED|ENTRY_REJECTED|REVERSE|SCALE_OUT|EXIT_FILLED|EXIT_FAILED|RECONCILE|HALT
+	Symbol         string             `json:"symbol"`
+	Side           string             `json:"side,omitempty"`
+	StrategyID     string             `json:"strategyId,omitempty"`
+	RuleID         string             `json:"ruleId,omitempty"`
+	Price          float64            `json:"price,omitempty"`
+	Qty            float64            `json:"qty,omitempty"`
+	PnL            float64            `json:"pnlUsdt,omitempty"`
+	Reason         string             `json:"reason"`
+	Detail         string             `json:"detail,omitempty"`
+	Metrics        map[string]float64 `json:"metrics,omitempty"`
 }

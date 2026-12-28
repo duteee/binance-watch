@@ -344,7 +344,7 @@ test("account creation requires explicit live consent, omits stale credentials a
   await assert.rejects(() => accountApi.create({ ...signed, mode: "demo" }), /账户创建失败/);
   assert.deepEqual(useLogStore.getState().entries, []);
   assert.match(modeRestriction("live", { controlled: true, liveAllowed: false }), /实盘/);
-  assert.match(modeRestriction("demo", { controlled: false }), /BT_CONTROL_TOKEN/);
+  assert.match(modeRestriction("demo", { controlled: false }), /操作授权/);
   assert.equal(availability({ available: false, reason: "查无账户" }, {}), "查无账户");
   assert.equal(availability({ mode: "paper", available: true }, { controlled: false }), "");
 });

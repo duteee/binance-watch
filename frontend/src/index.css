@@ -189,8 +189,8 @@
   max-height: calc(92dvh / var(--terminal-scale, 1));
 }
 
-/* 保留交易面板的直角。页头及风控工作区由各自样式控制层级。 */
-*:not(:where(.terminal-top *, .market-switch *, .control-workspace *)), *::before, *::after {
+/* 全站直角：任何元素的圆角一律归零（终端风格约定） */
+*, *::before, *::after {
   border-radius: 0 !important;
 }
 

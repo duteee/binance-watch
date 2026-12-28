@@ -439,7 +439,7 @@ class Assistant:
         label(body, "仅代理外网请求，本机和内网直连。请勿填写账号密码。", 13, MUTED).pack(anchor="w", pady=3)
         source = proxy_environment()[0]
         default = f"环境变量 {source}" if source else "系统网络设置"
-        label(body, f"留空使用{default}。", 13, MUTED).pack(anchor="w", pady=3)
+        label(body, f"留空使用{default}。手填地址也遵循 no_proxy。", 13, MUTED).pack(anchor="w", pady=3)
         label(body, "可信 CA 证书（可选）", 15, INK, True).pack(anchor="w", pady=(14, 7))
         ca_file = tk.StringVar(win, self.v["ca_file"].get())
         row = tk.Frame(body, bg=WHITE)

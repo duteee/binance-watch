@@ -96,6 +96,50 @@ func TestSpotOCORequiresBothChildren(t *testing.T) {
 	}
 }
 
+func TestProtectionReceiptsMatchOnlySubmittedLegs(t *testing.T) {
+	m, _, _, _ := safetyPrepare()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "POST" {
+			t.Error(r.Method)
+		}
+		switch r.FormValue("clientAlgoId") {
+		case "owned-0":
+			fmt.Fprint(w, `{"clientAlgoId":"owned-0","algoStatus":"NEW"}`)
+		case "owned-1":
+			http.Error(w, `{"code":-2021,"msg":"private"}`, http.StatusBadRequest)
+		default:
+			if r.FormValue("listClientOrderId") != "owned-oco" {
+				t.Error("wrong protection id")
+			}
+			fmt.Fprint(w, `{"listClientOrderId":"owned-oco","listOrderStatus":"EXECUTING"}`)
+		}
+	}))
+	defer srv.Close()
+	cfg := m.cfg()
+	cfg.Binance.APIBase = srv.URL
+	m.SetBroker(&BinanceBroker{cfg: cfg, enabled: true, client: srv.Client()})
+	p := model.Position{Symbol: safetySymbol, Side: "SHORT", EntryClientID: "owned", TPPrice: 90, SLPrice: 110, Qty: 1}
+	got, err := m.placeProtection(t.Context(), p)
+	if err == nil || len(got) != 2 || got[0].Kind != "order.accepted" || got[0].ClientID != "owned-0" || got[0].Price != 90 ||
+		got[1].Kind != "order.rejected" || got[1].ClientID != "owned-1" || got[1].Price != 110 || got[1].Side != "BUY" || got[1].Reason != "交易所止损保护单" {
+		t.Fatal(err, got)
+	}
+	cfg.Market.Universe = "spot"
+	m.SetBroker(&BinanceBroker{cfg: cfg, enabled: true, client: srv.Client()})
+	p.Side, p.TPPrice, p.SLPrice = "LONG", 110, 0
+	if got, err = m.placeProtection(t.Context(), p); err != nil || len(got) != 0 {
+		t.Fatal("local-only protection reported as an exchange order", err, got)
+	}
+	p.SLPrice = 90
+	got, err = m.placeProtection(t.Context(), p)
+	if err != nil || len(got) != 1 || got[0].Kind != "order.accepted" || got[0].ClientID != "owned-oco" ||
+		got[0].Side != "SELL" || got[0].Universe != "spot" || calls.Load() != 3 {
+		t.Fatal(err, got, calls.Load())
+	}
+}
+
 func TestProtectedExitCanRetryAfterOneLegMissingAndIOCExpires(t *testing.T) {
 	m, _, _, sig := safetyPrepare()
 	sig.StrategyID = ""
@@ -141,11 +185,21 @@ func TestProtectedExitCanRetryAfterOneLegMissingAndIOCExpires(t *testing.T) {
 	cfg.Execution.OrderType, cfg.Execution.MaxSlippageBps = "LIMIT_IOC", 20
 	m.cfg = func() config.Config { return cfg }
 	m.SetBroker(&BinanceBroker{cfg: cfg, enabled: true, client: srv.Client()})
+	var notices []model.Activity
+	m.onEvent = func(kind string, data any) {
+		if kind == "activity" {
+			notices = append(notices, data.(model.Activity))
+		}
+	}
 	if _, _, err := m.ClosePosition(t.Context(), sig.Symbol, "first"); err == nil || !m.Halted() || posts.Load() != 1 {
 		t.Fatal("expected an expired exit and a protection lock", err, posts.Load())
 	}
 	if n := m.CloseAll(t.Context(), "retry"); n != 1 || cancels.Load() != 1 || posts.Load() != 2 || len(m.Positions()) != 0 {
 		t.Fatal("failed to retry exit", n, cancels.Load(), posts.Load(), m.RiskSnapshot())
+	}
+	if len(notices) != 5 || notices[0].ClientID != "owned-0" || notices[0].Kind != "order.cancelled" || notices[0].Reason != "交易所止盈保护单" ||
+		notices[1].Kind != "order.submitting" || notices[2].Status != "EXPIRED" || notices[3].Kind != "order.submitting" || notices[4].Kind != "order.filled" {
+		t.Fatal("unexpected or unowned activity", notices)
 	}
 }
 
@@ -172,18 +226,19 @@ func TestSpotExitRequiresConfirmedCancellationAndUnchangedInventory(t *testing.T
 	b := &BinanceBroker{cfg: cfg, client: srv.Client(), enabled: true}
 	pos := model.Position{Symbol: safetySymbol, Side: "LONG", Qty: 10, EntryClientID: "owned", TPPrice: 110, SLPrice: 90}
 	balances.Store(`{"balances":[{"asset":"REVIEW","free":"10","locked":"0"}]}`)
+	unexpected := func(id string) { t.Fatal("unconfirmed cancellation", id) }
 	for _, raw := range []string{"null", "[{}]", `[{"symbol":"REVIEWUSDT","listClientOrderId":"owned-oco"}]`} {
 		lists.Store(raw)
-		if err := b.cancelProtection(t.Context(), pos, 0); err == nil {
+		if err := b.cancelProtection(t.Context(), pos, 0, unexpected); err == nil {
 			t.Fatal("unverified cancellation", raw)
 		}
 	}
 	lists.Store("[]")
-	if err := b.cancelProtection(t.Context(), pos, 0); err != nil {
+	if err := b.cancelProtection(t.Context(), pos, 0, unexpected); err != nil {
 		t.Fatal(err)
 	}
 	balances.Store(`{"balances":[{"asset":"REVIEW","free":"9","locked":"0"}]}`)
-	if err := b.cancelProtection(t.Context(), pos, 0); err == nil {
+	if err := b.cancelProtection(t.Context(), pos, 0, unexpected); err == nil {
 		t.Fatal("ignored a partial fill")
 	}
 }

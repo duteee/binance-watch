@@ -35,7 +35,7 @@ func (b *binance) Subscribe(ctx context.Context) (Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	d := websocket.Dialer{HandshakeTimeout: 10 * time.Second, Proxy: b.proxy}
 	c, res, err := d.DialContext(ctx, b.ws+url.PathEscape(key), nil)
 	if err != nil {
 		if res != nil && res.Body != nil {

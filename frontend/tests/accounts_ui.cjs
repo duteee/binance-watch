@@ -38,12 +38,12 @@ async function main() {
   const dialog = page.getByRole("dialog", { name: "账户管理" });
   const profile = name => dialog.getByRole("article", { name, exact: true });
   const authorize = async () => {
-    await button(dialog, "风控中心").click();
-    const risk = page.getByRole("dialog", { name: "风控中心" });
-    await risk.locator("summary").filter({ hasText: "控制令牌" }).click();
-    await risk.getByLabel("控制令牌").fill("local-test");
-    await button(risk, "仅本页使用").click();
-    await button(risk, "关闭风控中心").click();
+    await button(dialog, "操作授权").click();
+    const settings = page.getByRole("dialog", { name: "设置" });
+    await settings.getByLabel("控制口令").fill("local-test");
+    await button(settings, "解锁本页").click();
+    await button(settings, "锁定本页").waitFor();
+    await button(settings, "关闭设置").click();
   };
   const snap = async name => {
     if (process.env.BT_UI_SHOTS === "1") await page.screenshot({ path: path.join(root, "accounts-" + name + ".png") });
@@ -62,6 +62,19 @@ async function main() {
       if (p.startsWith("/assets/")) return route.fulfill({ path: path.join(root, "assets", path.basename(p)) });
       if (p === "/api/snapshot") return send(frame());
       if (p === "/api/status") return send(status());
+      if (p === "/api/control") return send({ configured:true, authorized:req.headers().authorization==="Bearer local-test", version:0,
+        account:group.activeId, mode:status().execMode, local:true, multi:true, live:true, permissions:{ autoTrade:group.autoTrade } });
+      if (p === "/api/control/unlock") {
+        assert.equal(req.postDataJSON().password, "local-test");
+        return send({session:"local-test"});
+      }
+      if (p === "/api/control/permission") {
+        assert.equal(req.headers()["x-account-revision"], "rev-d");
+        assert.equal(req.headers().authorization, "Bearer local-test");
+        assert.deepEqual(req.postDataJSON(), {version:0, name:"autoTrade",enabled:true,confirm:"live:live:autoTrade"});
+        group.autoTrade=true;
+        return send({ok:true});
+      }
       if (p === "/api/config") return send({ market: { universe: "spot" }, risk: {}, scanner: {}, execution: {} });
       if (p === "/api/strategies") return send([shared]);
       if (p === "/api/strategies/shared" && req.method() === "DELETE") {
@@ -169,7 +182,7 @@ async function main() {
     assert(await button(dialog, "确认切换至实盘").isDisabled());
     await button(dialog, "取消").click();
     await button(profile("实盘演练"), "开启后台").click();
-    await dialog.getByText(/BT_AUTO_TRADE=1/).waitFor();
+    await dialog.getByText(/此账户的策略自动开仓/).waitFor();
     assert(await button(dialog, "确认开启后台").isDisabled());
     await dialog.getByRole("checkbox").check();
     await button(dialog, "确认开启后台").click();
@@ -240,7 +253,7 @@ async function main() {
     await button(page.locator("header"), "账户管理").filter({ hasText: "模拟二号" }).waitFor();
     assert.equal(sockets, 2);
     await open();
-    await dialog.getByText(/请在风控中心载入/).waitFor();
+    await dialog.getByText(/请先解锁本页/).waitFor();
     await profile("本地沙盒").getByText("后台运行中").waitFor();
     group.revision = "rev-c";
     group.activeId = "paper";
@@ -256,7 +269,18 @@ async function main() {
     await open();
     await authorize();
     await open();
-    await dialog.getByText(/未开启（需设置 BT_AUTO_TRADE=1）/).waitFor();
+    await dialog.getByText("未开启", {exact:true}).waitFor();
+    await button(dialog, "操作授权").click();
+    const auto = page.getByRole("switch",{name:"策略自动开仓"});
+    await auto.click();
+    await button(page, "取消").click();
+    assert.equal(group.autoTrade,false);
+    await auto.click();
+    await button(page, "确认开启").click();
+    await page.getByText(/策略自动开仓已开启/).waitFor();
+    assert.equal(group.autoTrade,true);
+    await button(page, "关闭设置").click();
+    await open();
     await button(profile("本地沙盒"), "切换").click();
     await dialog.getByText(/原实盘账户切走后仍会在后台运行/).waitFor();
     assert(await button(dialog, "确认切换").isDisabled());

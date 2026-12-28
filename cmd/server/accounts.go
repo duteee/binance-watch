@@ -51,7 +51,11 @@ func (w *watcher) replace(ctx context.Context, mgr *execution.Manager, c config.
 		mgr.SetAccount(nil, key, "")
 		return
 	}
-	mon, err := account.New(account.Config{APIBase: c.Binance.APIBase, WSBase: c.Binance.WSBase, APIKey: key, Secret: os.Getenv(c.Binance.APISecretEnv), Dir: "data/account", Owns: mgr.OwnsOrder, Symbols: mgr.TrackedSymbols})
+	mon, err := account.New(account.Config{
+		Network: c.Network(), APIBase: c.Binance.APIBase, WSBase: c.Binance.WSBase,
+		APIKey: key, Secret: os.Getenv(c.Binance.APISecretEnv), Dir: "data/account",
+		Owns: mgr.OwnsOrder, Symbols: mgr.TrackedSymbols,
+	})
 	if err != nil {
 		slog.Error("账户监控不可用，停止新增风险", "error", err)
 		mgr.SetAccount(nil, key, "无法建立账户监控，禁止新增风险")
@@ -83,17 +87,18 @@ func startPairs(ctx context.Context, file string, live bool, c config.Config, m 
 		return nil, errors.New("先核对旧交易通道的风险与账本")
 	}
 	var service *hedge.Service
-	if os.Getenv("BT_CONTROL_TOKEN") == "" {
+	if !c.AccountPermissions("legacy").Controlled {
 		return nil, errors.New("配对实盘缺少独立控制令牌")
 	}
 	id := os.Getenv("BT_PAIR_API_KEY")
 	secret := os.Getenv("BT_PAIR_API_SECRET")
-	v, err := venue.NewBinance(id, secret)
+	policy := c.Network()
+	v, err := venue.NewBinance(id, secret, policy)
 	if err != nil {
 		return nil, err
 	}
 	dir := filepath.Join("data", "pairs", "live")
-	mon, err := account.New(account.Config{APIKey: id, Secret: secret, Dir: filepath.Join(dir, "account"),
+	mon, err := account.New(account.Config{Network: policy, APIKey: id, Secret: secret, Dir: filepath.Join(dir, "account"),
 		Limits:  account.Limits{MinLiquidationPct: cfg.MinLiquidationPct},
 		Symbols: func() []string { return append([]string(nil), cfg.Symbols...) },
 		Owns: func(sym, client string, order int64) bool {
@@ -118,7 +123,7 @@ func startPairs(ctx context.Context, file string, live bool, c config.Config, m 
 	if err != nil {
 		return nil, err
 	}
-	service, err = hedge.NewService(cfg, dir, id, v)
+	service, err = hedge.NewService(cfg, dir, id, v, policy)
 	if err != nil {
 		return nil, err
 	}

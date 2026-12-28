@@ -12,6 +12,8 @@ import (
 	"binance-trader/internal/execution"
 )
 
+const portfolioHost = "papi.binance.com"
+
 // PAPI replaces only the private UM, CM and cross-margin routes. Price feeds
 // and spot, option and Convert orders retain their original destinations.
 func (x *exchange) usesPM(u string) bool { return x.portfolio && (u == "margin" || futures(u)) }
@@ -22,7 +24,7 @@ func (x *exchange) orderRoute(u string) (route, error) {
 	}
 	part := map[string]string{"futures": "um", "coinm": "cm", "margin": "margin"}[u]
 	prefix := "/papi/v1/" + part
-	return route{"papi.binance.com", prefix, prefix + "/order"}, nil
+	return route{portfolioHost, prefix, prefix + "/order"}, nil
 }
 
 type PortfolioRisk struct {

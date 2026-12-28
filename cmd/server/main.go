@@ -15,8 +15,10 @@ import (
 
 	"binance-trader/internal/api"
 	"binance-trader/internal/config"
+	"binance-trader/internal/control"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/market"
+	"binance-trader/internal/model"
 	"binance-trader/internal/monitoring"
 	"binance-trader/internal/notify"
 	"binance-trader/internal/portfolios"
@@ -62,15 +64,15 @@ func run(args ...string) error {
 		return err
 	}
 	cfg := cfgMgr.Get()
-	if proxy, err := cfg.MarketProxy(); err != nil {
-		return err
-	} else if proxy != nil {
-		if *pairLive {
-			return fmt.Errorf("行情代理仅支持只读监控模式")
-		}
-		slog.Info("公开行情和通知仅代理外网请求", "scheme", proxy.Scheme)
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if *migrateOnly {
+		redisAddr = ""
 	}
-	if *pairLive && (*pairFile == "" || cfg.Binance.LiveTrading || os.Getenv("BT_CONTROL_TOKEN") == "") {
+	redisPub, err := prepareNetwork(cfg, *pairLive, redisAddr)
+	if err != nil {
+		return err
+	}
+	if *pairLive && (*pairFile == "" || cfg.Binance.LiveTrading) {
 		return fmt.Errorf("存量实盘退出需原配置、控制令牌且单市场实盘关闭")
 	}
 	if cfg.Market.Feed == "" {
@@ -82,12 +84,26 @@ func run(args ...string) error {
 		return err
 	}
 	defer writer.Close()
-	multi := trading.Enabled(cfg) && !*pairLive
 	db, err := store.OpenSQLite("data")
 	if err != nil {
 		return fmt.Errorf("打开 SQLite 账本失败，%w", err)
 	}
 	defer db.Close()
+	auth, err := control.Open(db.SQL())
+	if err != nil {
+		return fmt.Errorf("加载操作授权失败，%w", err)
+	}
+	cfgMgr.BindPermissions(auth.Apply)
+	cfg = cfgMgr.Get()
+	multi := trading.Enabled(cfg) && !*pairLive
+	if *pairLive && (!auth.Configured() || cfg.Binance.LiveTrading) {
+		return fmt.Errorf("存量实盘退出需要操作授权，且需关闭实盘准入")
+	}
+	if cfg.Binance.LiveTrading && cfg.Binance.MultiMarket {
+		if err = cfg.Network().CheckPrivate(trading.LivePrivateHosts(cfg.Binance.PortfolioMargin)...); err != nil {
+			return err
+		}
+	}
 	if !multi {
 		if err = portfolios.CheckOtherLive(db, ""); err != nil {
 			return err
@@ -107,9 +123,9 @@ func run(args ...string) error {
 			return &execution.DisabledBroker{}
 		}
 		bb := execution.NewBinanceBroker(cfgMgr.Get())
-		if bb.Enabled() && os.Getenv("BT_CONTROL_TOKEN") != "" {
+		if bb.Enabled() && auth.Configured() {
 			slog.Warn("LIVE TRADING ENABLED: real orders will be placed on Binance")
-			if os.Getenv("BT_AUTO_TRADE") != "1" {
+			if !auth.Permissions("legacy").AutoTrade {
 				slog.Warn("单市场自动开仓已关闭，手动交易和已有仓位的退出仍可执行")
 			}
 			return bb
@@ -172,7 +188,7 @@ func run(args ...string) error {
 	}
 	defer poolHistory.Close()
 	srv := api.NewServer(cfgMgr, eng, mgr, st, hub, broker)
-	srv.Echo().Use(api.ControlAccess(os.Getenv("BT_CONTROL_TOKEN"), cfg.Binance.LiveTrading || cfg.Execution.Mode == trading.Demo || *pairLive))
+	srv.SetControl(auth, cfg.Binance.LiveTrading || cfg.Execution.Mode == trading.Demo || *pairLive)
 	cfgMgr.SetRuntime("binance")
 
 	if multi {
@@ -195,6 +211,21 @@ func run(args ...string) error {
 		return nil
 	}
 	srv.SetActiveTargetsFunc(runners.currentTargets)
+
+	// Do not replay the outbox during migration. A broken notification
+	// configuration must not prevent management of existing positions.
+	notifications, notifyErr := notify.OpenManaged(db.SQL(), cfg.PublicTransport(), "data")
+	if notifyErr != nil {
+		slog.Error("外部通知已停用", "reason", notifyErr)
+	}
+	defer notifications.Close()
+	srv.SetNotifications(notifications)
+	runners.notifications = notifications
+	runners.legacyMode = func() string { return srv.CurrentBroker().Mode() }
+	if notifications != nil {
+		db.SetJournalAnnotator(runners.journalAnnotation)
+		defer db.SetJournalAnnotator(nil)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -271,12 +302,8 @@ func run(args ...string) error {
 			}
 		}
 	}()
-	var redisPub *store.RedisPublisher
-	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
-		redisPub = store.NewRedisPublisher(addr)
-		slog.Info("redis snapshot publisher enabled", "addr", addr)
-	}
 	if redisPub != nil {
+		slog.Info("redis snapshot publisher enabled")
 		writers.Add(1)
 		go func() {
 			defer writers.Done()
@@ -316,6 +343,7 @@ func run(args ...string) error {
 		})
 	} else {
 		r := newLiveRunner(eng, mgr, st, hub, nt, cfgMgr, stratStore)
+		r.publish = func(kind string, data any) { runners.emit("legacy", kind, data) }
 		r.marketSource = feeds.strategySource
 		runners.byID.Store("legacy", r)
 		writers.Add(3)
@@ -358,7 +386,14 @@ func run(args ...string) error {
 	writers.Add(1)
 	go func() {
 		defer writers.Done()
-		monitoring.RunAll(ctx, srv.MonitoringAccounts)
+		watch := newActivityWatch(notifications)
+		monitoring.RunAll(ctx, func() ([]model.Status, bool) {
+			status, ok := srv.MonitoringAccounts()
+			if ok {
+				watch.observe(status)
+			}
+			return status, ok
+		})
 	}()
 	writers.Add(1)
 	go func() { defer writers.Done(); srv.StartSnapshotLoop(ctx) }()

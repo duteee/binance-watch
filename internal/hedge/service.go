@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"binance-trader/internal/market"
+	"binance-trader/internal/network"
 	"binance-trader/internal/venue"
 )
 
@@ -35,6 +36,7 @@ type feedResult struct {
 	err   error
 }
 type Service struct {
+	network  network.Policy
 	book     *Book
 	j        *journal
 	commands chan command
@@ -66,7 +68,7 @@ func Load(path string) (Config, error) {
 
 // NewService requires a bound, nonempty legacy live ledger. The isolated
 // synthetic exit drills have no access to this worker.
-func NewService(c Config, dir, id string, v venue.Venue) (*Service, error) {
+func NewService(c Config, dir, id string, v venue.Venue, policy network.Policy) (*Service, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -78,7 +80,7 @@ func NewService(c Config, dir, id string, v venue.Venue) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Service{book: b, j: j, commands: make(chan command, 8), closing: make(chan struct{})}
+	h := &Service{book: b, j: j, commands: make(chan command, 8), closing: make(chan struct{}), network: policy}
 	b.onSave = func() {
 		state := b.State
 		state.Screen, state.Candidates, state.Capacity = nil, nil, nil
@@ -139,7 +141,7 @@ func (s *Service) Command(ctx context.Context, c Control) error {
 // Poll only symbols which already carry exposure. A failed public quote
 // cannot delay forced exits or the independent risk checks in Run.
 func (s *Service) poll(ctx context.Context, out chan<- feedResult) {
-	h := market.NewPairHistory()
+	h := market.NewPairHistory(s.network)
 	var sent int64
 	for ctx.Err() == nil {
 		now := time.Now()

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"binance-trader/internal/control"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/portfolios"
 	"binance-trader/internal/store"
@@ -105,7 +106,10 @@ func (s *Server) accountGuard(next echo.HandlerFunc) echo.HandlerFunc {
 		r := c.Request()
 		if r.Method != http.MethodGet && r.Body != nil {
 			limit := int64(8 << 20)
-			if strings.HasPrefix(path, "/api/accounts") || strings.HasPrefix(path, "/api/trading/") {
+			if strings.HasPrefix(path, "/api/notifications") {
+				limit = 128 << 10
+			}
+			if strings.HasPrefix(path, "/api/accounts") || strings.HasPrefix(path, "/api/control/") || strings.HasPrefix(path, "/api/trading/") {
 				limit = 8192
 			}
 			body, err := io.ReadAll(http.MaxBytesReader(c.Response(), r.Body, limit))
@@ -115,7 +119,7 @@ func (s *Server) accountGuard(next echo.HandlerFunc) echo.HandlerFunc {
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		var unlock func()
-		if path == "/api/accounts/:id/activate" || path == "/api/accounts/:id/background" {
+		if path == "/api/accounts/:id/activate" || path == "/api/accounts/:id/background" || path == "/api/control/live" {
 			s.accountGate.Lock()
 			unlock = s.accountGate.Unlock
 		} else {
@@ -129,8 +133,13 @@ func (s *Server) accountGuard(next echo.HandlerFunc) echo.HandlerFunc {
 		c.Response().Before(release)
 		revision := s.accounts.Active().Revision
 		c.Response().Header().Set(revisionHeader, revision)
-		if r.Method != http.MethodGet && r.Header.Get(revisionHeader) != revision {
+		if r.Method != http.MethodGet && path != "/api/control/unlock" && r.Header.Get(revisionHeader) != revision {
 			return jsonErr(c, 409, "缺少当前账户版本或账户已切换，请刷新后重新确认")
+		}
+		// A password may have been set or rotated while the body was
+		// uploading. Never carry the old authorization into a new command.
+		if s.access != nil && r.Method != http.MethodGet && path != "/api/control/unlock" && s.access.Configured() && !s.access.Valid(bearer(r)) {
+			return jsonErr(c, 403, control.ErrDenied.Error())
 		}
 		return next(c)
 	}

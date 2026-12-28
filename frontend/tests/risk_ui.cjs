@@ -103,6 +103,8 @@ async function main() {
     if (p === "/api/status") return send(status());
     if (p === "/api/config") return send(cfg);
     if (p === "/api/risk") return offline ? send({ error: "读取失败" }, 503) : send(risk());
+    if (p === "/api/trading") return send({ mode: "paper", markets: ["spot", "futures"], risk: risk(),
+      pending: [], recent: [], settlements: [], quotes: [], exposure: {}, expiries: {} });
     if (p === "/api/pairs/worker") return send({});
     if (p === "/api/accounts") return send({ activeId: "paper", revision,
       accounts: [{ id: "paper", name, mode: "paper", running: true, available: true }, ...(background ? [
@@ -116,6 +118,33 @@ async function main() {
   const click = name => btn(name).click();
   const wait = text => page.getByText(text, { exact: false }).first().waitFor();
   const shots = process.env.BT_RISK_SHOTS;
+  async function checkSquareCorners() {
+    const rounded = await page.locator("body *").evaluateAll(elements =>
+      elements.filter(el => getComputedStyle(el).borderRadius !== "0px")
+        .slice(0, 8).map(el => [el.tagName, el.getAttribute("class"), getComputedStyle(el).borderRadius]));
+    assert.deepEqual(rounded, [], "Terminal surfaces must have square corners");
+  }
+  async function checkTerminalStyle() {
+    const style = await page.evaluate(() => {
+      const css = selector => getComputedStyle(document.querySelector(selector));
+      const market = css('[aria-label="市场切换"] [aria-pressed="true"]');
+      return {
+        font: css(".terminal-top").fontFamily.split(",")[0],
+        brand: css(".terminal-brand b").fontSize,
+        nav: css(".terminal-nav button").fontSize,
+        market: [market.fontSize, market.fontWeight, market.backgroundColor, market.color],
+        heading: [css(".cc-title h1").fontSize, css(".cc-title h1").fontWeight],
+        surface: [css(".cc-hero").backgroundImage, css(".cc-headline").backgroundColor],
+        selected: css(".cc-nav [aria-pressed=true]").borderTopColor,
+      };
+    });
+    assert.deepEqual(style, {
+      font: "Inter", brand: "13px", nav: "11px",
+      market: ["11px", "700", "rgb(240, 185, 11)", "rgb(0, 0, 0)"],
+      heading: ["17px", "600"], surface: ["none", "rgb(26, 30, 36)"],
+      selected: "rgb(240, 185, 11)",
+    });
+  }
   async function capture(id, selector) {
     if (!shots) return;
     await page.mouse.move(0, 0);
@@ -129,16 +158,69 @@ async function main() {
     await page.getByRole("dialog", { name: "核对变更" }).waitFor();
   }
   async function checkModal() {
-    const dialog = page.locator("dialog[open]");
+    const dialog = page.locator("dialog:modal:not(.control-workspace)");
     await dialog.waitFor();
+    await checkSquareCorners();
     const box = await dialog.boundingBox();
     assert(box.x >= -1 && box.x + box.width <= 321 && box.y >= -1 && box.y + box.height <= 901, JSON.stringify(box));
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   }
+  async function checkHeaderWindows() {
+    const nav = page.locator(".terminal-nav");
+    assert.equal(await nav.locator('button[aria-haspopup="dialog"]').count(), 4);
+    const canvas = await page.locator("main canvas").first().elementHandle();
+    const chart = await canvas.boundingBox();
+    const main = page.locator("main");
+    const home = page.url();
+    const tf = () => page.evaluate(() => localStorage.getItem("bt-chart-tf"));
+    const originalTf = await tf();
+    for (const label of ["交易", "策略库", "风控中心", "设置"]) {
+      const trigger = nav.getByRole("button", { name: label, exact: true });
+      await trigger.click();
+      const modal = page.getByRole("dialog", { name: label === "交易" ? /^交易中心/ : label, exact: label !== "交易" });
+      await modal.waitFor();
+      assert.equal(await nav.locator('button[aria-expanded="true"]').count(), 1);
+      assert(await modal.evaluate(el => el.matches("dialog:modal") && el.contains(document.activeElement)));
+      const box = await modal.boundingBox();
+      const { width, height } = page.viewportSize();
+      assert(box.x > 0 && box.y > 0 && Math.abs(box.x * 2 + box.width - width) < 3 &&
+        Math.abs(box.y * 2 + box.height - height) < 3, JSON.stringify({ label, box }));
+      assert.equal(page.url(), home);
+      assert(await main.isVisible());
+      assert.deepEqual(await canvas.boundingBox(), chart);
+      await page.keyboard.press("1");
+      assert.equal(await tf(), originalTf, "modal keystroke changed the chart timeframe");
+      if (label === "策略库") {
+        await modal.getByRole("button", { name: "回测记录" }).click();
+        await page.getByRole("dialog", { name: "回测记录" }).waitFor();
+        await page.keyboard.press("Escape");
+        await page.getByRole("dialog", { name: "回测记录" }).waitFor({ state: "hidden" });
+        await modal.getByRole("button", { name: "新建", exact: true }).click();
+        await page.mouse.click(3, 3);
+        assert(await modal.isVisible(), "clicking outside must not discard a strategy draft");
+        await capture("library-window");
+        await modal.getByRole("button", { name: "关闭策略库" }).click();
+      } else if (label === "设置") {
+        await page.locator("#setting-maxSymbols").waitFor();
+        await capture("settings-window");
+        await page.mouse.click(3, 3);
+      } else {
+        if (label === "交易") {
+          await modal.getByLabel("刷新账本").waitFor();
+          await capture("trade-window");
+        }
+        await page.keyboard.press("Escape");
+      }
+      await modal.waitFor({ state: "hidden" });
+      assert.equal(await nav.locator('button[aria-expanded="true"]').count(), 0);
+      assert(await trigger.evaluate(el => el === document.activeElement), "focus did not return to " + label);
+      assert(await canvas.evaluate(el => el.isConnected));
+    }
+  }
   async function dimensions(width) {
     await page.setViewportSize({ width, height: 900 });
     const issues = await page.evaluate(() => {
-      const elements = document.querySelectorAll("header.terminal-header, .terminal-top, .terminal-tools, .terminal-layout, .cc-body, .control-workspace");
+      const elements = document.querySelectorAll("header.terminal-header, .terminal-top, .terminal-tools, .terminal-layout, .cc-title, .cc-body, .control-workspace");
       const bad = [...elements].filter(el => el.scrollWidth > el.clientWidth + 1)
         .map(el => [el.className, el.scrollWidth, el.clientWidth]);
       for (const el of document.querySelectorAll(".terminal-emergency button, .terminal-nav button, .terminal-name .terminal-mode, footer")) {
@@ -154,18 +236,27 @@ async function main() {
     await wait("BTC/USDT");
     await page.locator("main canvas").first().waitFor();
     await page.waitForFunction(() => document.querySelectorAll("main canvas").length > 3);
+    await checkSquareCorners();
     await capture("home-real");
     await click("U本位");
     await wait("所有运行账户的策略扫描");
     await click("取消");
+    await checkHeaderWindows();
     await click("风控中心");
     await wait("当前未限制开仓");
     await btn("调整距峰值回撤").waitFor();
+    await checkSquareCorners();
+    await checkTerminalStyle();
     await capture("overview-real");
-    await click("更多工具");
-    await page.locator("summary").filter({ hasText: "控制令牌" }).click();
+    await click("关闭风控中心");
+    await require("./control_ui.cjs")({ page, click, btn, wait, capture, checkSquareCorners, dimensions, revision });
+    await require("./notifications_ui.cjs")({ page, click, btn, wait, capture, checkSquareCorners, dimensions, revision });
+    await click("设置");
+    await click("操作授权");
+    await btn("解锁本页").waitFor();
     await capture("token-real", ".cc-box");
-    await click("风险概览");
+    await click("关闭设置");
+    await click("风控中心");
     await click("调整当日亏损");
     await limit.waitFor();
     assert(await limit.evaluate(el => el === document.activeElement));
@@ -173,10 +264,11 @@ async function main() {
     await limit.fill("");
     assert(await btn("核对并保存").isDisabled());
     await limit.fill("4");
-    assert(await btn("U本位").isDisabled());
+    assert(await page.locator(".market-switch button[disabled]").count() > 0);
     await click("手动仓保护");
     await page.locator("#setting-stopLossPct").fill("3");
-    await click("设置");
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "还有未保存的修改" }).waitFor();
     await click("取消");
     await review();
     await wait("5 → 4");
@@ -192,8 +284,10 @@ async function main() {
     await click("放弃修改");
     assert.equal(writes[0].headers["if-match"], '"view-1"');
     assert.deepEqual(cfg, { ...initial, risk: { ...initial.risk, dailyLossLimitUsdt: 4, stopLossPct: 3 } });
+    await click("关闭风控中心");
     await click("设置");
     assert.equal(await btn("风险限额").count(), 0);
+    await checkSquareCorners();
     await capture("market-real", ".cc-body");
     await page.locator("#setting-maxSymbols").fill("30");
     await review();
@@ -203,6 +297,7 @@ async function main() {
     assert.equal(writes[1].headers["if-match"], '"view-2"');
     assert.deepEqual(cfg.risk, writes[0].body.risk);
     assert.deepEqual(cfg.market, { ...initial.market, maxSymbols: 30 });
+    await click("关闭设置");
     await click("风控中心");
     await click("风险限额");
     await limit.fill("3");
@@ -219,16 +314,17 @@ async function main() {
     assert.equal(writes.length, 3);
     conflict = false;
     needsToken = true;
+    await click("关闭风控中心");
     await click("设置");
     await click("扫描与提醒");
     const spike = page.locator("#setting-alertVolumeRatio");
     await spike.fill("7");
     await review();
     await click("保存并热更新");
-    await click("载入控制令牌");
-    await page.locator("summary").filter({ hasText: "控制令牌" }).click();
-    await page.getByLabel("控制令牌").fill("fixture-only");
-    await click("仅本页使用");
+    await click("前往操作授权");
+    await page.getByLabel("控制口令").fill("fixture-only");
+    await click("解锁本页");
+    await btn("锁定本页").waitFor();
     await click("返回草稿");
     assert.equal(await spike.inputValue(), "7");
     assert.equal(writes.length, 4);
@@ -238,6 +334,7 @@ async function main() {
     assert.equal(cfg.scanner.alertVolumeRatio, 7);
     assert.equal(cfg.risk.dailyLossLimitUsdt, 9);
     assert.equal(writes.length, 5);
+    await click("关闭设置");
     await click("暂停开仓");
     await click("确认暂停开仓");
     await wait("禁止新增风险");
@@ -259,7 +356,7 @@ async function main() {
     assert.deepEqual(writes.at(-1).body, { halted: false, mode: "paper" });
     for (exit of ["partial", "storage", "timeout", "full"]) {
       const count = writes.length;
-      await click("紧急全平");
+      await page.locator(".cc-shortcuts").getByRole("button", { name: "紧急全平" }).click();
       await page.getByRole("dialog", { name: "紧急全平" }).getByText(/本地练习/).waitFor();
       await click("确认紧急全平");
       await wait({ partial: "剩余 1 仓，未决 1 单", storage: "账本保存失败", timeout: "不要重复提交", full: "完整平仓 1 笔，剩余 0 仓" }[exit]);
@@ -275,8 +372,27 @@ async function main() {
       await click("关闭回执");
     }
     for (const w of writes) assert.equal(w.headers["x-account-revision"], revision);
+    await click("关闭风控中心");
     await click("设置");
     await click("界面外观");
+    for (const [theme, background] of [["Midnight 蓝灰", "rgb(16, 22, 38)"], ["Graphite 暖灰", "rgb(23, 20, 18)"]]) {
+      await click(theme);
+      for (const el of [".terminal-header", ".cc-shell"]) {
+        assert.equal(await page.locator(el).evaluate(e => getComputedStyle(e).backgroundColor), background);
+      }
+    }
+    await click("Light 浅色");
+    await click("强调色 蓝");
+    await checkSquareCorners();
+    const activeColors = await page.locator('[aria-label="市场切换"] [aria-pressed=true], [aria-label="界面缩放"] [aria-pressed=true]')
+      .evaluateAll(async els => {
+        await Promise.all(els.flatMap(el => el.getAnimations().map(a => a.finished)));
+        return els.map(el => getComputedStyle(el).backgroundColor);
+      });
+    assert.deepEqual(activeColors, ["rgb(77, 163, 255)", "rgb(77, 163, 255)"]);
+    await capture("appearance-light");
+    await click("Obsidian 黑金");
+    await click("强调色 金");
     await page.getByText("110%", { exact: true }).click();
     assert.equal(await page.evaluate(() => localStorage.getItem("bt-ui-scale")), "110");
     name = "测试超长账户名称".repeat(7);
@@ -284,33 +400,52 @@ async function main() {
     await page.reload();
     await click("风控中心");
     await wait("后台异常 1");
-    await wait("紧急退出停开");
+    await page.getByRole("heading", { name: "紧急退出停开", exact: true }).waitFor();
+    await checkSquareCorners();
     for (const width of [1680, 1440, 1366, 1280, 1120, 1024, 910, 820, 768, 650, 480, 390, 360, 320]) {
       await dimensions(width);
       if (width === 390 || width === 320) await capture("mobile-real-" + width);
     }
     await click("风险限额");
+    await limit.waitFor();
     await dimensions(320);
     await limit.fill("2");
     await review();
     await checkModal();
-    await click("取消");
-    await click("紧急全平");
+    await page.keyboard.press("Escape");
+    assert.equal(await limit.inputValue(), "2");
+    await page.locator(".cc-shortcuts").getByRole("button", { name: "紧急全平" }).click();
     await checkModal();
     await click("取消");
-    await click("账户管理");
+    await page.locator(".cc-title").getByRole("button", { name: "账户管理" }).click();
     await wait("请先保存或放弃设置草稿");
     await checkModal();
     await page.keyboard.press("Escape");
     assert.equal(await limit.inputValue(), "2");
     await click("放弃修改");
+    await click("关闭风控中心");
     await click("设置");
     await wait("后台实盘 1");
+    await page.locator("#setting-maxSymbols").waitFor();
     await dimensions(320);
+    await click("关闭设置");
+    for (const label of ["交易", "策略库"]) {
+      await page.locator(".terminal-nav").getByRole("button", { name: label, exact: true }).click();
+      const modal = page.locator("dialog:modal");
+      await modal.waitFor();
+      if (label === "交易") await modal.getByLabel("刷新账本").waitFor();
+      else await modal.getByRole("button", { name: "新建", exact: true }).click();
+      await capture(label === "交易" ? "trade-mobile" : "library-mobile");
+      await checkModal();
+      const close = modal.getByRole("button", { name: label === "交易" ? /^关闭交易中心/ : "关闭策略库" });
+      const bounds = await close.boundingBox();
+      assert(bounds.width > 18 && bounds.x + bounds.width <= 320, JSON.stringify({ label, bounds }));
+      await close.click();
+    }
     pairMode = "live";
     await page.goto("http://127.0.0.1/?pair#risk");
     await wait("未载入存量退出账本");
-    await btn("存量退出管理").waitFor();
+    await page.locator(".cc-shortcuts").getByRole("button", { name: "存量退出管理" }).waitFor();
     assert.equal(await btn("紧急全平").count(), 0);
     assert.deepEqual(errors, []);
     console.log("Risk and shared settings, conflicts, emergency receipts, stale snapshots, exit-only routing and 110% layout passed.");

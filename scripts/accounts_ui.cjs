@@ -16,14 +16,32 @@ async function main() {
     const button = (root, name) => root.getByRole("button", { name, exact: true });
     const manage = button(page, "账户管理");
     const dialog = page.getByRole("dialog", { name: "账户管理" });
-    const risk = page.getByRole("dialog", { name: "风控中心" });
+    const settings = page.getByRole("dialog", { name: "设置" });
     await page.goto(base);
     await manage.click();
-    await button(dialog, "风控中心").click();
-    await risk.locator("summary").filter({ hasText: "控制令牌" }).click();
-    await risk.getByLabel("控制令牌").fill("test-controller");
-    await button(risk, "仅本页使用").click();
-    await button(risk, "关闭风控中心").click();
+    await button(dialog, "操作授权").click();
+    await settings.getByLabel("新口令", {exact:true}).fill("test-controller");
+    await settings.getByLabel("确认口令").fill("test-controller");
+    await button(settings, "保存并解锁").click();
+    await button(settings, "锁定本页").click();
+    await settings.getByLabel("控制口令").fill("test-controller");
+    await button(settings, "解锁本页").click();
+    await button(settings, "锁定本页").waitFor();
+    await button(settings, "消息通知").click();
+    await button(settings, "添加渠道").click();
+    const channel=page.getByRole("dialog", {name:"添加采风渠道"});
+    await channel.getByLabel("渠道名称").fill("只保存不发送");
+    await channel.getByLabel("渠道编号").fill("aa060000-7871-4061-81a3-000000000001");
+    await channel.getByLabel("发送令牌").fill("cf_"+"a".repeat(43));
+    await button(channel, "保存渠道").click();
+    await settings.getByText("只保存不发送", {exact:true}).waitFor();
+    await button(settings,"管理渠道").click();
+    const editor=page.getByRole("dialog", {name:"管理采风渠道"});
+    assert.equal(await editor.getByLabel("发送令牌").inputValue(),"");
+    await button(editor,"删除渠道").click();
+    await button(page,"确认删除").click();
+    await settings.getByText("渠道已删除。").waitFor();
+    await button(settings, "关闭设置").click();
     await manage.click();
     await button(dialog, "添加账户").click();
     await dialog.getByLabel("账户名称").fill("测试账本");
@@ -48,12 +66,15 @@ async function main() {
     await button(dialog, "确认开启后台").click();
     await current.getByText("切走后继续", { exact: true }).waitFor();
     await button(row, "切换").click();
-    const switched = page.waitForResponse(r => r.url().endsWith("/activate") && r.status() === 200);
+    // The websocket can publish the new revision and reload this tab before
+    // Chromium exposes the HTTP response. Assert the request and resulting
+    // session in the UI, then TestAccountBrowser checks the backend ledger.
+    const switched = page.waitForRequest(r => r.url().endsWith("/activate") && r.method() === "POST");
     await button(dialog, "确认切换").click();
     await switched;
     await page.locator('header button[aria-label="账户管理"][title*="测试账本"]').waitFor();
     await manage.click();
-    await dialog.getByText(/请在风控中心载入控制令牌/).waitFor();
+    await dialog.getByText(/请先解锁本页/).waitFor();
     await dialog.getByText("后台运行中", { exact: true }).waitFor();
     assert(await button(dialog, "添加账户").isDisabled());
     assert.deepEqual(errors, []);

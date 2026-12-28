@@ -121,6 +121,8 @@ func TestConvertQuoteBindsAndReconciles(t *testing.T) {
 	var price atomic.Int64
 	price.Store(100)
 	d := fakeDesk(t, &c, t.TempDir(), &price)
+	var activity []model.Activity
+	recordDeskActivity(t, d, &activity)
 	n := 0
 	d.x.private.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		p := signedParams(t, r, Live)
@@ -167,6 +169,15 @@ func TestConvertQuoteBindsAndReconciles(t *testing.T) {
 	}
 	if q := d.View().Quotes[0]; q.Status != "SUCCESS" || d.Halted() || n != 1 {
 		t.Fatal(q)
+	}
+	if len(activity) != 2 || activity[0].Status != "UNKNOWN" || activity[1].Status != "SUCCESS" || activity[0].Key == activity[1].Key {
+		t.Fatal("missing or repeated conversion", activity)
+	}
+	for _, a := range activity {
+		if a.Kind != "trade.convert" || a.Mode != Live || a.Universe != "convert" || a.Symbol != "USDT/BTC" || a.Qty != 100 ||
+			strings.Contains(fmt.Sprint(a), q.ID) {
+			t.Fatal(a)
+		}
 	}
 }
 func TestOrderIdentityAndUncertainTerminal(t *testing.T) {

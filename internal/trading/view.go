@@ -85,7 +85,8 @@ type View struct {
 func (d *Desk) View() View {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	v := View{Mode: d.x.mode, Auto: d.auto, Borrow: d.allowBorrow, OptionShort: d.allowShortOption, Leverage: d.allowLeverage, Leverages: maps.Clone(d.s.Leverages),
+	p := d.permissions()
+	v := View{Mode: d.x.mode, Auto: p.AutoTrade, Borrow: p.Borrow, OptionShort: p.OptionShort, Leverage: p.Leverage, Leverages: maps.Clone(d.s.Leverages),
 		Risk: d.riskView(), Exposure: map[string]float64{}, Pending: []Pending{}, Recent: []model.Order{}, Assets: maps.Clone(d.s.Assets), Quotes: []Quote{}}
 	if d.x.portfolio {
 		pm := d.portfolioRisk(v.Risk)
@@ -95,8 +96,8 @@ func (d *Desk) View() View {
 	for _, item := range v.Dust {
 		v.Exposure[item.Universe] += item.Cost
 	}
-	v.P2PAgent = d.agent
-	v.P2PMerchant = d.merchant
+	v.P2PAgent = p.P2PAgent
+	v.P2PMerchant = p.P2PMerchant
 	if d.s.P2P != nil {
 		v.P2PUnknown = d.s.P2P.Unknown
 	}

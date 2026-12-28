@@ -167,10 +167,13 @@ func appendRecent[T any](fs *FileStore, kind string, rows *[]T, v T) error {
 }
 
 func (fs *FileStore) AppendOrder(o model.Order) error {
+	o.JournalActivities = nil
 	return appendRecent(fs, "orders", &fs.orders, o)
 }
 
 func (fs *FileStore) AppendSignal(s model.Signal) error {
+	s.Publication = nil
+	s.JournalMode = ""
 	return appendRecent(fs, "signals", &fs.signals, s)
 }
 
@@ -204,10 +207,14 @@ func (fs *FileStore) LoadRecentSignals(limit int) []model.Signal {
 }
 
 func (fs *FileStore) AppendTrade(tr model.TradeRecord) error {
+	tr.Publication = nil
 	return appendRecent(fs, "trades", &fs.trades, tr)
 }
 
 func (fs *FileStore) AppendAudit(ev model.AuditEvent) error {
+	ev.Publication = nil
+	ev.JournalMode = ""
+	ev.JournalActivities = nil
 	return appendRecent(fs, "audit", &fs.audits, ev)
 }
 

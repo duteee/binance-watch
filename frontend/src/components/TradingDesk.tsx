@@ -106,6 +106,7 @@ export default function TradingDesk({
       open
       title={"交易中心　/　" + modeLabels[mode]}
       widthClass="w-[1040px]"
+      scrollBody
       onClose={() => {
         if (!action.isPending) onClose();
       }}
@@ -447,7 +448,7 @@ export default function TradingDesk({
                 <p className="text-faint">
                   {mode === "paper"
                     ? "本地模拟使用公开盘口和虚拟资金，手续费按单边 0.1% 估算。"
-                    : "写操作需先在「风控中心 → 更多工具」载入控制令牌。"}{" "}
+                    : "操作前请在「设置 → 操作授权」解锁。"}{" "}
                   切换行情市场后，其他市场的持仓仍会继续核对。
                 </p>
               </div>

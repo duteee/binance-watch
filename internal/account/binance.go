@@ -18,10 +18,18 @@ import (
 	"time"
 )
 
+const (
+	restHost   = "fapi.binance.com"
+	streamHost = "fstream.binance.com"
+)
+
+func LivePrivateHosts() []string { return []string{restHost, streamHost} }
+
 // No order endpoints. Only listenKey uses a non-GET method.
 type binance struct {
 	rest, ws, key, secret string
 	client                *http.Client
+	proxy                 func(*http.Request) (*url.URL, error)
 }
 
 func newBinance(c Config) (*binance, error) {
@@ -31,17 +39,27 @@ func newBinance(c Config) (*binance, error) {
 	rest, ws := strings.TrimRight(c.APIBase, "/"), strings.TrimRight(c.WSBase, "/")
 	ws = strings.TrimSuffix(strings.TrimSuffix(ws, "/private/ws"), "/private")
 	if rest == "" && ws == "" {
-		rest = "https://fapi.binance.com"
-		ws = "wss://fstream.binance.com"
+		rest = "https://" + restHost
+		ws = "wss://" + streamHost
 	}
-	production := rest == "https://fapi.binance.com" && ws == "wss://fstream.binance.com"
+	production := rest == "https://"+restHost && ws == "wss://"+streamHost
 	sandbox := (rest == "https://testnet.binancefuture.com" || rest == "https://demo-fapi.binance.com") && ws == "wss://fstream.binancefuture.com"
 	if !production && !sandbox && !(localBase(rest, "http") && localBase(ws, "ws")) {
 		return nil, fmt.Errorf("账户 API 与用户流须为同一受支持环境")
 	}
-	return &binance{rest: rest, ws: ws + "/private/ws/", key: c.APIKey, secret: c.Secret, client: &http.Client{
-		Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	if production {
+		if err := c.Network.CheckPrivate(LivePrivateHosts()...); err != nil {
+			return nil, err
+		}
+	}
+	transport := c.Network.Transport(production)
+	return &binance{
+		rest: rest, ws: ws + "/private/ws/", key: c.APIKey, secret: c.Secret, proxy: transport.Proxy,
+		client: &http.Client{
+			Transport: transport, Timeout: 8 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
 }
 
 func localBase(raw, scheme string) bool {

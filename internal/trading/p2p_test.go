@@ -30,6 +30,8 @@ func (brokenAdAudit) AppendAudit(model.AuditEvent) error { return errors.New("au
 func TestPaperExpiryDoesNotDependOnHistory(t *testing.T) {
 	c := tradingConfig(t, Paper)
 	d := fakeDesk(t, &c, t.TempDir(), new(atomic.Int64))
+	var activity []model.Activity
+	recordDeskActivity(t, d, &activity)
 	ctx := context.Background()
 	place := P2PRequest{Mode: Paper, Action: "PLACE", RequestID: requestID(), Asset: "USDT", Fiat: "CNY", Side: "BUY", Amount: 10, Price: 7.02, ID: "sim-buy"}
 	if _, err := d.P2P(ctx, place); err != nil {
@@ -42,6 +44,25 @@ func TestPaperExpiryDoesNotDependOnHistory(t *testing.T) {
 	d.poll(ctx)
 	if d.s.P2P.active() != nil || d.s.P2P.Yuan != 1000000 || d.s.P2P.Orders[0].Status != "EXPIRED" {
 		t.Fatal("worker failed to release expired escrow")
+	}
+	d.poll(ctx)
+	if len(activity) != 2 || activity[0].Status != "UNPAID" || activity[1].Status != "EXPIRED" || activity[1].Side != "BUY" ||
+		activity[1].Symbol != "USDT/CNY" || activity[1].Mode != Paper || activity[1].Kind != "trade.p2p" || activity[1].Qty != place.Amount {
+		t.Fatal(activity)
+	}
+	// A second order may be placed in the same request that expires the first.
+	place.RequestID = requestID()
+	if _, err := d.P2P(ctx, place); err != nil {
+		t.Fatal(err)
+	}
+	d.s.P2P.active().Deadline = time.Now().UnixMilli() - 1
+	place.RequestID = requestID()
+	place.Page = 2
+	if _, err := d.P2P(ctx, place); err != nil {
+		t.Fatal(err)
+	}
+	if len(activity) != 5 || activity[3].Status != "EXPIRED" || activity[4].Status != "UNPAID" || activity[3].Key == activity[1].Key {
+		t.Fatal(activity)
 	}
 }
 
@@ -141,6 +162,8 @@ func TestC2CAuthenticatedReadAndMerchant(t *testing.T) {
 	dir := t.TempDir()
 	var px atomic.Int64
 	d := fakeDesk(t, &c, dir, &px)
+	var activity []model.Activity
+	recordDeskActivity(t, d, &activity)
 	posts := 0
 	updates := 0
 	wire := transport(func(r *http.Request) (*http.Response, error) {
@@ -232,7 +255,11 @@ func TestC2CAuthenticatedReadAndMerchant(t *testing.T) {
 	if !d.Halted() || posts != 1 {
 		t.Fatal("ambiguous ad not fenced")
 	}
+	if len(activity) != 2 || activity[0].Status != "P2P_REQUEST" || activity[1].Status != "UNKNOWN" {
+		t.Fatal("unexpected ad action or missing ambiguity", activity)
+	}
 	d = fakeDesk(t, &c, dir, &px)
+	recordDeskActivity(t, d, &activity)
 	d.x.private.Transport = wire
 	run("CREATE_AD", true)
 	req.ID = d.View().P2PUnknown
@@ -282,6 +309,14 @@ func TestC2CAuthenticatedReadAndMerchant(t *testing.T) {
 	if !d.Halted() || d.View().P2PUnknown == "" {
 		t.Fatal("lost ad intent after audit failure")
 	}
+	if len(activity) != 7 || activity[2].Status != "P2P_REVIEW" || activity[3].Status != "P2P_REQUEST" ||
+		activity[4].Status != "P2P_RESULT" || activity[4].Price != 7.15 || activity[5].Status != "P2P_REQUEST" || activity[6].Status != "P2P_RESULT" {
+		t.Fatal(activity)
+	}
+	raw, _ := json.Marshal(activity)
+	if strings.Contains(string(raw), "private") || strings.Contains(string(raw), "1234567890123456789") || strings.Contains(string(raw), "Bank") {
+		t.Fatal("sensitive merchant information in activity")
+	}
 	t.Setenv("BT_P2P_AGENT", "")
 	d = fakeDesk(t, &c, dir, &px)
 	run("SEARCH", true)
@@ -308,5 +343,35 @@ func TestAdNeedsStableMethodIdentity(t *testing.T) {
 	ad.MethodIDs = q.MethodIDs
 	if !q.matchesOffline(ad) {
 		t.Fatal("identical ad rejected")
+	}
+}
+
+func TestOfflineAdNoticeUsesAccountAdOnly(t *testing.T) {
+	c := tradingConfig(t, Live)
+	t.Setenv("BT_P2P_AGENT", "1")
+	t.Setenv("BT_P2P_MERCHANT", "1")
+	d := fakeDesk(t, &c, t.TempDir(), new(atomic.Int64))
+	var got []model.Activity
+	recordDeskActivity(t, d, &got)
+	d.x.private.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		c2cSignature(t, r)
+		switch r.URL.Path {
+		case c2cAgent + "ads/listWithPagination":
+			return reply(200, `{"code":"000000","data":[{"advNo":"567","advStatus":1,"asset":"USDT","fiatUnit":"CNY","price":"7","tradeType":"BUY","surplusAmount":"10"}]}`)
+		case c2cAgent + "ads/updateStatus":
+			return reply(200, `{"code":"000000","data":{"status":true,"failList":[]}}`)
+		}
+		t.Fatal(r.URL.Path)
+		return nil, nil
+	})
+	q := P2PRequest{Mode: Live, Action: "OFFLINE", Confirm: "live-OFFLINE", RequestID: requestID(), ID: "567",
+		Side: "SELL", Asset: "private", Fiat: "private", Price: 999, Amount: 222}
+	if _, err := d.P2P(t.Context(), q); err != nil || len(got) != 2 {
+		t.Fatal(err, got)
+	}
+	for _, a := range got {
+		if a.Symbol != "USDT/CNY" || a.Qty != 10 || a.Price != 7 || a.Side != "BUY" || a.Mode != Live || a.Universe != "p2p" {
+			t.Fatal(a)
+		}
 	}
 }

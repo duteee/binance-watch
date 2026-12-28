@@ -10,6 +10,7 @@ import type {
   ActivationConfig, EntryRule, IndicatorMeta, StrategyDef,
 } from "../lib/types";
 import { Button } from "./ui/button";
+import { Dialog, ModalSurface } from "./ui/dialog";
 import { FormulaContext } from "./ExprInput";
 import { ConditionField, EntryConditions, NamedFields } from "./StrategyConditions";
 import { StrategyPreview } from "./StrategyPreview";
@@ -36,14 +37,10 @@ class StrategyErrorBoundary extends Component<
   render() {
     if (this.state.err) {
       return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/60" onClick={this.props.onClose} />
-          <div className="relative bg-panel border border-danger/50 px-5 py-4 max-w-md">
-            <div className="text-danger font-semibold text-sm mb-1">策略库渲染出错</div>
-            <div className="text-xs text-muted break-all mb-3">{this.state.err}</div>
-            <Button size="sm" onClick={this.props.onClose}>关闭</Button>
-          </div>
-        </div>
+        <Dialog open title="策略库渲染出错" onClose={this.props.onClose}>
+          <div className="text-xs text-danger break-all mb-3">{this.state.err}</div>
+          <Button size="sm" onClick={this.props.onClose}>关闭</Button>
+        </Dialog>
       );
     }
     return this.props.children;
@@ -177,10 +174,9 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center sm:p-4">
-      {/* 遮罩仅作变暗背景，不响应点击关窗——只有 X / 底部「关闭」按钮能关（按明确要求）。 */}
-      <div className="absolute inset-0 bg-black/60" />
-      <aside role="dialog" aria-modal="true" aria-label="策略库" className="relative h-full sm:h-[92vh] max-h-full w-full max-w-[1140px] bg-panel border border-line flex shadow-2xl">
+    <ModalSurface title="策略库" className="w-[1140px] h-full overflow-hidden">
+      {/* 策略草稿只允许通过 X 或底部「关闭」退出。 */}
+      <div className="relative h-full flex">
         {/* 策略列表 */}
         <div className={cn("w-full lg:w-56 shrink-0 lg:border-r border-line lg:flex flex-col", showList ? "flex" : "hidden")}>
           <div className="px-3 h-12 border-b border-line flex items-center justify-between gap-1 shrink-0">
@@ -450,8 +446,8 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
             </FormulaContext.Provider>
           )}
         </div>
-      </aside>
-    </div>
+      </div>
+    </ModalSurface>
   );
 }
 

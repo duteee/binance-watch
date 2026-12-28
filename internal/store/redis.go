@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"binance-trader/internal/network"
 )
 
 // RedisPublisher 可选 Redis 快照发布：REDIS_ADDR 非空时启用。
@@ -18,16 +20,22 @@ import (
 // 使用最小 RESP 客户端（无第三方依赖），断线自动重连。
 type RedisPublisher struct {
 	addr string
+	dial func(context.Context, string, string) (net.Conn, error)
 	mu   sync.Mutex
 	conn net.Conn
 	r    *bufio.Reader
 }
 
-func NewRedisPublisher(addr string) *RedisPublisher {
+// Validate the selected route before any account is restored. No I/O here.
+func NewRedisPublisher(addr string, policy network.Policy) (*RedisPublisher, error) {
 	if addr == "" {
-		return nil
+		return nil, nil
 	}
-	return &RedisPublisher{addr: addr}
+	dialer, err := policy.TCPDialer(addr)
+	if err != nil {
+		return nil, err
+	}
+	return &RedisPublisher{addr: addr, dial: dialer.DialContext}, nil
 }
 
 func (p *RedisPublisher) resetLocked() {
@@ -76,8 +84,7 @@ func (p *RedisPublisher) publishLocked(ctx context.Context, payload string) erro
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if p.conn == nil {
-		var dialer net.Dialer
-		conn, err := dialer.DialContext(ctx, "tcp", p.addr)
+		conn, err := p.dial(ctx, "tcp", p.addr)
 		if err != nil {
 			return err
 		}
@@ -102,6 +109,6 @@ func (p *RedisPublisher) Publish(ctx context.Context, payload []byte) {
 	defer p.mu.Unlock()
 	if err := p.publishLocked(ctx, string(payload)); err != nil {
 		p.resetLocked()
-		slog.Debug("redis snapshot failed", "err", err)
+		slog.Debug("Redis 快照发布失败，下次发布时重新连接")
 	}
 }

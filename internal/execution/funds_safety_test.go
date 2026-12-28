@@ -52,6 +52,36 @@ func TestLegacyControlFailureRetainsLocks(t *testing.T) {
 	}
 }
 
+func TestLegacySignedProxyRequiresExplicitScope(t *testing.T) {
+	t.Setenv("BT_EXEC_MODE", "live")
+	t.Setenv("BT_UNIVERSE", "futures")
+	t.Setenv("BT_API_BASE", "")
+	t.Setenv("socks5_proxy", "127.0.0.1:1080")
+	t.Setenv("no_proxy", ".corp.example")
+	t.Setenv("BINANCE_API_KEY", "fixture")
+	t.Setenv("BINANCE_API_SECRET", "fixture")
+	for _, scope := range []string{"", "all"} {
+		t.Setenv("BT_PROXY_SCOPE", scope)
+		m, err := config.Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := m.Get()
+		c.Binance.LiveTrading = true
+		b := NewBinanceBroker(c)
+		if b.Enabled() != (scope == "all") {
+			t.Fatalf("unexpected broker state for scope %q", scope)
+		}
+		if b.Enabled() {
+			req, _ := http.NewRequest("GET", c.Binance.APIBase, nil)
+			u, err := b.client.Transport.(*http.Transport).Proxy(req)
+			if err != nil || u == nil || u.String() != "socks5://127.0.0.1:1080" {
+				t.Fatalf("legacy signed proxy: %v, %v", u, err)
+			}
+		}
+	}
+}
+
 func TestLegacySignedTargetAndAutoOptIn(t *testing.T) {
 	c := config.Default()
 	c.Execution.Mode, c.Binance.LiveTrading = "live", true

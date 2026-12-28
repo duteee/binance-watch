@@ -192,7 +192,17 @@ func (m *Manager) AcknowledgeAccount() error {
 
 func (m *Manager) ResetDrawdown() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	err := m.resetDrawdownLocked()
+	mode := m.broker.Mode()
+	m.mu.Unlock()
+	if err == nil {
+		now := time.Now()
+		m.emit("activity", model.Activity{Kind: "risk.reset", Mode: mode, Key: strconv.FormatInt(now.UnixNano(), 10), TS: now})
+	}
+	return err
+}
+
+func (m *Manager) resetDrawdownLocked() error {
 	if m.locks["drawdown"] == "" || m.locks["manual"] == "" || len(m.positions)+len(m.pending)+len(m.closing) != 0 || m.accountViewLocked().reason() != "" {
 		return errors.New("需要在人工暂停、无持仓及未决指令且核对通过后重置")
 	}

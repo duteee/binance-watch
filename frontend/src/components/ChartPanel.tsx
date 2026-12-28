@@ -653,7 +653,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   // 快捷键：1-5 切换常用周期（1m/5m/15m/1h/1d），R 回到最新（输入框中不拦截）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector("main[inert]")) return;
+      if (document.querySelector("dialog:modal")) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
       if (e.key >= "1" && e.key <= "5") {

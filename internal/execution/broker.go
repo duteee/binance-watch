@@ -105,7 +105,7 @@ func (b *DisabledBroker) FetchPositions(ctx context.Context) ([]model.ExchangePo
 }
 
 func (b *DisabledBroker) MarketOrder(ctx context.Context, symbol, side string, qty, refPrice float64) (float64, float64, error) {
-	return 0, 0, fmt.Errorf("实盘未启用：需设置 liveTrading=true 并配置 BINANCE_API_KEY/BINANCE_API_SECRET 后重启")
+	return 0, 0, fmt.Errorf("实盘未启用，请核对实盘准入及交易账户密钥")
 }
 
 // ---------- BinanceBroker（真实下单，默认禁用） ----------
@@ -119,20 +119,38 @@ type BinanceBroker struct {
 	auto    bool
 }
 
+const (
+	spotHost    = "api.binance.com"
+	futuresHost = "fapi.binance.com"
+)
+
+func LivePrivateHosts() []string { return []string{spotHost, futuresHost} }
+
 // NewBinanceBroker 启用条件：liveTrading=true 且环境变量中的密钥齐备。
 // 密钥只从环境变量读取；任一条件不满足时 enabled=false，全部签名请求直接拒绝。
 func NewBinanceBroker(cfg config.Config) *BinanceBroker {
 	key := os.Getenv(cfg.Binance.APIKeyEnv)
 	sec := os.Getenv(cfg.Binance.APISecretEnv)
-	b := &BinanceBroker{cfg: cfg, client: &http.Client{Timeout: 15 * time.Second,
+	policy := cfg.Network()
+	b := &BinanceBroker{cfg: cfg, client: &http.Client{Transport: policy.Transport(true), Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, apiKey: key, secret: sec, auto: os.Getenv("BT_AUTO_TRADE") == "1"}
+	}, apiKey: key, secret: sec, auto: cfg.Permissions == nil && config.LegacyPermissions().AutoTrade}
 	// 安全硬约束：未显式开启 liveTrading 或缺密钥时拒绝一切真实下单。
 	base := strings.TrimRight(cfg.Binance.APIBase, "/")
-	official := cfg.Market.Universe == "spot" && base == "https://api.binance.com" ||
-		cfg.Market.Universe == "futures" && base == "https://fapi.binance.com"
-	b.enabled = cfg.Binance.LiveTrading && key != "" && sec != "" && cfg.Execution.Mode == "live" && official
+	official := cfg.Market.Universe == "spot" && base == "https://"+spotHost ||
+		cfg.Market.Universe == "futures" && base == "https://"+futuresHost
+	b.enabled = cfg.Binance.LiveTrading && key != "" && sec != "" && cfg.Execution.Mode == "live" && official &&
+		(cfg.Permissions == nil || cfg.Permissions("legacy").Controlled) &&
+		policy.CheckPrivate(LivePrivateHosts()...) == nil
 	return b
+}
+
+func (b *BinanceBroker) entryAllowed(automatic bool) bool {
+	if b.cfg.Permissions == nil {
+		return !automatic || b.auto
+	}
+	p := b.cfg.Permissions("legacy")
+	return p.Controlled && (!automatic || p.AutoTrade)
 }
 
 // Mode 仅在真实启用时报 live；禁用实例（缺密钥/未开实盘）报 off，避免状态层误判已实盘。
@@ -155,7 +173,7 @@ func (b *BinanceBroker) sign(params url.Values) string {
 // 不向日志或前端传递带签名的请求 URL。
 func (b *BinanceBroker) signedDo(ctx context.Context, method, path string, params url.Values) ([]byte, error) {
 	if !b.enabled {
-		return nil, fmt.Errorf("live trading disabled: need BINANCE_API_KEY/SECRET + liveTrading=true + mode=live")
+		return nil, fmt.Errorf("实盘未启用，请核对实盘准入及交易账户密钥")
 	}
 	params.Set("timestamp", strconv.FormatInt(time.Now().UnixMilli(), 10))
 	params.Set("signature", b.sign(params))
@@ -276,6 +294,9 @@ func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model
 	if err != nil {
 		return model.Order{}, err
 	}
+	if in.Kind == "OPEN" && !b.entryAllowed(in.Signal.StrategyID != "") {
+		return model.Order{Status: "CANCELED"}, fmt.Errorf("开仓授权已关闭，未提交委托")
+	}
 	body, err := b.signedDo(ctx, http.MethodPost, path, p)
 	if err != nil {
 		if e, ok := err.(*exchangeError); ok && orderreport.DefinitiveRejection(e.status, e.code) {
@@ -288,6 +309,10 @@ func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model
 
 // PlaceTPSL 提交现货 OCO 或合约只减仓条件单，失败交由管理器冻结新仓。
 func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error {
+	return b.placeTPSL(ctx, pos, nil)
+}
+
+func (b *BinanceBroker) placeTPSL(ctx context.Context, pos model.Position, report func(string, error)) error {
 	if !b.enabled {
 		return nil
 	}
@@ -316,6 +341,9 @@ func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error
 		var result struct{ ListClientOrderID, ListOrderStatus string }
 		if err == nil && (json.Unmarshal(raw, &result) != nil || result.ListClientOrderID != p.Get("listClientOrderId") || result.ListOrderStatus != "EXECUTING") {
 			err = errUnknown
+		}
+		if report != nil {
+			report(p.Get("listClientOrderId"), err)
 		}
 		if err != nil {
 			slog.Warn("OCO placement failed (local TP/SL monitor remains active)", "symbol", pos.Symbol, "err", err)
@@ -353,6 +381,9 @@ func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error
 		var result struct{ ClientAlgoID, AlgoStatus string }
 		if err == nil && (json.Unmarshal(raw, &result) != nil || result.ClientAlgoID != p.Get("clientAlgoId") || result.AlgoStatus != "NEW") {
 			err = errUnknown
+		}
+		if report != nil {
+			report(p.Get("clientAlgoId"), err)
 		}
 		if err != nil {
 			return fmt.Errorf("%s 保护单未确认: %w", o.typ, err)

@@ -446,11 +446,14 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 	events := engine.StepWithEligibility(state, ev, idx, !exitOnly)
 	entryID := sess.entryID
 	newlyActivated := def.Activation != nil && state.ActivatedIdx == idx && state.ActivatedIdx != prevActIdx
+	observationKey := func(stage int) string {
+		return fmt.Sprintf("%d/%d/%d", def.Version, candles[idx].TS, stage)
+	}
 	var observations []model.AuditEvent
 	for a := state.Armed; a != nil; a = a.Next() {
 		if a.ArmedIdx == idx {
 			observations = append(observations, model.AuditEvent{
-				Kind: "ARMED", Symbol: sym, Side: a.Side, StrategyID: def.ID, RuleID: a.RuleID,
+				Kind: "ARMED", ObservationKey: observationKey(a.StageIdx), Symbol: sym, Side: a.Side, StrategyID: def.ID, RuleID: a.RuleID,
 				Price: candles[idx].Close, Reason: def.Name + " · " + a.Description(), Metrics: metrics,
 			})
 		}
@@ -458,7 +461,7 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 	if data != nil || state.Position != nil || state.Armed != nil {
 		warning := strings.Join(ev.Warnings(), "，")
 		if warning != "" && sess.lastEvalWarning != warning {
-			observations = append(observations, model.AuditEvent{Kind: "STRATEGY_WARNING", Symbol: sym, StrategyID: def.ID, Reason: warning, Metrics: metrics})
+			observations = append(observations, model.AuditEvent{Kind: "STRATEGY_WARNING", ObservationKey: observationKey(0), Symbol: sym, StrategyID: def.ID, Reason: warning, Metrics: metrics})
 		}
 		sess.lastEvalWarning = warning
 	} else {
@@ -469,15 +472,18 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 
 	if newlyActivated {
 		r.mgr.RecordAudit(model.AuditEvent{
-			Kind:       "ACTIVATED",
-			Symbol:     sym,
-			StrategyID: def.ID,
-			Price:      candles[idx].Close,
-			Reason:     fmt.Sprintf("策略%s触发异动激活（保持%d根%s）", def.Name, def.Activation.HoldBars, def.Timeframe),
-			Metrics:    metrics,
+			Kind:           "ACTIVATED",
+			ObservationKey: observationKey(0),
+			Universe:       sess.universe,
+			Symbol:         sym,
+			StrategyID:     def.ID,
+			Price:          candles[idx].Close,
+			Reason:         fmt.Sprintf("策略%s触发异动激活（保持%d根%s）", def.Name, def.Activation.HoldBars, def.Timeframe),
+			Metrics:        metrics,
 		})
 	}
 	for _, event := range observations {
+		event.Universe = sess.universe
 		r.mgr.RecordAudit(event)
 	}
 
@@ -491,10 +497,12 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 		switch e.Kind {
 		case "entry":
 			if halted {
+				r.suppressed(sess, def, e, "开仓已暂停或标的仅跟踪")
 				slog.Info("strategy entry suppressed while halted", "account", r.accountID, "strategy", def.ID, "symbol", sym)
 				continue
 			}
 			if inFlight {
+				r.suppressed(sess, def, e, "已有开仓请求正在处理")
 				continue
 			}
 			sig := r.buildSignal(def, sess, e, snap, hasSnap, metrics)
@@ -516,6 +524,7 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 				entryEv := events[i+1]
 				i++
 				if halted {
+					r.suppressed(sess, def, entryEv, "停开期间只执行反手的退出步骤")
 					r.dispatch(func() { r.executeExitSync(ctx, sess, def, entryID, e, metrics) })
 					continue
 				}
@@ -551,6 +560,7 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 					if r.executeExitSync(ctx, sess, def, entryID, e, m) {
 						r.executeEntry(ctx, sess, def, entryEv, sig, reqUsdt, policyMarket)
 					} else {
+						r.skipped(sig, "反手退出尚未完成")
 						sess.mu.Lock()
 						sess.inFlightEntry = false
 						// 平仓失败未完成反手：恢复反向规则冷却下标以便下次重试
@@ -576,7 +586,9 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 }
 
 func (r *liveRunner) recordSignal(sig model.Signal, def *strategyx.Strategy, now time.Time) bool {
+	sig.Publication = &model.ActivityPublication{CaptureFirst: true}
 	if r.mgr.RecordSignal(sig) != nil {
+		r.unsubmitted(sig, "信号写入失败")
 		return false
 	}
 	r.broadcast("signal", sig)
@@ -604,7 +616,7 @@ func cooldownOf(def *strategyx.Strategy, ruleID string) int {
 	return 0
 }
 
-func (r *liveRunner) buildSignal(def *strategyx.Strategy, sess *liveSession, e strategyx.Event, snap model.Snapshot, hasSnap bool, metrics map[string]float64) model.Signal {
+func entrySignal(def *strategyx.Strategy, sess *liveSession, e strategyx.Event) model.Signal {
 	ruleName := e.RuleID
 	if e.RuleID == strategyx.ActivationRuleID {
 		if e.Side == strategyx.SideShort {
@@ -623,14 +635,18 @@ func (r *liveRunner) buildSignal(def *strategyx.Strategy, sess *liveSession, e s
 	if tfSec <= 0 {
 		tfSec = 60
 	}
-	sig := model.Signal{
-		ID: r.sigSeq.Add(1), Symbol: sess.state.Symbol, Universe: sess.universe,
+	return model.Signal{
+		Symbol: sess.state.Symbol, Universe: sess.universe,
 		Type: model.SignalType(ruleName), Side: e.Side, Price: e.Price,
 		Reason:     fmt.Sprintf("策略%s@%d·%s", def.Name, def.Version, ruleName),
 		StrategyID: def.ID, StrategyName: def.Name, StrategyVersion: def.Version, SwitchRevision: def.SwitchRevision, RuleID: e.RuleID,
-		Metrics: metrics,
-		TS:      time.Unix(e.Time+tfSec, 0),
+		TS: time.Unix(e.Time+tfSec, 0),
 	}
+}
+
+func (r *liveRunner) buildSignal(def *strategyx.Strategy, sess *liveSession, e strategyx.Event, snap model.Snapshot, hasSnap bool, metrics map[string]float64) model.Signal {
+	sig := entrySignal(def, sess, e)
+	sig.ID, sig.Metrics = r.sigSeq.Add(1), metrics
 	if hasSnap {
 		sig.Change1m, sig.Change5m = snap.Change1mPct, snap.Change5mPct
 		sig.VolRatio, sig.SpreadPct = snap.VolumeRatio, snap.SpreadPct
@@ -646,6 +662,7 @@ func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *s
 	}()
 	policy, err := strategyx.FreezePolicy(def, data)
 	if err != nil {
+		r.skipped(sig, "冻结退出规则失败")
 		slog.Error("unable to freeze strategy", "account", r.accountID, "err", err)
 		return
 	}
@@ -655,12 +672,16 @@ func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *s
 	if r.stratStore != nil {
 		current, err := r.stratStore.Get(def.ID)
 		if err != nil || current == nil || !current.Enabled || current.Version != def.Version || current.SwitchRevision != sig.SwitchRevision {
+			r.skipped(sig, "策略已停用、版本变化或读取失败")
 			slog.Info("策略已停用、版本变化或读取失败，跳过开仓", "account", r.accountID, "strategy", def.ID, "symbol", sig.Symbol)
 			return
 		}
 	}
 	order, err := r.mgr.OpenFromSignalWithSize(ctx, sig, usdt)
 	if err != nil {
+		if order == nil {
+			r.skipped(sig, "开仓未确认，请核对风控和委托记录")
+		}
 		slog.Info("strategy signal not executed", "account", r.accountID, "strategy", def.ID, "symbol", sig.Symbol, "err", err)
 		r.broadcast("signalRejected", map[string]any{"symbol": sig.Symbol, "error": err.Error()})
 		return
@@ -688,17 +709,21 @@ func (r *liveRunner) executeExitSync(ctx context.Context, sess *liveSession, def
 		detail = strategyx.ExitReasonLabel(e.Reason, pos.Side)
 	}
 	reason := fmt.Sprintf("策略退出:%s·%s", def.Name, detail)
-	if _, _, err := r.mgr.ExitPosition(ctx, execution.ExitRequest{Symbol: sym, Reason: reason, EntryTS: pos.EntryTS, EntryClientID: entryID, Fraction: 1, Metrics: metrics}); err != nil {
+	trigger := r.exitActivity(pos, e, false)
+	if _, _, err := r.mgr.ExitPosition(ctx, execution.ExitRequest{Symbol: sym, Reason: reason, EntryTS: pos.EntryTS, EntryClientID: entryID, Fraction: 1, Metrics: metrics, TriggerActivity: trigger}); err != nil {
+		failed := r.exitActivity(pos, e, true)
 		r.mgr.RecordAudit(model.AuditEvent{
-			Kind:       "EXIT_FAILED",
-			Symbol:     sym,
-			Side:       pos.Side,
-			StrategyID: def.ID,
-			RuleID:     e.RuleID,
-			Price:      e.Price,
-			Reason:     reason,
-			Detail:     err.Error(),
-			Metrics:    metrics,
+			JournalActivities: exitFacts(trigger, failed),
+			Kind:              "EXIT_FAILED",
+			Universe:          pos.Universe,
+			Symbol:            sym,
+			Side:              pos.Side,
+			StrategyID:        def.ID,
+			RuleID:            e.RuleID,
+			Price:             e.Price,
+			Reason:            reason,
+			Detail:            err.Error(),
+			Metrics:           metrics,
 		})
 		slog.Warn("strategy exit failed, will retry on next bar", "account", r.accountID, "strategy", def.ID, "symbol", sym, "err", err)
 		return false
@@ -718,9 +743,10 @@ func (r *liveRunner) executeScaleOuts(ctx context.Context, sess *liveSession, de
 		if e.Detail != "" {
 			reason = fmt.Sprintf("策略分批止盈:%s·%s", def.Name, e.Detail)
 		}
+		trigger := r.exitActivity(pos, e, false)
 		order, _, err := r.mgr.ExitPosition(ctx, execution.ExitRequest{
 			Symbol: sym, Reason: reason, EntryTS: pos.EntryTS, EntryClientID: entryID,
-			Fraction: e.Fraction, ScaleOutStep: e.ScaleOutIdx + 1, Metrics: metrics,
+			Fraction: e.Fraction, ScaleOutStep: e.ScaleOutIdx + 1, Metrics: metrics, TriggerActivity: trigger,
 		})
 		// 部分成交可能同时返回错误。先以原仓位账本核对，未成交的委托不能推进退出公式。
 		current, stillHeld := r.ownedPosition(sym, def.ID, entryID)
@@ -730,6 +756,7 @@ func (r *liveRunner) executeScaleOuts(ctx context.Context, sess *liveSession, de
 		}
 		sess.mu.Unlock()
 		if err != nil || order == nil || order.FilledQty <= 0 {
+			r.exitActivity(pos, e, true)
 			slog.Warn("strategy scale-out stopped", "account", r.accountID, "strategy", def.ID, "symbol", sym, "err", err)
 			// Never advance later steps past an unresolved or failed order. The
 			// ledger fences pending orders and remembers delayed fills on lookup.

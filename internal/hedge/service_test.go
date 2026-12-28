@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"binance-trader/internal/network"
 	"binance-trader/internal/venue"
 )
 
@@ -27,10 +28,10 @@ func legacyJournal(t *testing.T, dir string, b *Book) {
 func TestExitOnlyRequiresNonemptyOriginalJournal(t *testing.T) {
 	dir := t.TempDir()
 	b, v, c := setupDrill()
-	if _, err := NewService(b.cfg, dir, "test-key", nil); err == nil {
+	if _, err := NewService(b.cfg, dir, "test-key", nil, network.Policy{}); err == nil {
 		t.Fatal("paper wallet was allowed")
 	}
-	if _, err := NewService(b.cfg, dir, "test-key", v); err == nil {
+	if _, err := NewService(b.cfg, dir, "test-key", v, network.Policy{}); err == nil {
 		t.Fatal("missing ledger accepted")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "state.json")); !os.IsNotExist(err) {
@@ -38,7 +39,7 @@ func TestExitOnlyRequiresNonemptyOriginalJournal(t *testing.T) {
 	}
 	delete(b.Positions, c.Symbol)
 	legacyJournal(t, dir, b)
-	if _, err := NewService(b.cfg, dir, "test-key", v); err == nil {
+	if _, err := NewService(b.cfg, dir, "test-key", v, network.Policy{}); err == nil {
 		t.Fatal("empty ledger accepted")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "events.jsonl")); !os.IsNotExist(err) {
@@ -59,15 +60,15 @@ func TestRestartQueriesEntryWithoutResubmission(t *testing.T) {
 	old.Candidates = json.RawMessage(`[{"symbol":"TESTUSDT","strategy":"E"}]`)
 	old.Screen = json.RawMessage(`{"symbols":["TESTUSDT"]}`)
 	legacyJournal(t, dir, old)
-	if _, err := NewService(old.cfg, dir, "other-key", v); err == nil {
+	if _, err := NewService(old.cfg, dir, "other-key", v, network.Policy{}); err == nil {
 		t.Fatal("account binding ignored")
 	}
-	s, err := NewService(old.cfg, dir, "test-key", v)
+	s, err := NewService(old.cfg, dir, "test-key", v, network.Policy{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.j.lock.Close()
-	if _, err := NewService(old.cfg, dir, "test-key", v); err == nil {
+	if _, err := NewService(old.cfg, dir, "test-key", v, network.Policy{}); err == nil {
 		t.Fatal("second writer allowed")
 	}
 	s.book.now = old.now

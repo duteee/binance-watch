@@ -58,36 +58,46 @@ func (m *Manager) reserveLocked(in *model.OrderIntent, cfg config.Config) error 
 	return nil
 }
 
-func (m *Manager) submitReserved(ctx context.Context, in model.OrderIntent, metrics map[string]float64) (*model.Order, float64, error) {
+func (m *Manager) submitReserved(ctx context.Context, in model.OrderIntent, metrics map[string]float64, prior ...model.Activity) (*model.Order, float64, error) {
 	var o model.Order
 	var err error
-	if b, ok := m.broker.(*BinanceBroker); ok {
-		if in.Kind == "OPEN" && in.Signal.StrategyID != "" {
-			if gate, ok := m.st.(entryStore); ok {
-				err = gate.CheckPortfolio(checkEntry(in.Signal))
-			}
-			m.mu.Lock()
-			paused := len(m.locks) != 0 || m.draining > 0 || m.accountViewLocked().reason() != ""
-			m.mu.Unlock()
-			if err == nil && (paused || !b.auto) {
-				err = errors.New("账户已停开，取消未发送的策略委托")
-			}
-			if err != nil {
-				return m.settle(ctx, in, o, err, metrics)
-			}
+	if b, ok := m.broker.(*BinanceBroker); ok && in.Kind == "OPEN" && in.Signal.StrategyID != "" {
+		if gate, ok := m.st.(entryStore); ok {
+			err = gate.CheckPortfolio(checkEntry(in.Signal))
 		}
+		m.mu.Lock()
+		paused := len(m.locks) != 0 || m.draining > 0 || m.accountViewLocked().reason() != ""
+		m.mu.Unlock()
+		if err == nil && (paused || !b.entryAllowed(true)) {
+			err = errors.New("账户已停开，取消未发送的策略委托")
+		}
+		if err != nil {
+			o.Status = "CANCELED"
+			return m.settle(ctx, in, o, err, metrics)
+		}
+	}
+	owner := in.Signal
+	if in.Kind != "OPEN" {
+		m.mu.Lock()
+		owner = m.orderOwnerLocked(in)
+		m.mu.Unlock()
+	}
+	submitting := intentActivity(in, owner, model.Order{Status: "SUBMITTING"})
+	submitting.Original = new(model.ActivityPublication)
+	m.emit("activity", submitting)
+	if b, ok := m.broker.(*BinanceBroker); ok {
 		o, err = b.Submit(ctx, in)
 	} else if b, ok := m.broker.(SmartBroker); ok {
 		o.FilledPx, o.FilledQty, err = b.SmartOrder(ctx, in.Symbol, in.Side, in.Qty, in.RefPrice, in.TickSize)
 	} else {
 		o.FilledPx, o.FilledQty, err = m.broker.MarketOrder(ctx, in.Symbol, in.Side, in.Qty, in.RefPrice)
 	}
-	return m.settle(ctx, in, o, err, metrics)
+	return m.settle(ctx, in, o, err, metrics, append(prior, submitting)...)
 }
 
 // settle is shared by synchronous reports and subsequent lookup by client ID.
 // Nonterminal reports retain their reservation. No provisional shadow fills.
-func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Order, err error, metrics map[string]float64) (*model.Order, float64, error) {
+func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Order, err error, metrics map[string]float64, prior ...model.Activity) (*model.Order, float64, error) {
 	sym, sig := in.Symbol, in.Signal
 	opening := in.Kind == "OPEN"
 	cfg := m.cfg()
@@ -107,6 +117,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	}
 	m.rollDayLocked()
 	pos := m.positions[sym]
+	owner := m.orderOwnerLocked(in)
 	m.revision++
 	if err == nil && (!positive(o.FilledPx) || !positive(o.FilledQty) || o.FilledQty > in.Qty || opening != (pos == nil)) {
 		err = errUnknown
@@ -122,12 +133,18 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	}
 	if err != nil {
 		kind := "ENTRY_REJECTED"
+		status := "REJECTED"
 		if !opening {
 			kind = "EXIT_FAILED"
 		}
 		if errors.Is(err, errUnknown) {
 			kind = "ORDER_UNKNOWN"
+			status = "UNKNOWN"
 		} else {
+			switch o.Status {
+			case "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH":
+				status = o.Status
+			}
 			delete(m.pending, sym)
 			if !opening && pos != nil && pos.StrategyID == "" && (pos.SLPrice > 0 || pos.TPPrice > 0) {
 				pos.Protection = "unconfirmed"
@@ -136,7 +153,11 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 			m.persistStateLocked()
 		}
 		m.mu.Unlock()
-		m.RecordAudit(model.AuditEvent{Kind: kind, Symbol: sym, Side: in.Side, StrategyID: sig.StrategyID, RuleID: sig.RuleID, Price: in.RefPrice, Qty: in.Qty, Reason: in.Reason, Detail: in.ClientID + " " + err.Error()})
+		// A failed execution has an audit row but no order journal row.
+		failure := intentActivity(in, owner, model.Order{Status: status})
+		failure.Original = new(model.ActivityPublication)
+		m.emit("activity", failure)
+		m.recordAudit(model.AuditEvent{Kind: kind, Symbol: sym, Side: in.Side, StrategyID: sig.StrategyID, RuleID: sig.RuleID, Price: in.RefPrice, Qty: in.Qty, Reason: in.Reason, Detail: in.ClientID + " " + err.Error()}, append(prior, failure))
 		return nil, 0, err
 	}
 	delete(m.pending, sym)
@@ -149,6 +170,9 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 		m.locks["review"] = "已按交易所成交补记退出，待重新核对"
 	}
 	px, q := o.FilledPx, o.FilledQty
+	// The legacy journal normalizes terminal partials. Keep the original
+	// exchange status for the activity so an expired remainder stays visible.
+	terminal := o.Status
 	o.Status = "FILLED"
 	partial := q < in.Qty
 	if partial {
@@ -210,6 +234,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 			}
 		}
 		trade = m.buildTrade(before, q, px, realized, in.Reason, metrics, o.TS)
+		trade.Universe = in.Universe
 	}
 	protect := pos != nil && pos.StrategyID == "" && (pos.TPPrice > 0 || pos.SLPrice > 0)
 	var snapshot model.Position
@@ -220,10 +245,18 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	}
 	m.applyLimitsLocked(cfg)
 	_, atomicReport := m.st.(store.StateReportStore)
-	saveErr := m.persistReportLocked(&o, trade, nil)
+	report := o
+	if terminal != "" {
+		report.Status = terminal
+	}
+	notices := OrderActivities(intentActivity(in, owner, report), 0)
+	journal := JournalOrder(o, prior, notices)
+	saveErr := m.persistReportLocked(&journal, trade, nil)
 	m.mu.Unlock()
+	var protection []model.Activity
 	if protect {
-		protectionErr := m.broker.PlaceTPSL(ctx, snapshot)
+		var protectionErr error
+		protection, protectionErr = m.placeProtection(ctx, snapshot)
 		m.mu.Lock()
 		if protectionErr != nil {
 			m.locks["protection:"+sym] = "保护单未确认，请核对"
@@ -241,7 +274,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 		}
 	}
 	if !atomicReport && m.st != nil {
-		if writeErr := m.st.AppendOrder(o); writeErr != nil {
+		if writeErr := m.st.AppendOrder(journal); writeErr != nil {
 			m.storageFailure("订单记录", writeErr)
 		}
 		if as, ok := m.st.(store.AuditStore); ok && trade != nil {
@@ -250,17 +283,26 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 			}
 		}
 	}
+	for _, notice := range notices {
+		m.emit("activity", notice)
+	}
+	for i := range protection {
+		protection[i].Original = new(model.ActivityPublication)
+		m.emit("activity", protection[i])
+	}
 	m.emit("order", o)
 	m.emit("position", m.Positions())
+	// Protection receipts arrive after the original fill transaction.
+	// Preserve them with the existing entry or close audit.
 	if opening {
-		m.RecordAudit(model.AuditEvent{Kind: "ENTRY_FILLED", Symbol: sym, Side: sig.Side, StrategyID: sig.StrategyID, RuleID: sig.RuleID, Price: px, Qty: q, Reason: sig.Reason, Detail: fmt.Sprintf("%s %s %s @ %g × %g", in.ClientID, in.OrderType, o.Status, px, q), Metrics: cloneMetrics(sig.Metrics)})
+		m.recordAudit(model.AuditEvent{Kind: "ENTRY_FILLED", Symbol: sym, Side: sig.Side, StrategyID: sig.StrategyID, RuleID: sig.RuleID, Price: px, Qty: q, Reason: sig.Reason, Detail: fmt.Sprintf("%s %s %s @ %g × %g", in.ClientID, in.OrderType, o.Status, px, q), Metrics: cloneMetrics(sig.Metrics)}, protection)
 	} else {
 		kind := "SCALE_OUT"
 		if pos == nil {
 			kind = "EXIT_FILLED"
 			m.emit("positionClosed", sym)
 		}
-		m.publishTrade(*trade, kind)
+		m.publishTrade(*trade, kind, protection)
 	}
 	if m.nt != nil {
 		m.nt.SendAsync("委托成交", fmt.Sprintf("%s %s %s %g @ %g", sym, in.Side, o.Status, q, px))

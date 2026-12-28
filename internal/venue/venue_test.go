@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"binance-trader/internal/network"
 )
 
 const (
@@ -137,11 +139,32 @@ func inspect(t *testing.T, b *binance) Snapshot {
 	return s
 }
 
+func TestPairVenuePrivateProxy(t *testing.T) {
+	t.Setenv("BT_PROXY_SCOPE", "all")
+	t.Setenv("no_proxy", ".corp.example")
+	env := network.ReadEnvironment()
+	const address = "socks5://127.0.0.1:1080"
+	v, err := NewBinance(fakeKey, fakeSecret, env.Resolve(address, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range []string{marginHost, futuresHost} {
+		req, _ := http.NewRequest("GET", origin, nil)
+		u, err := v.(*binance).client.Transport.(*http.Transport).Proxy(req)
+		if err != nil || u == nil || u.String() != address {
+			t.Fatalf("pair proxy for %s: %v, %v", origin, u, err)
+		}
+	}
+	if _, err := NewBinance(fakeKey, fakeSecret, env.Resolve(address, []string{".binance.com"})); err == nil {
+		t.Fatal("accepted direct connection for pair exit")
+	}
+}
+
 func TestInspectAndBorrowInAccountUnits(t *testing.T) {
-	if _, err := NewBinance("", fakeSecret); err == nil {
+	if _, err := NewBinance("", fakeSecret, network.Policy{}); err == nil {
 		t.Fatal("empty key accepted")
 	}
-	if _, err := NewBinance(fakeKey, fakeSecret); err != nil {
+	if _, err := NewBinance(fakeKey, fakeSecret, network.Policy{}); err != nil {
 		t.Fatal(err)
 	}
 	var writes atomic.Int32

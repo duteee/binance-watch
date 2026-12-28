@@ -6,14 +6,20 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	"binance-trader/internal/network"
 )
 
 // Config 是全系统唯一的配置投影：文件 config.json 为基线，环境变量可覆盖。
-// API 密钥只从环境变量读取，严禁进入前端。
+// 交易凭据、渠道令牌与控制口令均不属于公开配置。
 type Config struct {
-	Server struct {
+	// Runtime permissions are supplied by the server, never by a configuration patch.
+	Permissions func(accountID string) Permissions `json:"-"`
+	AccountID   string                             `json:"-"`
+	Server      struct {
 		Addr string `json:"addr"`
 	} `json:"server"`
 	Market       MarketConfig    `json:"market"`
@@ -25,6 +31,37 @@ type Config struct {
 	Scanner      ScannerConfig   `json:"scanner"`
 	FeedMode     string          `json:"feedModeEffective,omitempty"`
 	UniverseType string          `json:"universeType,omitempty"`
+}
+
+type Permissions struct {
+	Controlled  bool `json:"-"`
+	AutoTrade   bool `json:"autoTrade"`
+	Borrow      bool `json:"borrow"`
+	OptionShort bool `json:"optionShort"`
+	Leverage    bool `json:"leverage"`
+	P2PAgent    bool `json:"p2pAgent"`
+	P2PMerchant bool `json:"p2pMerchant"`
+}
+
+// Legacy access settings are defaults for deployments predating the settings UI.
+// The server captures them once, before it restores the first account.
+func LegacyControlToken() string { return strings.TrimSpace(os.Getenv("BT_CONTROL_TOKEN")) }
+
+func LegacyPermissions() Permissions {
+	on := func(name string) bool { return os.Getenv(name) == "1" }
+	return Permissions{
+		Controlled: LegacyControlToken() != "",
+		AutoTrade:  on("BT_AUTO_TRADE"), Borrow: on("BT_ALLOW_BORROW"),
+		OptionShort: on("BT_ALLOW_OPTION_SHORT"), Leverage: on("BT_ALLOW_LEVERAGE"),
+		P2PAgent: on("BT_P2P_AGENT"), P2PMerchant: on("BT_P2P_AGENT") && on("BT_P2P_MERCHANT"),
+	}
+}
+
+func (c Config) AccountPermissions(id string) Permissions {
+	if c.Permissions != nil {
+		return c.Permissions(id)
+	}
+	return LegacyPermissions()
 }
 
 // ScannerConfig 扫描器指标窗口与雷达高亮阈值：
@@ -111,20 +148,19 @@ func (c Config) VolatilityWindow() time.Duration {
 }
 
 type MarketConfig struct {
-	Feed               string `json:"feed"`
-	ProxyURL           string `json:"proxyUrl"`
-	proxyEnv           string // 环境变量仅供当前进程使用，不能随配置热更新写回文件。
-	proxySource        string
-	noProxy            string
-	Universe           string   `json:"universe"`
-	MaxQuoteVolume24h  float64  `json:"maxQuoteVolume24h"`
-	MinQuoteVolume24h  float64  `json:"minQuoteVolume24h"`
-	MaxSymbols         int      `json:"maxSymbols"`
-	ExcludeStable      bool     `json:"excludeStable"`
-	ExcludeSymbols     []string `json:"excludeSymbols"` // 黑名单：币种代码或完整交易对，优先级最高
-	IncludeSymbols     []string `json:"includeSymbols"` // 白名单：非空时只监控名单内币种（绕过成交额粗筛与截断）
-	RefreshIntervalSec int      `json:"refreshIntervalSec"`
-	WsCompression      bool     `json:"wsCompression"` // WS 协议层 permessage-deflate 压缩协商（默认开，省流量；服务端不接受时自动回退明文）
+	Feed               string              `json:"feed"`
+	ProxyURL           string              `json:"proxyUrl"`
+	NoProxy            []string            `json:"noProxy,omitempty"`
+	proxyEnv           network.Environment // 启动时采集，保存配置时不写回环境变量。
+	Universe           string              `json:"universe"`
+	MaxQuoteVolume24h  float64             `json:"maxQuoteVolume24h"`
+	MinQuoteVolume24h  float64             `json:"minQuoteVolume24h"`
+	MaxSymbols         int                 `json:"maxSymbols"`
+	ExcludeStable      bool                `json:"excludeStable"`
+	ExcludeSymbols     []string            `json:"excludeSymbols"` // 黑名单：币种代码或完整交易对，优先级最高
+	IncludeSymbols     []string            `json:"includeSymbols"` // 白名单：非空时只监控名单内币种（绕过成交额粗筛与截断）
+	RefreshIntervalSec int                 `json:"refreshIntervalSec"`
+	WsCompression      bool                `json:"wsCompression"` // WS 协议层 permessage-deflate 压缩协商（默认开，省流量；服务端不接受时自动回退明文）
 }
 
 type StrategyConfig struct {
@@ -174,6 +210,7 @@ type NotifyConfig struct {
 
 // Manager 持有可热更新的配置，前端修改后无需重启。
 type Manager struct {
+	authorize               func(*Config)
 	mu                      sync.RWMutex
 	cfg                     Config
 	file                    Config // 不含环境变量和运行时派生字段
@@ -251,7 +288,7 @@ func Load(path string) (*Manager, error) {
 }
 
 func applyEnv(c *Config) {
-	c.Market.loadProxyEnv()
+	c.Market.proxyEnv = network.ReadEnvironment()
 	if v := os.Getenv("BT_ADDR"); v != "" {
 		c.Server.Addr = v
 	}
@@ -280,10 +317,22 @@ func (m *Manager) setRuntimeEndpoints(c *Config) {
 func (m *Manager) Get() Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.cfg.clone()
+	c := m.cfg.clone()
+	if m.authorize != nil {
+		m.authorize(&c)
+	}
+	return c
+}
+
+// BindPermissions installs a runtime-only authorization source at startup.
+func (m *Manager) BindPermissions(apply func(*Config)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.authorize = apply
 }
 
 func (c Config) clone() Config {
+	c.Market.NoProxy = slices.Clone(c.Market.NoProxy)
 	c.Market.ExcludeSymbols = slices.Clone(c.Market.ExcludeSymbols)
 	c.Market.IncludeSymbols = slices.Clone(c.Market.IncludeSymbols)
 	c.Scanner.ChangeWindowsSec = slices.Clone(c.Scanner.ChangeWindowsSec)
@@ -402,7 +451,7 @@ func (c Config) Validate() error {
 	if c.Binance.PortfolioMargin && (c.Execution.Mode == "demo" || c.Execution.Mode == "live" && !c.Binance.MultiMarket) {
 		return fmt.Errorf("组合保证金仅适用于本地模拟或多市场实盘")
 	}
-	if _, err := c.MarketProxy(); err != nil {
+	if err := c.Network().Validate(c.Binance.LiveTrading); err != nil {
 		return err
 	}
 	if c.Risk.CapitalUSDT <= 0 {

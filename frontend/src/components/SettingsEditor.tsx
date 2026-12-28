@@ -4,6 +4,7 @@ import { useStore } from "../lib/store";
 import { modeLabels } from "../lib/trading";
 import { Dialog } from "./ui/dialog";
 import { Button } from "./ui/button";
+import { Label } from "./ui/input";
 import { Switch } from "./ui/switch";
 import type { ControlCenter } from "./useControlCenter";
 
@@ -57,7 +58,7 @@ export default function SettingsEditor({ center: c, page, liveCount }: {
     {groups[page].map(([name, description, from], index, rows) => {
       const end = rows[index + 1]?.[2];
       return <section className="cc-box" key={name}>
-        <div className="cc-box-title"><div><h3>{name}</h3><p>{description}</p></div></div>
+        <div className="cc-box-title"><div><h3 className="cc-section">{name}</h3><p>{description}</p></div></div>
         <div className="cc-fields">
           {selected.slice(from ? selected.findIndex(f => f.key === from) : 0, end ? selected.findIndex(f => f.key === end) : undefined).map(f => {
             const value = draft?.inputs[f.key] ?? initialValue(base, f);
@@ -66,7 +67,7 @@ export default function SettingsEditor({ center: c, page, liveCount }: {
             const id = "setting-" + f.key;
             const label = f.label + (f.unit ? " (" + f.unit + ")" : "");
             return <div key={f.key} className={"cc-row " + (f.kind === "symbols" || f.kind === "windows" ? "cc-wide" : "")}>
-              <div><label htmlFor={id}>{f.label}</label><p id={id + "-hint"}>{f.key === "trailingStopPct" && !status.multiMarket
+              <div><Label className="mb-0" htmlFor={id}>{f.label}</Label><p id={id + "-hint"}>{f.key === "trailingStopPct" && !status.multiMarket
                 ? "单市场需峰值浮盈先达到阈值后才启用移动止损。" : f.key === "maxSlippageBps" && config.execution.orderType !== "LIMIT_IOC"
                 ? "不限制市价单。多市场自动期权委托仍使用该值，填 0 时默认 50 bps。" : f.hint}</p>
                 {error && <p className="cc-negative">{error}</p>}
@@ -93,7 +94,7 @@ export default function SettingsEditor({ center: c, page, liveCount }: {
         <div className="w-full" key={field.key}>{field.label}　原值 {display(before)}　当前值 {display(initialValue(c.latest!, field))}　草稿 {display(after)}</div>)}
     </div>}
     {c.saveError && <p role="alert" className="cc-alert">{c.saveError.message}
-      {c.needsToken && <button onClick={() => c.open("tools")}>载入控制令牌</button>}</p>}
+      {c.needsToken && <button onClick={() => c.open("access")}>前往操作授权</button>}</p>}
     {errors.length > 0 && <div className="cc-alert" role="alert">保存前需修正
       {errors.map(f => <button key={f.key} onClick={() => c.open(f.page, f.key)}>{f.label}</button>)}</div>}
     <div className="cc-bottom">

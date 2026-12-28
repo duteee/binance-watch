@@ -18,6 +18,7 @@ export type AccountProfile = {
   openPositions: number;
   pendingOrders: number;
   activeStrategies: number;
+  autoTrade?: boolean;
   reason?: string;
 };
 
@@ -51,8 +52,8 @@ export function accountName(value: string) {
 
 export function modeRestriction(mode: AccountMode, list: AccountList) {
   if (mode === "paper") return "";
-  if (!list.controlled) return "请在后端配置 BT_CONTROL_TOKEN 并重启服务。";
-  if (mode === "live" && !list.liveAllowed) return "服务端尚未授权实盘。";
+  if (!list.controlled) return "请在「设置 → 操作授权」设置控制口令。";
+  if (mode === "live" && !list.liveAllowed) return "请在「设置 → 操作授权」开启实盘准入。";
   return "";
 }
 
@@ -112,7 +113,7 @@ async function create(draft: AccountDraft) {
     return { ok: reply.ok };
   } catch (err) {
     if (!(err instanceof Error) || err.message.includes(apiKey) || err.message.includes(apiSecret)) {
-      throw new Error("账户创建失败，请核对凭据与服务端设置。");
+      throw new Error("账户创建失败，请核对密钥及「设置 → 操作授权」中的权限。");
     }
     throw err;
   }

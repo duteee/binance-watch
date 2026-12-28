@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +43,19 @@ var production = map[string]route{
 var demoHosts = map[string]string{
 	"spot": "demo-api.binance.com", "futures": "demo-fapi.binance.com",
 	"coinm": "demo-dapi.binance.com", "options": "testnet.binancefuture.com",
+}
+
+// Include every signed route available to a restored/background account.
+func LivePrivateHosts(portfolio bool) []string {
+	x := exchange{portfolio: portfolio}
+	hosts := make(map[string]struct{})
+	for market, r := range production {
+		if x.usesPM(market) {
+			r.host = portfolioHost
+		}
+		hosts[r.host] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(hosts))
 }
 
 type exchange struct {
@@ -94,17 +109,21 @@ func exchangeWithKeys(c config.Config, key, secret string) (*exchange, error) {
 	if mode != Live && c.Binance.LiveTrading {
 		return nil, errors.New("模拟环境要求 liveTrading=false")
 	}
-	if mode != Paper && (x.key == "" || x.secret == "" || strings.TrimSpace(os.Getenv("BT_CONTROL_TOKEN")) == "") {
-		return nil, errors.New("请在服务端配置对应环境的 API Key、Secret 和 BT_CONTROL_TOKEN")
+	if mode != Paper && (x.key == "" || x.secret == "" || !signedPermissions(c).Controlled) {
+		return nil, errors.New("请先设置控制口令，并在账户管理中添加对应环境的交易密钥")
 	}
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	direct := http.DefaultTransport.(*http.Transport).Clone()
-	direct.Proxy = nil
-	x.private = &http.Client{Transport: direct, Timeout: 8 * time.Second, CheckRedirect: noRedirect}
-	x.public = &http.Client{Transport: direct, Timeout: 8 * time.Second, CheckRedirect: noRedirect}
-	if t := c.PublicTransport(); t != nil {
-		x.public.Transport = t
+	policy := c.Network()
+	if err := policy.Validate(mode == Live); err != nil {
+		return nil, err
 	}
+	if mode == Live {
+		if err := policy.CheckPrivate(LivePrivateHosts(x.portfolio)...); err != nil {
+			return nil, err
+		}
+	}
+	x.private = &http.Client{Transport: policy.Transport(mode == Live), Timeout: 8 * time.Second, CheckRedirect: noRedirect}
+	x.public = &http.Client{Transport: policy.Transport(false), Timeout: 8 * time.Second, CheckRedirect: noRedirect}
 	return x, nil
 }
 func (x *exchange) route(u string) (route, error) {
@@ -165,7 +184,7 @@ func (x *exchange) request(ctx context.Context, u, method, path string, p url.Va
 			if x.mode != Live || !strings.HasPrefix(path, "/papi/v1/") {
 				return errors.New("组合保证金通道路由不匹配")
 			}
-			r.host = "papi.binance.com"
+			r.host = portfolioHost
 		} else if strings.HasPrefix(path, "/papi/") {
 			return errors.New("组合保证金未启用")
 		}

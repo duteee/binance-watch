@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"binance-trader/internal/control"
+	"github.com/labstack/echo/v4"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,8 +27,14 @@ func TestOpenAPIRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv, _, _ := newTestServer(t)
+	// The server registers these routes even when the notification store is unavailable.
+	srv.SetNotifications(nil)
+	srv.SetControl(new(control.Store), false)
 	param := regexp.MustCompile(`:([a-zA-Z0-9_]+)`)
 	for _, route := range srv.Echo().Routes() {
+		if route.Method == echo.RouteNotFound {
+			continue
+		} // Echo group fallback, not an HTTP operation
 		path := param.ReplaceAllString(route.Path, "{$1}")
 		method := strings.ToLower(route.Method)
 		if len(spec.Paths[path][method].Responses) == 0 {

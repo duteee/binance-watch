@@ -50,7 +50,7 @@ async function request<T>(path: string, init?: RequestInit) {
   if (controlToken) headers.set("Authorization", "Bearer " + controlToken);
   const revision = session.status?.accountRevision;
   if (init?.method && !["GET", "HEAD"].includes(init.method.toUpperCase())) {
-    if (!revision && session.initialRevision) throw new Error("请等待当前账户加载完成后重新确认");
+    if (!revision && session.initialRevision && path !== "/api/control/unlock") throw new Error("请等待当前账户加载完成后重新确认");
     if (revision) headers.set("X-Account-Revision", revision);
   }
   const r = await fetch(path, { cache: "no-store", redirect: "error", ...init, headers });
@@ -83,7 +83,7 @@ async function request<T>(path: string, init?: RequestInit) {
       throw new Error("全平响应账户版本不匹配，请刷新核对原账户");
     }
     // 账户管理请求涉及私密凭据，错误响应不得进入终端日志。
-    if (!path.startsWith("/api/accounts")) logHttpFailure(path, r.status, msg);
+    if (!/^\/api\/(accounts|notifications|control)(\/|$)/.test(path)) logHttpFailure(path, r.status, msg);
     throw new APIError(r.status, msg, closeResult);
   }
   const data = (await r.json()) as T;

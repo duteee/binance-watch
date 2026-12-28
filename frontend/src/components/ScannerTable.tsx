@@ -129,7 +129,7 @@ export default function ScannerTable({ embedded = false }: { embedded?: boolean 
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
-      if (e.key === "/" && !typing && !searchRef.current?.closest("[inert]")) {
+      if (e.key === "/" && !typing && !document.querySelector("dialog:modal")) {
         e.preventDefault();
         searchRef.current?.focus();
       }

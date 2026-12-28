@@ -40,7 +40,43 @@ func (d *Desk) publishOrder(o model.Order) {
 	if d.portfolioStore == nil && d.st != nil && d.st.AppendOrder(o) != nil {
 		d.failLog()
 	}
+	o.JournalActivities = nil
 	d.emit("order", o)
+}
+
+// A manual close may target a strategy holding. Read its frozen attribution
+// before applying a fill, while the exact entry is still present.
+func (d *Desk) orderOwnerLocked(o intent) model.Signal {
+	if o.Ticket.Action == "CLOSE" {
+		p := d.s.Open[o.Ticket.key()].Position
+		if p.EntryClientID == o.Ticket.EntryID {
+			return model.Signal{StrategyID: p.StrategyID, StrategyName: p.StrategyName, RuleID: p.RuleID}
+		}
+	}
+	return o.Signal
+}
+
+func (d *Desk) emitReservation(o *intent) {
+	owner := o.Signal
+	if o.Ticket.Action == "CLOSE" {
+		d.mu.Lock()
+		owner = d.orderOwnerLocked(*o)
+		d.mu.Unlock()
+	}
+	a := o.orderActivity(owner)
+	a.Original = new(model.ActivityPublication)
+	o.priorActivities = append(o.priorActivities, a)
+	d.emit("activity", a)
+}
+
+func (o intent) orderActivity(owner model.Signal) model.Activity {
+	if o.Order.Price == 0 {
+		o.Order.Price = o.Reference
+		if !o.Triggered && o.Ticket.Trigger > 0 {
+			o.Order.Price = o.Ticket.Trigger
+		}
+	}
+	return execution.OrderActivity(o.Order, o.Ticket.Action, owner)
 }
 
 func (d *Desk) uncertainLocked(prev intent) (*model.Order, error) {
@@ -48,14 +84,25 @@ func (d *Desk) uncertainLocked(prev intent) (*model.Order, error) {
 		d.mu.Unlock()
 		return &prev.Order, unknown
 	}
+	changed := prev.Order.Status != "UNKNOWN"
+	owner := d.orderOwnerLocked(prev)
 	prev.Order.Status = "UNKNOWN"
 	prev.Order.Err = unknown.Error()
 	prev.Order.UpdateTS = time.Now()
+	var notices []model.Activity
+	if changed {
+		notices = []model.Activity{prev.orderActivity(owner)}
+	}
+	journal := execution.JournalOrder(prev.Order, prev.priorActivities, notices)
+	prev.priorActivities = nil
 	d.s.Pending[prev.Order.ClientID] = prev
-	err := d.commit(&prev.Order, nil)
+	err := d.commit(&journal, nil)
 	d.mu.Unlock()
 	if err == nil || d.portfolioStore == nil {
-		d.publishOrder(prev.Order)
+		d.publishOrder(journal)
+	}
+	for _, a := range notices {
+		d.emit("activity", a)
 	}
 	return &prev.Order, errors.Join(unknown, err)
 }
@@ -71,13 +118,18 @@ func (d *Desk) closeTrade(h holding, qty, exit, fx, fees float64, at time.Time, 
 	notional := h.entryValue() * qty / p.Qty
 	gross := h.Info.pnl(qty, p.EntryPrice, exit, fx, p.Side == "SHORT")
 	return model.TradeRecord{ID: d.next(), Universe: p.Universe, Mode: d.x.mode, Symbol: p.Symbol, Side: p.Side, StrategyID: p.StrategyID, StrategyName: p.StrategyName, StrategyVersion: p.StrategyVersion, RuleID: p.RuleID,
-		Qty: qty, EntryPrice: p.EntryPrice, EntryNotionalUSDT: notional, ExitPrice: exit, EntryTS: p.EntryTS, ExitTS: at, HoldSec: int64(at.Sub(p.EntryTS).Seconds()),
+		Publication: &model.ActivityPublication{CaptureFirst: true},
+		Qty:         qty, EntryPrice: p.EntryPrice, EntryNotionalUSDT: notional, ExitPrice: exit, EntryTS: p.EntryTS, ExitTS: at, HoldSec: int64(at.Sub(p.EntryTS).Seconds()),
 		GrossPnL: gross, Fees: fees, NetPnL: gross - fees, PnLPct: 100 * (gross - fees) / notional, EntryReason: p.EntryReason, ExitReason: reason, EntryMetrics: p.EntryMetrics, ExitMetrics: metrics}
 }
 
 // Apply only the increment of a cumulative report. An exchange may return
 // the same partial fill on every poll and a final cancellation much later.
 func (d *Desk) apply(o intent, status string, qty, avg float64, msg string) (*model.Order, error) {
+	return d.applyReport(o, status, qty, avg, msg, nil)
+}
+
+func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string, reconciled *model.Activity) (*model.Order, error) {
 	d.mu.Lock()
 	id, t := o.Order.ClientID, o.Ticket
 	prev, ok := d.s.Pending[id]
@@ -85,10 +137,19 @@ func (d *Desk) apply(o intent, status string, qty, avg float64, msg string) (*mo
 		d.mu.Unlock()
 		return nil, unknown
 	}
+	// Only the first report may carry pre-report facts. A local stop can
+	// expire or be cancelled without ever reaching a submission attempt.
+	if prev.Order.Status == "SUBMITTING" && len(o.priorActivities) != 0 {
+		prev.priorActivities = o.priorActivities
+	}
+	if status != "WAITING" {
+		o.priorActivities = nil
+	}
 	if qty < prev.Order.FilledQty || qty > prev.Order.Qty || math.IsNaN(qty) || qty > 0 && !valid(avg) || qty == prev.Order.FilledQty && qty > 0 && !samePrice(avg, prev.Order.FilledPx) {
 		return d.uncertainLocked(prev)
 	}
 	delta := qty - prev.Order.FilledQty
+	owner := d.orderOwnerLocked(prev)
 	paperEntry := d.x.mode == Paper && prev.strategyEntry() && delta > 0
 	if paperEntry && d.entryPausedLocked() {
 		status, qty, avg, delta, msg = "CANCELED", prev.Order.FilledQty, prev.Order.FilledPx, 0, errEntryPaused.Error()
@@ -233,10 +294,28 @@ func (d *Desk) apply(o intent, status string, qty, avg float64, msg string) (*mo
 	if delta > 0 {
 		d.advanceRiskLocked()
 	}
+	var order *model.Order
+	var notices []model.Activity
 	if changed || o.Extreme != prev.Extreme || o.Triggered != prev.Triggered {
-		var order *model.Order
 		if changed {
-			order = &o.Order
+			// A changed error, child ID or acknowledgement alone is no
+			// additional fill. Polls report cumulative quantities.
+			if delta > 0 || prev.Order.Status != status && status != "PARTIALLY_FILLED" {
+				notices = execution.OrderActivities(o.orderActivity(owner), prev.Order.FilledQty)
+			}
+			if reconciled != nil {
+				reconciled.TS = o.Order.UpdateTS
+				notices = append(notices, *reconciled)
+			}
+			journal := execution.JournalOrder(o.Order, prev.priorActivities, notices)
+			if reconciled != nil {
+				// Its live callback follows the operator's audit, retaining the
+				// binding captured with this cancellation transaction.
+				last := len(notices) - 1
+				*reconciled = notices[last]
+				notices = notices[:last]
+			}
+			order = &journal
 		}
 		// Only simulated fills can be suppressed. A signed fill is always
 		// booked, even if the stop arrived before the exchange reply.
@@ -258,8 +337,11 @@ func (d *Desk) apply(o intent, status string, qty, avg float64, msg string) (*mo
 		}
 	}
 	d.mu.Unlock()
-	if changed {
-		d.publishOrder(o.Order)
+	if order != nil {
+		d.publishOrder(*order)
+		for _, a := range notices {
+			d.emit("activity", a)
+		}
 	}
 	if trade != nil {
 		if st, ok := d.st.(store.AuditStore); d.portfolioStore == nil && ok && st.AppendTrade(*trade) != nil {

@@ -5,7 +5,7 @@ from ipaddress import ip_address, ip_network
 import os
 import socket
 from urllib.parse import urlsplit
-from urllib.request import HTTPSHandler, HTTPRedirectHandler, proxy_bypass_environment
+from urllib.request import HTTPSHandler, HTTPRedirectHandler
 
 
 def env_value(name):
@@ -44,9 +44,7 @@ def normalize_proxy(value, *, source=""):
 
 
 def resolve_proxy(value):
-    if value.strip():
-        return urlsplit(normalize_proxy(value)), ""
-    key, raw = proxy_environment()
+    key, raw = ("", value) if value.strip() else proxy_environment()
     return urlsplit(normalize_proxy(raw, source=key)), env_value("no_proxy")
 
 
@@ -59,27 +57,38 @@ def bypass_proxy(host, port, exclusions=""):
     try:
         addr = ip_address(host)
     except ValueError:
+        addr = None
         if "." not in host or host.endswith((".localhost", ".local", ".lan", ".internal", ".localdomain", ".home.arpa")):
             return True
     else:
         addr = getattr(addr, "ipv4_mapped", None) or addr
         if addr.is_loopback or addr.is_link_local or addr.is_unspecified or any(addr in net for net in _PRIVATE):
             return True
-        for entry in exclusions.split(","):
-            if "/" in entry:
-                try:
-                    if addr in ip_network(entry.strip(), strict=False):
+    for entry in exclusions.split(","):
+        name = entry.strip().lower()
+        if name.count(":") == 1 or "]:" in name:
+            name, _, required = name.rpartition(":")
+            if required != str(port):
+                continue
+        name = name.strip("[]").rstrip(".")
+        if name == "*":
+            return True
+        if addr is not None:
+            try:
+                if "/" in name:
+                    if addr in ip_network(name, strict=False):
                         return True
-                except ValueError:
-                    continue
-    if not exclusions:
-        return False
-    rules = ",".join(item.strip().removeprefix("*.") for item in exclusions.split(","))
-    if "*" in rules.split(","):
-        return True
-    if ":" in host:
-        return host in rules.lower().split(",") or f"[{host}]:{port}" in rules.lower().split(",")
-    return proxy_bypass_environment(f"{host}:{port}", {"no": rules})
+                else:
+                    ip = ip_address(name)
+                    if addr == (getattr(ip, "ipv4_mapped", None) or ip):
+                        return True
+            except ValueError:
+                continue
+        else:
+            name = name.removeprefix("*.").lstrip(".")
+            if name and (host == name or host.endswith("." + name)):
+                return True
+    return False
 
 
 def _receive(sock, size):
@@ -128,7 +137,7 @@ class SocksHTTPSConnection(HTTPSConnection):
 
 
 class DataHTTPSHandler(HTTPSHandler):
-    """归档、接口、重定向共享连接策略。只有环境变量配置允许 no_proxy 例外。"""
+    """归档、接口和重定向的每个目标均应用同一份 no_proxy。"""
 
     def __init__(self, proxy, bypass, context):
         super().__init__(context=context)

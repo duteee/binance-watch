@@ -98,18 +98,30 @@ type BinanceFeed struct {
 }
 
 func NewBinanceFeed(cfg config.Config) *BinanceFeed {
-	f := &BinanceFeed{
-		cfg: cfg, http: &http.Client{Timeout: 15 * time.Second},
-		wt: NewWeightTracker(cfg.Binance.WeightLimitPerMin), cumVol: map[string]float64{},
+	return newBinanceFeed(cfg, cfg.PublicTransport())
+}
+
+func newBinanceFeed(cfg config.Config, transport *http.Transport) *BinanceFeed {
+	return &BinanceFeed{
+		cfg: cfg, http: &http.Client{Transport: transport, Timeout: 15 * time.Second},
+		proxy: transport.Proxy,
+		wt:    NewWeightTracker(cfg.Binance.WeightLimitPerMin), cumVol: map[string]float64{},
 	}
-	if transport := cfg.PublicTransport(); transport != nil {
-		f.proxy = transport.Proxy
-		f.http.Transport = transport
-	}
-	return f
 }
 
 func (f *BinanceFeed) Weight() *WeightTracker { return f.wt }
+
+// Proxy connection errors can contain the proxy's private host and port.
+// Do not forward them into the public log stream.
+func (f *BinanceFeed) connectionError(ctx context.Context, protocol string, err error) error {
+	if f.proxy == nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("行情 %s 连接失败，请检查网络和代理", protocol)
+}
 
 // SetConfig 热更新过滤配置与权重上限。
 func (f *BinanceFeed) getCfg() config.Config {
@@ -331,7 +343,7 @@ func (f *BinanceFeed) getJSON(ctx context.Context, path string, estWeight int, c
 	}
 	resp, err := f.http.Do(req)
 	if err != nil {
-		return err
+		return f.connectionError(ctx, "REST", err)
 	}
 	defer resp.Body.Close()
 	f.wt.Observe(firstNonEmpty(resp.Header.Get("X-MBX-USED-WEIGHT-1M"), resp.Header.Get("X-MBX-USED-WEIGHT")))

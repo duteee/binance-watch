@@ -170,6 +170,24 @@ func (s *SQLiteStore) saveIf(kind string, state any, order *model.Order, trade *
 	if err != nil {
 		return err
 	}
+	var orderNote, tradeNote []byte
+	if order != nil {
+		orderNote = s.annotation(*order)
+	}
+	if trade != nil {
+		tradeNote = s.annotation(*trade)
+	}
+	retry := false
+	err = s.commitReport(kind, raw, order, trade, check, orderNote, tradeNote, &retry)
+	if retry {
+		// The first transaction was rolled back. Recheck admission under
+		// the writer lock, preserving every normal ledger constraint.
+		return s.commitReport(kind, raw, order, trade, check, nil, nil, nil)
+	}
+	return err
+}
+
+func (s *SQLiteStore) commitReport(kind string, raw []byte, order *model.Order, trade *model.TradeRecord, check func(*sql.Tx, string) error, orderNote, tradeNote []byte, retry *bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -188,12 +206,18 @@ func (s *SQLiteStore) saveIf(kind string, state any, order *model.Order, trade *
 		return err
 	}
 	if order != nil {
-		if err = appendSQL(tx, s.id, "orders", order); err != nil {
+		if err = appendSQL(tx, s.id, "orders", order, orderNote); err != nil {
+			if retry != nil && len(orderNote) > 0 {
+				*retry = annotationTooLarge(err)
+			}
 			return err
 		}
 	}
 	if trade != nil {
-		if err = appendSQL(tx, s.id, "trades", trade); err != nil {
+		if err = appendSQL(tx, s.id, "trades", trade, tradeNote); err != nil {
+			if retry != nil && len(orderNote)+len(tradeNote) > 0 {
+				*retry = annotationTooLarge(err)
+			}
 			return err
 		}
 	}

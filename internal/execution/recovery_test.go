@@ -71,13 +71,18 @@ func TestRestartLooksUpUnknownOrderExactlyOnce(t *testing.T) {
 	}))
 	defer srv.Close()
 	cfg.Binance.APIBase = srv.URL
+	var activity []model.Activity
 	start := func() (*Manager, *store.FileStore) {
 		st, err := store.NewFileStore(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		b := &BinanceBroker{cfg: cfg, enabled: true, auto: true, client: srv.Client()}
-		return NewManager(func() config.Config { return cfg }, market, b, st, nil, nil), st
+		return NewManager(func() config.Config { return cfg }, market, b, st, nil, func(kind string, value any) {
+			if kind == "activity" {
+				activity = append(activity, value.(model.Activity))
+			}
+		}), st
 	}
 	m, st := start()
 	m.Reconcile(ctx)
@@ -104,6 +109,12 @@ func TestRestartLooksUpUnknownOrderExactlyOnce(t *testing.T) {
 	r := m.RiskSnapshot()
 	if submits.Load() != 1 || queries.Load() != 2 || len(r.Pending) != 0 || len(r.Positions) != 1 || r.Positions[0].Qty != 4 || r.Positions[0].EntryPrice != 101 || r.Locks["review"] == "" {
 		t.Fatal(r, submits.Load(), queries.Load())
+	}
+	if len(activity) != 4 || activity[0].Kind != "order.submitting" || activity[1].Kind != "order.unknown" ||
+		activity[2].Kind != "order.partial" || activity[2].Status != "EXPIRED" || activity[2].FilledQty != 4 ||
+		activity[3].Kind != "order.cancelled" || activity[3].Status != "EXPIRED" || activity[3].FilledQty != 4 || activity[2].Key == activity[3].Key ||
+		activity[2].Price != 101 || activity[2].ClientID != activity[0].ClientID || activity[2].StrategyID != sig.StrategyID {
+		t.Fatal("wrong recovered order activity", activity)
 	}
 	if math.Abs(r.Equity-(cfg.Risk.CapitalUSDT-.404)) > 1e-7 || len(st.LoadRecentOrders(0)) != 1 {
 		t.Fatal("fill was not applied once", r.Equity)
@@ -261,6 +272,12 @@ func TestUnknownCloseRetainsPositionAndReduceOnly(t *testing.T) {
 
 func TestProtectionFailureKeepsExposureAndBlocksEntries(t *testing.T) {
 	m, _, _, sig := safetyPrepare()
+	var got []model.Activity
+	m.onEvent = func(kind string, data any) {
+		if kind == "activity" {
+			got = append(got, data.(model.Activity))
+		}
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/fapi/v1/order":
@@ -283,5 +300,9 @@ func TestProtectionFailureKeepsExposureAndBlocksEntries(t *testing.T) {
 	}
 	if r := m.RiskSnapshot(); !r.Halted || r.Positions[0].Protection != "unconfirmed" || m.Resume("early") == nil {
 		t.Fatal(r)
+	}
+	if len(got) != 3 || got[0].Kind != "order.submitting" || got[1].Kind != "order.filled" || got[2].Kind != "order.unknown" || got[1].TS.After(got[2].TS) ||
+		!strings.HasPrefix(got[2].ClientID, got[1].ClientID+"-") || !strings.Contains(got[2].Reason, "保护单") {
+		t.Fatal("unverified protection reported as an exit", got)
 	}
 }

@@ -68,6 +68,10 @@ type intent struct {
 	AlgoID                                                string
 	ChildID                                               string
 	BaseFee                                               float64
+
+	// Carry original subscription bindings to the first order report
+	// in memory only. Restored reservations do not prove publication.
+	priorActivities []model.Activity
 }
 type holding struct {
 	background                            *backgroundSession // 仅在该仓位离开前台市场期间保留，不写入账本
@@ -124,30 +128,29 @@ func decodeState(raw []byte, dst *state) error {
 }
 
 type Desk struct {
-	portfolioStore                                     store.PortfolioStore
-	closingAll                                         int
-	haltEpoch                                          uint64
-	recheckEntries                                     chan struct{}
-	bindIdentity                                       func(int64) error
-	identityIssue                                      string
-	p2pMu                                              sync.Mutex
-	agent, merchant                                    bool
-	reviewedP2P                                        string
-	nextSettlement                                     map[string]time.Time
-	mu                                                 sync.Mutex
-	routeMu                                            sync.RWMutex
-	busy                                               map[string]bool
-	cfg                                                func() config.Config
-	eligible                                           func(string) bool
-	x                                                  *exchange
-	path                                               string
-	s                                                  state
-	st                                                 store.Store
-	emit                                               func(string, any)
-	auditSeq                                           atomic.Int64
-	lastReconcile                                      time.Time
-	auto, allowBorrow, allowShortOption, allowLeverage bool
-	problems                                           map[string]string
+	portfolioStore store.PortfolioStore
+	closingAll     int
+	haltEpoch      uint64
+	recheckEntries chan struct{}
+	bindIdentity   func(int64) error
+	identityIssue  string
+	p2pMu          sync.Mutex
+	permissions    func() config.Permissions
+	reviewedP2P    string
+	nextSettlement map[string]time.Time
+	mu             sync.Mutex
+	routeMu        sync.RWMutex
+	busy           map[string]bool
+	cfg            func() config.Config
+	eligible       func(string) bool
+	x              *exchange
+	path           string
+	s              state
+	st             store.Store
+	emit           func(string, any)
+	auditSeq       atomic.Int64
+	lastReconcile  time.Time
+	problems       map[string]string
 }
 
 func Enabled(c config.Config) bool {
@@ -167,9 +170,7 @@ func NewWithKeys(cfg func() config.Config, dir string, st store.Store, emit func
 		emit = func(string, any) {}
 	}
 	d := &Desk{cfg: cfg, x: x, path: filepath.Join(dir, "portfolio.json"), st: st, emit: emit, busy: map[string]bool{}, problems: map[string]string{},
-		recheckEntries: make(chan struct{}, 1),
-		auto:           x.mode == Paper || os.Getenv("BT_AUTO_TRADE") == "1", allowBorrow: x.mode == Paper || os.Getenv("BT_ALLOW_BORROW") == "1",
-		allowShortOption: x.mode == Paper || os.Getenv("BT_ALLOW_OPTION_SHORT") == "1", allowLeverage: x.mode == Paper || os.Getenv("BT_ALLOW_LEVERAGE") == "1"}
+		recheckEntries: make(chan struct{}, 1), permissions: deskPermissions(c)}
 	account := fmt.Sprintf("%x", sha256.Sum256([]byte(x.mode+"|"+x.key)))
 	d.portfolioStore, _ = st.(store.PortfolioStore)
 	var b []byte
@@ -303,8 +304,6 @@ func NewWithKeys(cfg func() config.Config, dir string, st store.Store, emit func
 	}
 	d.auditSeq.Store(time.Now().UnixMicro())
 	d.nextSettlement = map[string]time.Time{}
-	d.agent = x.mode == Live && os.Getenv("BT_P2P_AGENT") == "1"
-	d.merchant = d.agent && os.Getenv("BT_P2P_MERCHANT") == "1"
 	if err := d.initP2P(); err != nil {
 		return nil, err
 	}
@@ -338,6 +337,7 @@ func (d *Desk) next() int64 { d.s.Seq++; return d.s.Seq }
 func requestID() string     { var v [12]byte; rand.Read(v[:]); return hex.EncodeToString(v[:]) }
 func (d *Desk) RecordSignal(sig model.Signal) error {
 	if d.st != nil {
+		sig.JournalMode = d.x.mode
 		if err := d.st.AppendSignal(sig); err != nil {
 			d.failLog()
 			return err
@@ -353,12 +353,17 @@ func (d *Desk) failLog() {
 }
 func (d *Desk) RecordAudit(ev model.AuditEvent) {
 	ev.ID = d.auditSeq.Add(1)
+	ev.JournalMode = d.x.mode
+	if ev.Publication == nil {
+		ev.Publication = &model.ActivityPublication{CaptureFirst: true}
+	}
 	if ev.TS.IsZero() {
 		ev.TS = time.Now()
 	}
 	if st, ok := d.st.(store.AuditStore); ok && st.AppendAudit(ev) != nil {
 		d.failLog()
 	}
+	ev.JournalActivities = nil
 	d.emit("audit", ev)
 }
 func (d *Desk) WithRoutingChange(fn func() (execution.Broker, error)) error {
@@ -661,7 +666,7 @@ func (d *Desk) OpenManual(ctx context.Context, u, symbol, side string, usdt floa
 	return d.fromSignal(ctx, model.Signal{Universe: u, Symbol: symbol, Side: side, Reason: "手动委托"}, usdt)
 }
 func (d *Desk) OpenFromSignalWithSize(ctx context.Context, s model.Signal, v float64) (*model.Order, error) {
-	if !d.auto {
+	if !d.permissions().AutoTrade || d.x.mode != Paper && s.StrategyID == "" {
 		return nil, errors.New("当前环境未授权策略交易")
 	}
 	return d.fromSignal(ctx, s, math.Min(v, d.cfg().Risk.MaxOrderUSDT))
@@ -676,7 +681,7 @@ func (d *Desk) fromSignal(ctx context.Context, s model.Signal, v float64) (*mode
 	t.Portfolio = d.x.usesPM(t.Universe)
 	if t.Universe == "margin" {
 		t.MarginMode = "cross"
-		t.Borrow = s.Side == "SHORT" && d.allowBorrow
+		t.Borrow = s.Side == "SHORT" && d.permissions().Borrow
 	}
 	return d.submit(ctx, t, s, 0, true)
 }

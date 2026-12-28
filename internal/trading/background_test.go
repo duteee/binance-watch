@@ -86,6 +86,15 @@ func TestBackgroundStagesRollingWindowAndExitRetry(t *testing.T) {
 		}
 		return wire.RoundTrip(r)
 	})
+	var activities []model.Activity
+	d.emit = func(kind string, value any) {
+		if kind == "activity" {
+			a := value.(model.Activity)
+			if a.Kind == "strategy.exit" || a.Kind == "strategy.exit_failed" {
+				activities = append(activities, a)
+			}
+		}
+	}
 	d.pollPosition(ctx, in.key(), true)
 	if fail || len(d.s.Open) != 1 || d.problems[in.key()] == "" || h.background.retry == nil {
 		t.Fatalf("failed exit not retained: %v", d.problems)
@@ -93,6 +102,15 @@ func TestBackgroundStagesRollingWindowAndExitRetry(t *testing.T) {
 	d.pollPosition(ctx, in.key(), true)
 	if len(d.s.Open) != 0 || len(d.s.Pending) != 0 || len(d.s.Recent) != 2 {
 		t.Fatalf("expected only the original entry and its exit: %+v %+v", d.s.Recent, d.problems)
+	}
+	if len(activities) != 3 || activities[0].Kind != "strategy.exit" || activities[1].Kind != "strategy.exit_failed" ||
+		activities[2].Kind != "strategy.exit" || activities[0].Key == "" || activities[2].Key != activities[0].Key {
+		t.Fatalf("same-bar retry lost exit facts or changed their logical identity: %+v", activities)
+	}
+	for _, a := range activities {
+		if a.Universe != "spot" || a.Symbol != in.Symbol || a.StrategyID != "orig" || a.Action != "CLOSE" {
+			t.Fatalf("wrong background strategy attribution: %+v", a)
+		}
 	}
 }
 

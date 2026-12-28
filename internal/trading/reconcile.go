@@ -118,11 +118,16 @@ func (d *Desk) ReconcileMissing(ctx context.Context, mode, id, confirm string) (
 	}
 	d.haltEpoch++
 	d.s.Locks["manual"] = "已核对未送达委托，恢复前请再次核对账户"
+	owner := d.orderOwnerLocked(o)
 	d.mu.Unlock()
 	const reason = "人工核对未送达，原编号两次查无订单且提交时段无订单及成交记录"
-	result, err := d.apply(o, "EXPIRED", 0, 0, reason)
+	const status = "EXPIRED"
+	a := o.orderActivity(owner)
+	a.Kind, a.Key, a.Reason, a.Status = "order.reconciled", id+"/reconciled", reason, status
+	result, err := d.applyReport(o, status, 0, 0, reason, &a)
 	if err == nil {
-		d.RecordAudit(model.AuditEvent{Kind: "ORDER_RECONCILED", Symbol: o.Ticket.Symbol, Reason: reason + " " + id})
+		d.RecordAudit(model.AuditEvent{Kind: "ORDER_RECONCILED", Universe: o.Ticket.Universe, Symbol: o.Ticket.Symbol, Reason: reason + " " + id})
+		d.emit("activity", a)
 	}
 	return result, err
 }

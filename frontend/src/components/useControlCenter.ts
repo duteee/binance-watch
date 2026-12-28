@@ -6,9 +6,9 @@ import { clientLog } from "../lib/logger";
 import { prepareSettings, scopeOf, type EditorPage, type Inputs, type SettingKey, type Scope } from "../lib/settings";
 import type { AppConfig } from "../lib/types";
 
-export type CenterPage = EditorPage | "overview" | "tools" | "drills" | "worker" | "appearance";
+export type CenterPage = EditorPage | "overview" | "access" | "drills" | "worker" | "appearance" | "notifications";
 export function isSettings(page: CenterPage | null) {
-  return page === "market" || page === "scanner" || page === "appearance";
+  return page === "market" || page === "scanner" || page === "appearance" || page === "notifications" || page === "access";
 }
 type Draft = { base: AppConfig; page: EditorPage; inputs: Inputs; revision?: string };
 type Route = { page: CenterPage | null; focus?: SettingKey; initial?: boolean };
@@ -73,7 +73,7 @@ export function useControlCenter() {
     if (save.isPending) return;
     const destination = { page: next, focus };
     // Authorization can be needed after either editor receives a 403.
-    const outside = !next || next !== "tools" && isSettings(next) !== (scope === "shared");
+    const outside = !next || next === "notifications" || next !== "access" && isSettings(next) !== (scope === "shared");
     if (dirty && outside) { setLeave(destination); return; }
     if (outside || !dirty) discard();
     setRoute(destination);
@@ -83,7 +83,7 @@ export function useControlCenter() {
     stale, saveError: save.error, needsToken: save.error instanceof APIError && save.error.status === 403,
     saving: save.isPending, leave,
     loading: !cfg.data && cfg.isPending, error: cfg.error, refresh: cfg.refetch,
-    open, discard, openRisk: () => open(!mode ? "tools" : pair ? "worker" : "overview"),
+    open, discard, openRisk: () => open(!mode ? "access" : pair ? "worker" : "overview"),
     showReceipt: () => setRoute({ page: "overview" }),
     resolveLeave(confirm: boolean) {
       if (confirm && leave) { discard(); setRoute(leave); }

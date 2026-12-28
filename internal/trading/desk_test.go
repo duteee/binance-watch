@@ -451,6 +451,8 @@ func TestAmbiguousSubmitUsesOriginalIDAfterRestart(t *testing.T) {
 	q.Store(100)
 	dir := t.TempDir()
 	d := fakeDesk(t, &c, dir, &q)
+	var activity []model.Activity
+	recordDeskActivity(t, d, &activity)
 	in := ticket(Demo, "spot")
 	id := "bt-" + in.RequestID
 	posts := 0
@@ -478,6 +480,9 @@ func TestAmbiguousSubmitUsesOriginalIDAfterRestart(t *testing.T) {
 		}
 		if r.Method == "POST" {
 			posts++
+			if len(activity) != 1 || activity[0].Kind != "order.submitting" || activity[0].ClientID != id {
+				t.Fatal("submission was not announced before POST", activity)
+			}
 			if p.Get("newClientOrderId") != id {
 				t.Fatal("missing client id")
 			}
@@ -506,6 +511,7 @@ func TestAmbiguousSubmitUsesOriginalIDAfterRestart(t *testing.T) {
 		t.Fatal(o, err)
 	}
 	d = fakeDesk(t, &c, dir, &q)
+	recordDeskActivity(t, d, &activity)
 	d.x.private.Transport = wire
 	for range 3 {
 		if _, err := d.Query(ctx, Demo, id); err != nil {
@@ -517,5 +523,10 @@ func TestAmbiguousSubmitUsesOriginalIDAfterRestart(t *testing.T) {
 	}
 	if _, err := d.Place(ctx, in); err == nil || posts != 1 {
 		t.Fatal("submitted duplicate")
+	}
+	if len(activity) != 5 || activity[1].Kind != "order.unknown" || activity[2].Kind != "order.partial" || activity[2].FilledQty != .4 ||
+		activity[3].Kind != "order.partial" || activity[3].FilledQty != .6 || activity[3].Status != "CANCELED" || activity[3].Key == activity[2].Key ||
+		activity[4].Kind != "order.cancelled" || activity[4].ClientID != id || activity[4].FilledQty != .6 {
+		t.Fatal("recovery repeated or lost a transition", activity)
 	}
 }

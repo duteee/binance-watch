@@ -303,15 +303,27 @@ func (m *Manager) RecordSignal(sig model.Signal) error {
 
 // RecordAudit 记录一条全链路决策留痕事件并广播给前端（供 runner 与 Manager 共用统一序号）。
 func (m *Manager) RecordAudit(ev model.AuditEvent) {
+	m.recordAudit(ev, nil)
+}
+
+func (m *Manager) recordAudit(ev model.AuditEvent, notices []model.Activity) {
 	ev.ID = m.auditSeq.Add(1)
+	if ev.Publication == nil {
+		ev.Publication = &model.ActivityPublication{CaptureFirst: true}
+	}
 	if ev.TS.IsZero() {
 		ev.TS = time.Now()
 	}
 	if as, ok := m.st.(store.AuditStore); ok {
-		if err := as.AppendAudit(ev); err != nil {
+		record := ev
+		if len(notices) != 0 {
+			record.JournalActivities = &notices
+		}
+		if err := as.AppendAudit(record); err != nil {
 			m.storageFailure("审计事件", err)
 		}
 	}
+	ev.JournalActivities = nil
 	m.emit("audit", ev)
 }
 
@@ -385,6 +397,7 @@ func (m *Manager) buildTrade(pos model.Position, qty, exitPx, realized float64, 
 		holdSec = 0
 	}
 	return &model.TradeRecord{
+		Publication:     &model.ActivityPublication{CaptureFirst: true},
 		ID:              m.tradeSeq.Add(1),
 		Symbol:          pos.Symbol,
 		Side:            pos.Side,
@@ -412,9 +425,9 @@ func (m *Manager) buildTrade(pos model.Position, qty, exitPx, realized float64, 
 	}
 }
 
-func (m *Manager) publishTrade(tr model.TradeRecord, auditKind string) {
+func (m *Manager) publishTrade(tr model.TradeRecord, auditKind string, protection []model.Activity) {
 	m.emit("trade", tr)
-	m.RecordAudit(model.AuditEvent{
+	m.recordAudit(model.AuditEvent{
 		TS:         tr.ExitTS,
 		Kind:       auditKind,
 		Symbol:     tr.Symbol,
@@ -427,7 +440,7 @@ func (m *Manager) publishTrade(tr model.TradeRecord, auditKind string) {
 		Reason:     tr.ExitReason,
 		Detail:     fmt.Sprintf("入场 %.6g → 平仓 %.6g · 净盈亏 %+.2fU (%+.2f%%) · MFE %+.2f%% / MAE %.2f%%", tr.EntryPrice, tr.ExitPrice, tr.NetPnL, tr.PnLPct, tr.MfePct, tr.MaePct),
 		Metrics:    cloneMetrics(tr.ExitMetrics),
-	})
+	}, protection)
 }
 
 func (m *Manager) emit(kind string, v any) {
@@ -477,8 +490,8 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 	if m.broker.Mode() == "off" {
 		return nil, fmt.Errorf("交易通道未启用")
 	}
-	if b, ok := m.broker.(*BinanceBroker); ok && automatic && (!b.auto || sig.StrategyID == "") {
-		return nil, fmt.Errorf("当前环境未授权策略交易")
+	if b, ok := m.broker.(*BinanceBroker); ok && (!b.entryAllowed(automatic) || automatic && sig.StrategyID == "") {
+		return nil, fmt.Errorf("当前账户未授权此开仓操作")
 	}
 	if b, ok := m.broker.(*BinanceBroker); ok && b.cfg.Binance.LiveTrading {
 		if m.Halted() {

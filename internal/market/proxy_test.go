@@ -64,10 +64,26 @@ func TestPublicFeedProxy(t *testing.T) {
 	}
 }
 
-func TestNoMarketProxyKeepsOriginalClients(t *testing.T) {
+func TestNoMarketProxyUsesExplicitDirectTransport(t *testing.T) {
 	f := NewBinanceFeed(config.Default())
-	if f.http.Transport != nil || f.proxy != nil {
-		t.Fatal("empty proxy changed default routing")
+	tr, ok := f.http.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil || f.proxy != nil {
+		t.Fatal("direct traffic must not re-read process proxy variables")
+	}
+}
+
+func TestPairHistoryUsesServerRoutesWithFixedOrigins(t *testing.T) {
+	cfg := config.Default()
+	cfg.Market.ProxyURL = "socks5h://127.0.0.1:1080"
+	cfg.Market.NoProxy = []string{"data-api.binance.vision"}
+	cfg.Binance.APIBase = "https://other.invalid"
+	h := NewPairHistory(cfg.Network())
+	for f, host := range map[*BinanceFeed]string{h.spot: "data-api.binance.vision", h.futures: "fapi.binance.com"} {
+		req, _ := http.NewRequest("GET", f.restPath("/test"), nil)
+		u, err := f.http.Transport.(*http.Transport).Proxy(req)
+		if err != nil || req.URL.Host != host || (u == nil) != (f == h.spot) {
+			t.Fatalf("wrong pair history route %q via %v: %v", req.URL.Host, u, err)
+		}
 	}
 }
 

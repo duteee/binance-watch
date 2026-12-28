@@ -7,6 +7,7 @@ import (
 
 	"binance-trader/internal/api"
 	"binance-trader/internal/model"
+	"binance-trader/internal/notify"
 	"binance-trader/internal/portfolios"
 	"binance-trader/internal/trading"
 )
@@ -14,9 +15,11 @@ import (
 // The selector controls only terminal visibility. Event delivery back to a
 // strategy (especially an external exit) always follows the originating desk.
 type accountRunners struct {
-	accounts *portfolios.Manager
-	hub      *api.Hub
-	byID     sync.Map // account ID -> *liveRunner. No lock held while calling a runner.
+	accounts      *portfolios.Manager
+	hub           *api.Hub
+	notifications *notify.Center
+	legacyMode    func() string
+	byID          sync.Map // account ID -> *liveRunner. No lock held while calling a runner.
 }
 
 func (g *accountRunners) currentTargets() []model.ActiveTarget {
@@ -31,6 +34,9 @@ func (g *accountRunners) currentTargets() []model.ActiveTarget {
 }
 
 func (g *accountRunners) emit(id, kind string, data any) {
+	if g.notifications != nil {
+		g.publishActivity(id, kind, data)
+	}
 	switch kind {
 	case "positionClosed":
 		if sym, ok := data.(string); ok {

@@ -12,9 +12,11 @@ import (
 	"testing"
 
 	"binance-trader/internal/config"
+	"binance-trader/internal/control"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/market"
 	"binance-trader/internal/model"
+	"binance-trader/internal/notify"
 	"binance-trader/internal/portfolios"
 	"binance-trader/internal/store"
 	"binance-trader/internal/trading"
@@ -24,10 +26,15 @@ import (
 // SQLite journals, strategy store and account lifecycle used by the server.
 func accountServer(t *testing.T, dir string, live bool) *Server {
 	t.Helper()
+	return accountServerWithToken(t, dir, live, "test-controller")
+}
+
+func accountServerWithToken(t *testing.T, dir string, live bool, token string) *Server {
+	t.Helper()
 	for _, k := range []string{"BT_EXEC_MODE", "BT_AUTO_TRADE", "BT_MASTER_KEY", "BT_UNIVERSE", "BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET"} {
 		t.Setenv(k, "")
 	}
-	t.Setenv("BT_CONTROL_TOKEN", "test-controller")
+	t.Setenv("BT_CONTROL_TOKEN", token)
 	t.Setenv("BT_EXEC_MODE", "paper")
 	path := filepath.Join(dir, "config.json")
 	body := fmt.Sprintf(`{"execution":{"mode":"paper"},"binance":{"multiMarket":true,"liveTrading":%t}}`, live)
@@ -43,13 +50,18 @@ func accountServer(t *testing.T, dir string, live bool) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	auth, err := control.Open(db.SQL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.BindPermissions(auth.Apply)
 	m, err := portfolios.Open(db, dir, filepath.Join(dir, "strategies"), cfg.Get, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
 	srv := NewServer(cfg, market.NewEngine(), nil, nil, NewHub(), &execution.DisabledBroker{})
-	srv.Echo().Use(ControlAccess("test-controller", live))
+	srv.SetControl(auth, live)
 	if err = srv.SetAccounts(m); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +222,15 @@ func TestAccountBrowser(t *testing.T) {
 	if os.Getenv("BT_ACCOUNT_UI") != "1" {
 		t.Skip("optional Playwright test")
 	}
-	s := accountServer(t, t.TempDir(), false)
+	dir := t.TempDir()
+	s := accountServerWithToken(t, dir, false, "")
+	t.Setenv("BT_CAIFENG_CHANNELS", "")
+	center, err := notify.OpenManaged(s.accounts.SQL(), nil, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer center.Close()
+	s.SetNotifications(center)
 	s.SetKlinesFetcher(stubKlines{})
 	mux := http.NewServeMux()
 	mux.Handle("/api/", s.Echo())

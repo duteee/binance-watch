@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -92,6 +93,7 @@ func (s *Server) monitoringStatus(cfg config.Config, snapshot execution.RiskSnap
 		weightLimit = v.(func() int)()
 	}
 	st := model.Status{
+		ExecMode: snapshot.Mode,
 		Universe: cfg.Market.Universe,
 		FeedMode: s.feedMode.Load().(string), FeedStatus: s.feedStatus.Load().(string),
 		LastTickAgeMs: s.engine.LastTickAge().Milliseconds(), WeightPerMin: weightUsed, WeightLimit: weightLimit,
@@ -99,7 +101,30 @@ func (s *Server) monitoringStatus(cfg config.Config, snapshot execution.RiskSnap
 		DailyPnL: snapshot.DailyPnL, DailyLossLimit: snapshot.DailyLimit, BudgetWarning: snapshot.BudgetWarning,
 	}
 	st.Health = monitoring.Evaluate(st)
+	_, st.ManuallyPaused = snapshot.Locks["manual"]
+	_, st.EmergencyHalted = snapshot.Locks["emergency"]
+	st.Halted, st.RiskCause = snapshot.Halted, riskCause(snapshot.Locks)
 	return st
+}
+
+func riskCause(locks map[string]string) string {
+	// SUBMITTING orders temporarily deny entry while they are in flight.
+	// Report only actual risk locks here. Uncertain orders have their own event.
+	for _, lock := range []struct{ key, label string }{
+		{"emergency", "紧急退出"}, {"storage", "账本异常"}, {"daily", "当日亏损限制"},
+		{"drawdown", "回撤限制"}, {"account", "账户风险限制"}, {"accountDaily", "交易所账户日亏限制"},
+		{"manual", "人工暂停开仓"}, {"reconcile", "账户待核对"}, {"review", "等待人工核对"},
+	} {
+		if _, present := locks[lock.key]; present {
+			return lock.label
+		}
+	}
+	for key := range locks {
+		if !strings.HasPrefix(key, "pending:") {
+			return "其他停开限制，请核对风险概览"
+		}
+	}
+	return ""
 }
 
 func (s *Server) MonitoringStatus() (model.Status, bool) {
@@ -180,9 +205,7 @@ func (s *Server) statusAndPositions(ctx context.Context, src statusSource) (mode
 		st.AccountID, st.AccountName, st.AccountRevision = src.account.ID, src.account.Name, src.account.Revision
 	}
 	st.BalanceSource, st.PairMode, st.MultiMarket = source, pairMode, multi
-	st.Running, st.Halted = true, snapshot.Halted
-	_, st.ManuallyPaused = snapshot.Locks["manual"]
-	_, st.EmergencyHalted = snapshot.Locks["emergency"]
+	st.Running = true
 	st.BalanceUSDT, st.EquityUSDT = balance, snapshot.Equity
 	st.ActiveStrategies, st.Monitored = activeStrategies, len(s.engine.Metas())
 	st.ExecMode, st.ConfigVersion, st.TS = execMode, src.version, src.started

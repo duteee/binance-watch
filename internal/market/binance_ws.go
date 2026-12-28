@@ -32,7 +32,10 @@ func (f *BinanceFeed) dialWS(ctx context.Context, url string) (*websocket.Conn, 
 	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, EnableCompression: compression, Proxy: f.proxy}
 	c, resp, err := d.DialContext(ctx, url, nil)
 	if err != nil {
-		return nil, err
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		return nil, f.connectionError(ctx, "WebSocket", err)
 	}
 	if compression {
 		ext := ""

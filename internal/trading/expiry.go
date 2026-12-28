@@ -341,7 +341,7 @@ func (d *Desk) settleExpired(ctx context.Context, key string, h holding) {
 	if st, ok := d.st.(store.AuditStore); d.portfolioStore == nil && ok && st.AppendTrade(trade) != nil {
 		d.failLog()
 	}
-	d.RecordAudit(model.AuditEvent{Kind: "SETTLEMENT", Symbol: p.Symbol, Side: p.Side, Qty: p.Qty, Price: s.Price, PnL: s.Net, Reason: s.Kind, Detail: s.Reference})
+	d.RecordAudit(model.AuditEvent{Kind: "SETTLEMENT", Universe: p.Universe, StrategyID: p.StrategyID, RuleID: p.RuleID, Symbol: p.Symbol, Side: p.Side, Qty: p.Qty, Price: s.Price, PnL: s.Net, Reason: s.Kind, Detail: s.Reference})
 	d.emit("trade", trade)
 	if d.cfg().Market.Universe == p.Universe {
 		d.emit("positionClosed", p.Symbol)

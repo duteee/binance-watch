@@ -7,6 +7,7 @@ import (
 	"regexp"
 
 	"binance-trader/internal/config"
+	"binance-trader/internal/network"
 )
 
 // PairHistory uses only public endpoints. It cannot read account credentials,
@@ -15,12 +16,12 @@ type PairHistory struct {
 	futures, spot *BinanceFeed
 }
 
-func NewPairHistory() *PairHistory {
+func NewPairHistory(policy network.Policy) *PairHistory {
 	feed := func(market string) *BinanceFeed {
 		cfg := config.Default()
 		cfg.Market.Universe = market
 		cfg.Binance.APIBase, cfg.Binance.WSBase = config.UniverseBases(market)
-		return NewBinanceFeed(cfg)
+		return newBinanceFeed(cfg, policy.Transport(false))
 	}
 	return &PairHistory{futures: feed("futures"), spot: feed("spot")}
 }

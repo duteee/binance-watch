@@ -19,8 +19,8 @@ func (d *Desk) entryPausedLocked() bool {
 // A read error blocks a new submission but is not proof of revocation for
 // an existing exchange order. Its original ID must remain under observation.
 func (d *Desk) entryStopped(o intent) (bool, error) {
-	if !d.auto {
-		return true, errors.New("策略自动交易授权已关闭，取消开仓委托")
+	if err := d.entryPermission(o.Ticket, true); err != nil {
+		return true, err
 	}
 	var err error
 	if d.portfolioStore != nil {

@@ -244,7 +244,7 @@ func (a account) matches(p holding) bool {
 	}
 }
 func (d *Desk) Leverage(ctx context.Context, mode, u, symbol string, n int) error {
-	if mode != d.x.mode || !futures(u) || n < 1 || n > 125 || !symbolPattern.MatchString(symbol) || !d.allowLeverage {
+	if mode != d.x.mode || !futures(u) || n < 1 || n > 125 || !symbolPattern.MatchString(symbol) || !d.permissions().Leverage {
 		return errors.New("杠杆设置未授权或参数无效")
 	}
 	d.routeMu.Lock()
@@ -288,6 +288,9 @@ func (d *Desk) Leverage(ctx context.Context, mode, u, symbol string, n int) erro
 		Leverage int
 	}
 	rt, _ := d.x.orderRoute(u)
+	if !d.permissions().Leverage {
+		return errors.New("杠杆调整授权已关闭，未提交修改")
+	}
 	if err := d.x.call(ctx, u, "POST", rt.prefix+"/leverage", p, true, &res); err != nil || res.Symbol != symbol || res.Leverage != n {
 		d.SetHalted(true, "杠杆修改结果未知，请在交易所核实")
 		return errors.New("未确认杠杆变更，已暂停开仓")

@@ -135,7 +135,12 @@ func (d *Desk) Accept(ctx context.Context, mode, id string) (Quote, error) {
 		d.advanceRiskLocked()
 		err := d.save()
 		d.mu.Unlock()
-		d.RecordAudit(model.AuditEvent{Kind: "CONVERT", Symbol: q.From + "/" + q.To, Reason: "本地模拟闪兑 " + q.ID})
+		ev := model.AuditEvent{Kind: "CONVERT", Symbol: q.From + "/" + q.To, Reason: "本地模拟闪兑 " + q.ID}
+		if err == nil {
+			d.recordQuoteActivity(ev, q)
+		} else {
+			d.RecordAudit(ev)
+		}
 		return q, err
 	}
 	if err := d.save(); err != nil {
@@ -221,7 +226,7 @@ func (d *Desk) recordQuote(q Quote, res conversion) (Quote, error) {
 	err := d.save()
 	d.mu.Unlock()
 	if err == nil {
-		d.RecordAudit(model.AuditEvent{Kind: "CONVERT", Symbol: q.From + "/" + q.To, Reason: q.ID + " " + q.Status})
+		d.recordQuoteActivity(model.AuditEvent{Kind: "CONVERT", Symbol: q.From + "/" + q.To, Reason: q.ID + " " + q.Status}, q)
 	}
 	return q, err
 }

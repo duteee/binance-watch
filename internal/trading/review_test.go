@@ -190,6 +190,8 @@ func TestMissingSubmissionRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			d = fakeDesk(t, &c, dir, &px)
+			var activity []model.Activity
+			recordDeskActivity(t, d, &activity)
 			probes := 0
 			d.x.private.Transport = transport(func(r *http.Request) (*http.Response, error) {
 				p := signedParams(t, r, Live)
@@ -236,13 +238,17 @@ func TestMissingSubmissionRecovery(t *testing.T) {
 			d = fakeDesk(t, &c, dir, &px)
 			view := d.View()
 			if v != "clean" {
-				if err == nil || !view.Risk.Halted || len(view.Pending) != 1 || view.Risk.Reserved != 100.1 {
-					t.Fatal(order, err)
+				if err == nil || !view.Risk.Halted || len(view.Pending) != 1 || view.Risk.Reserved != 100.1 || len(activity) != 1 || activity[0].Kind != "order.unknown" {
+					t.Fatal(order, err, activity)
 				}
 				return
 			}
 			if err != nil || order == nil || order.Status != "EXPIRED" || probes != 3 || len(view.Pending) > 0 || view.Risk.Reserved != 0 || view.Risk.Locks["manual"] == "" {
 				t.Fatal(order, err, probes)
+			}
+			if len(activity) != 3 || activity[1].Kind != "order.cancelled" || activity[2].Kind != "order.reconciled" || activity[2].ClientID != id ||
+				activity[2].Side != "BUY" || activity[2].Action != "OPEN" || activity[2].Universe != "spot" || activity[2].Symbol != in.Symbol || activity[2].Mode != Live {
+				t.Fatal(activity)
 			}
 			if err = d.Resume("checked"); err != nil || d.Halted() {
 				t.Fatal(err)

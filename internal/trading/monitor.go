@@ -67,8 +67,9 @@ func (d *Desk) RunUntil(ctx context.Context, stop <-chan struct{}) {
 }
 func (d *Desk) poll(ctx context.Context) {
 	d.mu.Lock()
+	var expired P2POrder
 	if d.x.mode == Paper {
-		d.expireP2P(time.Now().UnixMilli())
+		expired, _ = d.expireP2P(time.Now().UnixMilli())
 	}
 	ids, keys, quotes := []string{}, []string{}, []string{}
 	for k := range d.s.Pending {
@@ -95,6 +96,7 @@ func (d *Desk) poll(ctx context.Context) {
 		}
 	}
 	d.mu.Unlock()
+	d.emitPaperP2P(expired)
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	job := func(fn func()) {
@@ -245,11 +247,8 @@ func (d *Desk) pollOrder(ctx context.Context, id string) {
 			}
 			return
 		}
-		o = next
-		if d.x.mode != Paper {
-			_, _ = d.send(ctx, o)
-			return
-		}
+		_, _ = d.dispatchReserved(ctx, next, b)
+		return
 	}
 	_, _ = d.match(o, b)
 }
@@ -518,9 +517,15 @@ func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execut
 		if ev.Kind != "exit" && ev.Kind != "scaleOut" {
 			continue
 		}
+		trigger := execution.StrategyExitActivity(p, ev, false)
+		trigger.Mode = d.x.mode
+		trigger.Original = new(model.ActivityPublication)
+		req.TriggerActivity = &trigger
+		d.emit("activity", trigger)
 		if remainder != "" {
 			canceled, e := d.cancel(ctx, d.x.mode, remainder)
 			if e != nil || canceled == nil || active(canceled.Status) {
+				d.emit("activity", execution.StrategyExitActivity(p, ev, true))
 				return errors.New("后台退出前无法取消剩余开仓委托")
 			}
 			remainder = ""
@@ -533,6 +538,9 @@ func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execut
 			req.ScaleOutStep = ev.ScaleOutIdx + 1
 		}
 		if _, _, err = d.exitPosition(ctx, req); err != nil || ev.Kind == "exit" {
+			if err != nil {
+				d.emit("activity", execution.StrategyExitActivity(p, ev, true))
+			}
 			return errors.Join(metricErr, err)
 		}
 	}

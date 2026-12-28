@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"binance-trader/internal/control"
 	"github.com/labstack/echo/v4"
 )
 
@@ -31,6 +32,18 @@ func sameOrigin(next echo.HandlerFunc) echo.HandlerFunc {
 // Install on the network listener. Local read-only use needs no credential.
 // No authorization secrets are returned in configuration or accepted in URLs.
 func ControlAccess(token string, liveEnabled bool) echo.MiddlewareFunc {
+	return accessGuard(token, liveEnabled, nil)
+}
+
+func bearer(r *http.Request) string {
+	v, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return ""
+	}
+	return v
+}
+
+func accessGuard(token string, liveEnabled bool, auth *control.Store) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			r := c.Request()
@@ -39,11 +52,22 @@ func ControlAccess(token string, liveEnabled bool) echo.MiddlewareFunc {
 			}
 			host, _, _ := net.SplitHostPort(r.RemoteAddr)
 			local := net.ParseIP(host).IsLoopback()
-			// 已提交的草稿回测结果只对具备提交权限的调用方开放。
-			controlled := r.Method != http.MethodGet || strings.HasPrefix(r.URL.Path, "/api/backtests/jobs")
-			if !local || (controlled && (liveEnabled || token != "")) {
-				if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
-					return jsonErr(c, 403, "操作需要控制令牌，请在风控中心授权")
+			configured := token != ""
+			if auth != nil {
+				configured = auth.Configured()
+				if r.Method == http.MethodPost && (c.Path() == "/api/control/unlock" || c.Path() == "/api/control/password" && !configured && local) {
+					return next(c) // handler verifies origin, connection and current credentials
+				}
+			}
+			// 草稿回测结果、消息订阅和外发正文仅对具备提交权限的调用方开放。
+			controlled := r.Method != http.MethodGet || strings.HasPrefix(r.URL.Path, "/api/backtests/jobs") || c.Path() == "/api/notifications"
+			if !local || (controlled && (liveEnabled || configured)) {
+				valid := token != "" && subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(token)) == 1
+				if auth != nil {
+					valid = auth.Valid(bearer(r))
+				}
+				if !valid {
+					return jsonErr(c, 403, control.ErrDenied.Error())
 				}
 			}
 			return next(c)

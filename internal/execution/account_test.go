@@ -11,6 +11,7 @@ import (
 
 	"binance-trader/internal/account"
 	"binance-trader/internal/config"
+	"binance-trader/internal/model"
 )
 
 type recordedAccount struct {
@@ -91,6 +92,12 @@ func TestExchangeRiskGateAndReset(t *testing.T) {
 func TestExchangeExitIsReadOnlyAndIdempotent(t *testing.T) {
 	m, _, _, s := safetyPrepare()
 	safetyOpen(t, m, s)
+	var got []model.Activity
+	m.onEvent = func(kind string, v any) {
+		if kind == "activity" {
+			got = append(got, v.(model.Activity))
+		}
+	}
 	p := m.Positions()[0]
 	a := testAccount()
 	at := p.EntryTS.Add(time.Millisecond)
@@ -170,6 +177,10 @@ func TestExchangeExitIsReadOnlyAndIdempotent(t *testing.T) {
 	n := requests.Load()
 	if m.ImportExit(ctx, safetySymbol, 2026) == nil || requests.Load() != n || len(m.Positions()) != 0 || !m.imported[orderKey(safetySymbol, 2026)] || m.Equity() <= 100000 {
 		t.Fatal("double credit or missing record")
+	}
+	if len(got) != 1 || got[0].Kind != "order.filled" || got[0].ClientID != "external-2026" || got[0].Side != "SELL" ||
+		got[0].Action != "CLOSE" || !got[0].TS.Equal(at) || got[0].Universe != "futures" || got[0].FilledQty != p.Qty {
+		t.Fatal("import must only report the verified external fill", got)
 	}
 	if m.Reconcile(ctx) != 0 || !m.Halted() {
 		t.Fatal("expected review gate")

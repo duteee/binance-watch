@@ -6,6 +6,8 @@ package account
 import (
 	"context"
 	"time"
+
+	"binance-trader/internal/network"
 )
 
 // Limits are in percentage points. Zero fields use 80%, 10%, 45s respectively.
@@ -16,6 +18,7 @@ type Limits struct {
 }
 
 type Config struct {
+	Network         network.Policy
 	APIBase, WSBase string
 	APIKey, Secret  string
 	Dir             string

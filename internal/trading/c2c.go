@@ -170,7 +170,8 @@ func (x *exchange) methods(ctx context.Context, side string) ([]P2PMethod, error
 }
 func (d *Desk) liveP2P(ctx context.Context, q P2PRequest) (P2PResult, error) {
 	out := P2PResult{Ads: []P2PAd{}, Orders: []P2POrder{}}
-	if q.Action != "HISTORY" && !d.agent {
+	p := d.permissions()
+	if q.Action != "HISTORY" && !p.P2PAgent {
 		return out, errors.New("未授权币安 P2P Agent 接口")
 	}
 	switch q.Action {
@@ -261,7 +262,7 @@ func (d *Desk) liveP2P(ctx context.Context, q P2PRequest) (P2PResult, error) {
 			return out, err
 		}
 	case "CREATE_AD", "REPRICE", "ONLINE", "OFFLINE", "CLOSE_AD", "REVIEW":
-		if !d.merchant || q.Confirm != "live-"+q.Action {
+		if !p.P2PMerchant || q.Confirm != "live-"+q.Action {
 			return out, errors.New("商家广告操作未授权或缺少明确确认")
 		}
 		return d.adCommand(ctx, q)
@@ -326,7 +327,8 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 			return P2PResult{}, err
 		}
 		d.mu.Unlock()
-		d.RecordAudit(model.AuditEvent{Kind: "P2P_REVIEW", Reason: q.ID})
+		a := d.tradeStatus(q.ID, model.Activity{Kind: "trade.p2p", Universe: "p2p", Status: "P2P_REVIEW", Reason: "已记录人工核对"})
+		d.recordTradeActivity(model.AuditEvent{Kind: "P2P_REVIEW", Reason: q.ID}, a)
 		out.Message = "已记录人工核对"
 		return out, err
 	}
@@ -334,6 +336,7 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 		return out, invalidC2C
 	}
 	status := map[string]int{"ONLINE": 1, "OFFLINE": 3, "CLOSE_AD": 4}[q.Action]
+	notice := P2PAd{Asset: q.Asset, Fiat: q.Fiat, Side: q.Side, Price: q.Price, Available: q.Amount}
 	var draft map[string]any
 	var update map[string]json.RawMessage
 	if q.Action == "REPRICE" {
@@ -387,6 +390,7 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 			if status == 1 && !q.matchesOffline(ad) {
 				return out, errors.New("请重新核对广告，仅支持上线已确认的固定价广告")
 			}
+			notice = ad
 			found = true
 		}
 		if !found {
@@ -406,6 +410,9 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 	}
 	d.routeMu.RLock()
 	defer d.routeMu.RUnlock()
+	if !d.permissions().P2PMerchant {
+		return out, errors.New("商家广告操作授权已关闭，未提交修改")
+	}
 	d.mu.Lock()
 	s := d.s.P2P
 	if s.Unknown != "" || s.Requests[q.RequestID] || exposure > 0 && (d.risk().Halted || exposure > d.cfg().Risk.MaxOrderUSDT) {
@@ -423,6 +430,7 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 	price := q.Price
 	if update != nil {
 		price = q.NewPrice
+		notice.Price = price
 	}
 	d.RecordAudit(model.AuditEvent{Kind: "P2P_REQUEST", TS: time.Now(), Symbol: q.Asset + "/" + q.Fiat, Qty: q.Amount, Price: price, Reason: q.Action + " " + q.RequestID, Detail: q.ID})
 	d.mu.Lock()
@@ -431,7 +439,18 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 	if storageFailed {
 		return P2PResult{}, errors.New("广告审计写入失败，未提交，请核对账本和我的广告")
 	}
-	if update != nil {
+	a := adActivity(notice)
+	a.Status, a.Reason = "P2P_REQUEST", "开始提交广告操作"
+	// Only the receipt can carry proof that we passed the pre-send gate.
+	submitted := d.tradeStatus(q.RequestID, a)
+	submitted.Original = new(model.ActivityPublication)
+	d.emit("activity", submitted)
+	revoked := !d.permissions().P2PMerchant
+	if revoked {
+		// No request was sent. Retain its ID and clear the review lock
+		// through the same durable path as a confirmed exchange response.
+		out.Message = "商家广告操作授权已关闭，未提交修改"
+	} else if update != nil {
 		var ok bool
 		_, err = d.x.c2c(ctx, c2cAgent+"ads/update", nil, update, &ok)
 		if err == nil && !ok {
@@ -457,6 +476,8 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 		out.Message = "广告状态已更新 " + q.ID
 	}
 	if err != nil {
+		a.Status, a.Reason = "UNKNOWN", "广告操作未确认，请核对我的广告，勿重复提交"
+		d.emit("activity", d.tradeStatus(q.RequestID, a))
 		return P2PResult{}, errors.New("广告操作未确认，请核对我的广告，不要重复提交")
 	}
 	d.mu.Lock()
@@ -466,6 +487,13 @@ func (d *Desk) adCommand(ctx context.Context, q P2PRequest) (P2PResult, error) {
 		s.Unknown = q.Action + "-" + q.RequestID
 	}
 	d.mu.Unlock()
-	d.RecordAudit(model.AuditEvent{Kind: "P2P_RESULT", Reason: q.RequestID, Detail: out.Message})
+	a.Status, a.Reason = "P2P_RESULT", "广告操作已收到回执，请核对广告状态"
+	if revoked {
+		a.Status, a.Reason = "CANCELED", out.Message
+		if err == nil {
+			err = errors.New(out.Message)
+		}
+	}
+	d.recordTradeActivity(model.AuditEvent{Kind: "P2P_RESULT", Reason: q.RequestID, Detail: out.Message}, d.tradeStatus(q.RequestID, a), submitted)
 	return out, err
 }

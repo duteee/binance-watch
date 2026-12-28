@@ -76,7 +76,7 @@ func (b *BinanceBroker) requireNoProtection(ctx context.Context, p model.Positio
 	return nil
 }
 
-func (b *BinanceBroker) cancelProtection(ctx context.Context, p model.Position, spotDust float64) error {
+func (b *BinanceBroker) cancelProtection(ctx context.Context, p model.Position, spotDust float64, onCancelled func(string)) error {
 	if !needsRemoteProtection(p, b.cfg.Market.Universe) {
 		return nil
 	}
@@ -119,6 +119,13 @@ func (b *BinanceBroker) cancelProtection(ctx context.Context, p model.Position, 
 	}
 	if !matched {
 		return errors.New("保护撤销后原仓位不存在，请先核对成交")
+	}
+	// A DELETE alone is insufficient. The original protection must have
+	// disappeared and the exchange position must still match in full.
+	if onCancelled != nil {
+		for _, id := range ids {
+			onCancelled(id)
+		}
 	}
 	return nil
 }

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"binance-trader/internal/network"
 	"binance-trader/internal/orderreport"
 )
 
@@ -57,13 +58,20 @@ type preflight struct {
 
 var _ Venue = (*binance)(nil)
 
+func LivePrivateHosts() []string {
+	return []string{strings.TrimPrefix(marginHost, "https://"), strings.TrimPrefix(futuresHost, "https://")}
+}
+
 // NewBinance performs no I/O. Only the two hard-coded HTTPS origins are used.
 // A caller must explicitly supply the trading account's HMAC key pair.
-func NewBinance(apiKey, secret string) (Venue, error) {
+func NewBinance(apiKey, secret string, policy network.Policy) (Venue, error) {
 	if apiKey == "" || secret == "" || strings.TrimSpace(apiKey) != apiKey || strings.ContainsAny(apiKey, "\r\n") || strings.TrimSpace(secret) == "" {
 		return nil, errors.New("缺少有效配对账户凭据")
 	}
-	return newClient(apiKey, secret, nil), nil
+	if err := policy.CheckPrivate(LivePrivateHosts()...); err != nil {
+		return nil, err
+	}
+	return newClient(apiKey, secret, policy.Transport(true)), nil
 }
 
 // The test transport maps the fixed production URLs to a local httptest server.
