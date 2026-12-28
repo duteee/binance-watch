@@ -49,27 +49,23 @@ func (b *binance) settlement(ctx context.Context, r Request, o order) (Result, e
 		}
 		return result, errors.New("交易所确认委托终止且未成交")
 	}
-	px, _ := nonnegative(o.AvgPrice)
-	quote := o.CumQuote
-	if !perpLeg(r.Leg) {
-		quote = o.CummulativeQuoteQty
-	}
-	if n, e := nonnegative(quote); e == nil && n > 0 {
-		px = n / q
-	}
 	weighted, fees := aggregate(o.Fills, r, result.ID, q, false)
+	if len(o.Fills) > 0 && !positive(weighted) {
+		return result, ErrUnknown
+	}
 	if fees == nil {
 		// A missing fee must not erase a confirmed exposure. Look up this
 		// order only, with a short time budget before the next hedge leg.
 		fills := b.trades(ctx, r, result.ID)
-		if p, f := aggregate(fills, r, result.ID, q, true); p > 0 {
+		if p, f := aggregate(fills, r, result.ID, q, true); len(fills) > 0 {
+			if !positive(p) || weighted > 0 && !orderreport.SamePrice(p, weighted) {
+				return result, ErrUnknown
+			}
 			weighted, fees = p, f
 		}
 	}
-	if weighted > 0 {
-		px = weighted
-	}
-	if !positive(px) || !same(px, r.Limit) && (side(r.Leg) == "BUY" && px > r.Limit || side(r.Leg) == "SELL" && px < r.Limit) {
+	px, ok := orderreport.LinearPrice(q, weighted, o.AvgPrice, o.CumQuote, o.CummulativeQuoteQty)
+	if !ok || !same(px, r.Limit) && (side(r.Leg) == "BUY" && px > r.Limit || side(r.Leg) == "SELL" && px < r.Limit) {
 		return result, ErrUnknown
 	}
 	result.Qty, result.Price = q, px
@@ -115,6 +111,9 @@ func aggregate(fills []fill, r Request, orderID string, total float64, lookup bo
 	complete := true
 	ids := map[string]bool{}
 	for _, f := range fills {
+		if f.Symbol != "" && f.Symbol != r.Symbol || f.OrderID != "" && f.OrderID.String() != orderID || f.IsIsolated {
+			return 0, nil
+		}
 		id := f.TradeID.String()
 		if lookup {
 			if f.OrderID.String() != orderID || f.Symbol != r.Symbol || f.IsIsolated {
@@ -153,7 +152,7 @@ func aggregate(fills []fill, r Request, orderID string, total float64, lookup bo
 		return 0, nil
 	}
 	if !complete {
-		return cost / q, nil
+		fees = nil
 	}
 	return cost / q, fees
 }

@@ -16,24 +16,35 @@ import (
 
 type RiskSnapshot struct {
 	ExchangeView
-	AsOf          time.Time           `json:"asOf"`
-	LastReconcile time.Time           `json:"lastReconcile"`
-	Locks         map[string]string   `json:"locks"`
-	Pending       []model.OrderIntent `json:"pending"`
-	Positions     []model.Position    `json:"positions"`
-	Equity        float64             `json:"equity"`
-	DayStart      float64             `json:"dayStart"`
-	Cash          float64             `json:"cash"`
-	DailyPnL      float64             `json:"dailyPnL"`
-	DailyLimit    float64             `json:"dailyLimit"`
-	Peak          float64             `json:"peak"`
-	DrawdownPct   float64             `json:"drawdownPct"`
-	Gross         float64             `json:"gross"`
-	Net           float64             `json:"net"`
-	Reserved      float64             `json:"reserved"`
-	Halted        bool                `json:"halted"`
-	Mode          string              `json:"mode"`
-	Universe      string              `json:"universe"`
+	AsOf          time.Time                     `json:"asOf"`
+	LastReconcile time.Time                     `json:"lastReconcile"`
+	Locks         map[string]string             `json:"locks"`
+	Pending       []model.OrderIntent           `json:"pending"`
+	Positions     []model.Position              `json:"positions"`
+	Equity        float64                       `json:"equity"`
+	DayStart      float64                       `json:"dayStart"`
+	Cash          float64                       `json:"cash"`
+	DailyPnL      float64                       `json:"dailyPnL"`
+	DailyLimit    float64                       `json:"dailyLimit"`
+	Peak          float64                       `json:"peak"`
+	DrawdownPct   float64                       `json:"drawdownPct"`
+	Gross         float64                       `json:"gross"`
+	Net           float64                       `json:"net"`
+	Reserved      float64                       `json:"reserved"`
+	SpotDust      map[string]model.SpotResidual `json:"spotDust,omitempty"`
+	Halted        bool                          `json:"halted"`
+	CanResume     bool                          `json:"canResume"`
+	BudgetWarning string                        `json:"budgetWarning,omitempty"`
+	Mode          string                        `json:"mode"`
+	Universe      string                        `json:"universe"`
+}
+
+// BudgetWarning 只提醒核对资金口径，不改变任何开平仓许可。
+func BudgetWarning(dayStart, dailyLimit, maxOrder float64) string {
+	if dayStart > 0 && (dailyLimit > dayStart || maxOrder > dayStart) {
+		return "单笔上限或日亏限额超过日初权益，请检查资金口径。"
+	}
+	return ""
 }
 
 func dailyLimit(c config.Config, base float64) float64 {
@@ -47,14 +58,19 @@ func dailyLimit(c config.Config, base float64) float64 {
 func (m *Manager) RiskSnapshot() RiskSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.rollDayLocked()
 	cfg := m.cfg()
-	m.checkLimitsLocked(cfg)
 	s := RiskSnapshot{AsOf: time.Now(), LastReconcile: m.lastReconcile, Locks: maps.Clone(m.locks), Equity: m.equityLocked(), DayStart: m.dayStart,
 		Cash: m.ledger.Cash(), Peak: m.peak, Halted: m.blockedLocked(), Mode: m.broker.Mode(), Universe: cfg.Market.Universe,
 		DailyLimit: dailyLimit(cfg, m.dayStart), Positions: []model.Position{}, Pending: []model.OrderIntent{}}
 	s.DailyPnL = s.Equity - s.DayStart
+	s.SpotDust = maps.Clone(m.spotDust)
+	for _, dust := range s.SpotDust {
+		s.Gross += dust.Cost
+		s.Net += dust.Cost
+	}
 	s.ExchangeView = m.accountViewLocked()
+	s.BudgetWarning = BudgetWarning(s.DayStart, s.DailyLimit, cfg.Risk.MaxOrderUSDT)
+	s.CanResume = s.Halted && m.resumeErrorLocked(s.ExchangeView) == nil
 	if why := s.ExchangeView.reason(); why != "" {
 		s.Locks["account"] = why
 		s.Halted = true
@@ -75,7 +91,7 @@ func (m *Manager) RiskSnapshot() RiskSnapshot {
 	}
 	for _, in := range m.pending {
 		if in.Kind == "OPEN" {
-			s.Reserved += in.Qty * in.RefPrice
+			s.Reserved += in.Qty * max(in.RefPrice, in.LimitPrice)
 		}
 		in.Signal = model.Signal{}
 		s.Pending = append(s.Pending, in)
@@ -91,6 +107,13 @@ func (m *Manager) blockedLocked() bool {
 func (m *Manager) Halted() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.blockedLocked() }
 
 func (m *Manager) checkLimitsLocked(cfg config.Config) {
+	if m.applyLimitsLocked(cfg) {
+		m.persistStateLocked()
+	}
+}
+
+// Settlement persists risk changes together with the execution report.
+func (m *Manager) applyLimitsLocked(cfg config.Config) bool {
 	eq := m.equityLocked()
 	changed := m.checkExchangeLocked(cfg)
 	if eq > m.peak {
@@ -108,17 +131,22 @@ func (m *Manager) checkLimitsLocked(cfg config.Config) {
 			m.nt.SendAsync("日亏熔断", m.locks["daily"])
 		}
 	}
-	if changed {
-		m.persistStateLocked()
-	}
+	return changed
 }
 
-func (m *Manager) setLock(key, reason string) {
+func (m *Manager) setLock(key, reason string) error {
 	m.mu.Lock()
 	m.locks[key] = reason
-	m.persistStateLocked()
+	err := m.persistStateLocked()
 	m.mu.Unlock()
 	m.auditControl(key + " " + reason)
+	return err
+}
+func (m *Manager) PauseEntries(reason string) error {
+	if err := m.setLock("manual", reason); err != nil {
+		return errors.New("已在内存中暂停开仓，暂停状态保存失败，请核查账本")
+	}
+	return nil
 }
 func (m *Manager) auditControl(reason string) {
 	m.RecordAudit(model.AuditEvent{Kind: "HALT", Symbol: "SYSTEM", Reason: reason})
@@ -129,33 +157,42 @@ func (m *Manager) auditControl(reason string) {
 }
 func (m *Manager) SetHalted(h bool, reason string) {
 	if h {
-		m.setLock("manual", reason)
+		_ = m.PauseEntries(reason)
 		return
 	}
 	_ = m.Resume(reason)
 }
-func (m *Manager) Resume(reason string) error {
-	m.mu.Lock()
-	m.rollDayLocked()
-	m.checkLimitsLocked(m.cfg())
-	if why := m.accountViewLocked().reason(); why != "" {
-		m.mu.Unlock()
+func (m *Manager) resumeErrorLocked(view ExchangeView) error {
+	if why := view.reason(); why != "" {
 		return fmt.Errorf("账户限制 %s", why)
 	}
 	if len(m.pending)+len(m.closing)+m.draining > 0 || m.locks["emergency"] != "" && len(m.positions) > 0 {
-		m.mu.Unlock()
 		return fmt.Errorf("尚有在途订单或紧急退出残仓")
 	}
 	for key, v := range m.locks {
 		if key != "manual" && key != "emergency" && key != "review" {
-			m.mu.Unlock()
 			return fmt.Errorf("禁止恢复，%s", v)
 		}
 	}
+	return nil
+}
+
+func (m *Manager) Resume(reason string) error {
+	m.mu.Lock()
+	m.rollDayLocked()
+	m.checkLimitsLocked(m.cfg())
+	if err := m.resumeErrorLocked(m.accountViewLocked()); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	before := maps.Clone(m.locks)
 	delete(m.locks, "manual")
 	delete(m.locks, "emergency")
 	delete(m.locks, "review")
 	err := m.persistStateLocked()
+	if err != nil {
+		maps.Copy(m.locks, before)
+	}
 	m.mu.Unlock()
 	if err == nil {
 		m.auditControl("人工恢复 " + reason)
@@ -291,9 +328,23 @@ func (m *Manager) Reconcile(ctx context.Context) int {
 		_, duplicate := remote[sym]
 		remote[sym] = ep
 		p := m.positions[sym]
+		if ep.Side == "SPOT" {
+			ep.Qty = remainingQty(ep.Qty, m.spotDust[sym].Qty)
+			if p == nil && ep.Qty == 0 && !duplicate {
+				continue
+			}
+		}
 		if duplicate || p == nil || !positive(ep.Qty) || math.Abs(ep.Qty-p.Qty) > 1e-9*max(p.Qty, ep.Qty) || (p.Side != ep.Side && !(p.Side == "LONG" && ep.Side == "SPOT")) {
 			m.locks["discrepancy:"+sym] = fmt.Sprintf("交易所 %s %s 数量 %g 与本地不符", sym, ep.Side, ep.Qty)
 			issues++
+		}
+	}
+	if m.cfg().Market.Universe == "spot" {
+		for sym := range m.spotDust {
+			if _, ok := remote[sym]; !ok && m.positions[sym] == nil {
+				m.locks["discrepancy:"+sym] = sym + " 交易所缺少账本零散余额"
+				issues++
+			}
 		}
 	}
 	for sym, p := range m.positions {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,69 @@ type mockRunnerBroker struct {
 	mode        string
 	rejectClose bool
 	orders      []string
+}
+
+type entryCounter struct {
+	strategyManager
+	sent int
+}
+
+func (c *entryCounter) OpenFromSignalWithSize(context.Context, model.Signal, float64) (*model.Order, error) {
+	c.sent++
+	return nil, fmt.Errorf("test dispatch")
+}
+
+func TestEntryRechecksAccountVersionBeforeDispatch(t *testing.T) {
+	db, err := store.OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dir := t.TempDir()
+	lib, err := strategyx.NewSQLiteStore(db.SQL(), dir, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := strategyx.DefaultStrategy(config.Default())
+	def.Enabled = true
+	if err := lib.Create(def); err != nil {
+		t.Fatal(err)
+	}
+	counter := &entryCounter{}
+	r := &liveRunner{mgr: counter, stratStore: lib, hub: api.NewHub()}
+	dispatch := func(want int) {
+		t.Helper()
+		sess := &liveSession{inFlightEntry: true}
+		r.executeEntry(t.Context(), sess, def, strategyx.Event{}, model.Signal{}, 100, nil)
+		if sess.inFlightEntry || counter.sent != want {
+			t.Fatalf("sent %d, want %d", counter.sent, want)
+		}
+	}
+	dispatch(1)
+	changed := *def
+	changed.Enabled = false
+	if err := lib.Save(&changed); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(1)
+	changed.Enabled = true
+	changed.Name += " v2"
+	if err := lib.Save(&changed); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(1)
+	def = &changed
+	dispatch(2)
+	r.stratStore, err = strategyx.NewSQLiteStore(db.SQL(), dir, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatch(2)
+	r.stratStore = lib
+	if err := lib.Delete(def.ID); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(2)
 }
 
 func (b *mockRunnerBroker) Mode() string { return b.mode }
@@ -84,6 +148,64 @@ func setupTestRunner(t *testing.T, br execution.Broker) (*liveRunner, *market.En
 	runner = newLiveRunner(eng, mgr, st, hub, nil, cfgMgr, stratStore)
 	t.Cleanup(runner.orders.Wait)
 	return runner, eng, mgr, stratStore
+}
+
+// No HTTP server, chart, snapshot publisher or WS listener is running. Removing
+// the symbol from the entry pool must still leave a working path to the broker.
+func TestHeadlessStrategyStopWithExitOnlyFeed(t *testing.T) {
+	for _, radar := range []bool{false, true} {
+		t.Run(fmt.Sprintf("radar=%v", radar), func(t *testing.T) {
+			ctx := context.Background()
+			br := &mockRunnerBroker{mode: "live"}
+			r, eng, mgr, _ := setupTestRunner(t, br)
+			const sym = "BTCUSDT"
+			now := time.Now().Truncate(time.Minute)
+			eng.SetUniverse([]model.SymbolMeta{{Symbol: sym, TickSize: .01, StepSize: .01}})
+			eng.OnTick(model.Tick{Symbol: sym, Price: 100, TS: now.Add(-6 * time.Minute)})
+			def := marketDefinition("close > 200")
+			def.Sources = nil
+			def.Exits = strategyx.ExitRules{StopLoss: &strategyx.PriceRule{Mode: "percent", Value: 2}}
+			raw, err := strategyx.FreezePolicy(def, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig := model.Signal{Symbol: sym, Price: 100, Side: "LONG", StrategyID: def.ID, ExitPolicy: raw}
+			if _, err := mgr.OpenFromSignalWithSize(ctx, sig, 1000); err != nil {
+				t.Fatal(err)
+			}
+			cfg := r.cfgMgr.Get()
+			cfg.Scanner = config.ScannerConfig{}
+			feeds := newFeedRunner(r.cfgMgr, eng, mgr, nil)
+			var events []model.RadarEvent
+			if radar {
+				cfg.Scanner.AlertDrop5mPct = 4
+				feeds.recordRadar = func(e model.RadarEvent) { events = append(events, e) }
+			}
+			if pool := feeds.installPool(nil, cfg, false); len(pool) != 1 || !pool[0].ExitOnly {
+				t.Fatal(pool)
+			}
+			r.reload()
+			s := r.sessions[def.ID+"|"+sym]
+			if s == nil || s.state.Position == nil {
+				t.Fatal("missing exit session")
+			}
+			// Model a fill that preceded the closed minute without waiting on wall time.
+			s.state.Position.EntryTime = now.Add(-2 * time.Minute).Unix()
+			source := feeds.target(nil)
+			source.OnTick(model.Tick{Symbol: sym, Price: 95, TS: now.Add(-time.Second)})
+			source.OnTick(model.Tick{Symbol: sym, Price: 94, TS: now})
+			if len(br.getOrders()) != 1 || radar && (len(events) != 1 || !slices.Equal(events[0].Tags, []string{"5m急跌"})) {
+				t.Fatalf("an alert must not dispatch orders: %+v, events=%+v", br.getOrders(), events)
+			}
+			r.tickAll(ctx)
+			r.orders.Wait()
+			r.tickAll(ctx)
+			r.orders.Wait()
+			if !slices.Equal(br.getOrders(), []string{"BUY", "SELL"}) || len(mgr.Positions()) != 0 {
+				t.Fatalf("expected one autonomous exit, orders=%v held=%v", br.getOrders(), mgr.Positions())
+			}
+		})
+	}
 }
 
 func TestLiveRunnerOnPositionClosedPreventsGhostReverse(t *testing.T) {

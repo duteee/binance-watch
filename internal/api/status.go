@@ -9,6 +9,8 @@ import (
 	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/model"
+	"binance-trader/internal/monitoring"
+	"binance-trader/internal/portfolios"
 )
 
 // balanceCache 实盘余额短周期缓存（避免状态接口每次打交易所账户接口）。
@@ -57,22 +59,31 @@ func (s *Server) Status(ctx context.Context) model.Status {
 // Capture the channel together with the configuration. Its balance cache is
 // replaced on every broker swap, including swaps without a version bump.
 type statusSource struct {
-	started time.Time
-	version int
-	cfg     config.Config
-	channel brokerBox
+	account       *portfolios.Session
+	started       time.Time
+	version       int
+	limitsVersion uint64
+	cfg           config.Config
+	channel       brokerBox
 }
 
 func (s *Server) statusSourceLocked() statusSource {
-	return statusSource{time.Now(), s.cfg.Version(), s.cfg.Get(), s.brokerVal.Load().(brokerBox)}
+	src := statusSource{started: time.Now(), version: s.cfg.Version(), cfg: s.cfg.Get(), channel: s.brokerVal.Load().(brokerBox)}
+	if s.accounts != nil {
+		src.limitsVersion = s.limitsVersion.Load()
+		src.account = s.accounts.Active()
+		src.cfg = src.account.Config(src.cfg)
+	}
+	return src
 }
 
 func (s *Server) sourceCurrentLocked(src statusSource) bool {
-	return src.version == s.cfg.Version() && src.channel.bal == s.brokerVal.Load().(brokerBox).bal
+	return (s.accounts == nil || s.accounts.Active() == src.account && src.limitsVersion == s.limitsVersion.Load()) &&
+		src.version == s.cfg.Version() && src.channel.bal == s.brokerVal.Load().(brokerBox).bal
 }
 
-func (s *Server) statusAndPositions(ctx context.Context, src statusSource) (model.Status, []model.Position) {
-	cfg, channel := src.cfg, src.channel
+// 只读取内存。无前端订阅时也可独立检测，无须调用余额接口或加载策略文件。
+func (s *Server) monitoringStatus(cfg config.Config, snapshot execution.RiskSnapshot) model.Status {
 	weightUsed, weightLimit := 0, cfg.Binance.WeightLimitPerMin
 	if v := s.weightUsed.Load(); v != nil {
 		weightUsed = v.(func() int)()
@@ -80,35 +91,102 @@ func (s *Server) statusAndPositions(ctx context.Context, src statusSource) (mode
 	if v := s.weightLimit.Load(); v != nil {
 		weightLimit = v.(func() int)()
 	}
+	st := model.Status{
+		Universe: cfg.Market.Universe,
+		FeedMode: s.feedMode.Load().(string), FeedStatus: s.feedStatus.Load().(string),
+		LastTickAgeMs: s.engine.LastTickAge().Milliseconds(), WeightPerMin: weightUsed, WeightLimit: weightLimit,
+		OpenPositions: len(snapshot.Positions), MaxOpenPositions: cfg.Risk.MaxOpenPositions,
+		DailyPnL: snapshot.DailyPnL, DailyLossLimit: snapshot.DailyLimit, BudgetWarning: snapshot.BudgetWarning,
+	}
+	st.Health = monitoring.Evaluate(st)
+	return st
+}
+
+func (s *Server) MonitoringStatus() (model.Status, bool) {
+	limits := s.limitsVersion.Load()
+	version := s.cfg.Version()
+	cfg := s.cfg.Get()
+	mgr := s.mgr
+	var account *portfolios.Session
+	if s.accounts != nil {
+		account = s.accounts.Active()
+		cfg, mgr = account.Config(cfg), account.Desk
+	}
+	st := s.monitoringStatus(cfg, mgr.RiskSnapshot())
+	if account != nil {
+		st.AccountID = account.ID
+		if s.accounts.Active() != account {
+			return st, false
+		}
+	}
+	return st, version == s.cfg.Version() && limits == s.limitsVersion.Load()
+}
+
+// MonitoringAccounts is independent of browser subscriptions and of the
+// foreground selector. Reading a desk snapshot never issues exchange requests.
+func (s *Server) MonitoringAccounts() ([]model.Status, bool) {
+	if s.accounts == nil {
+		st, ok := s.MonitoringStatus()
+		return []model.Status{st}, ok
+	}
+	limits, version := s.limitsVersion.Load(), s.cfg.Version()
+	cfg := s.cfg.Get()
+	sessions := s.accounts.Running()
+	out := make([]model.Status, 0, len(sessions))
+	for _, session := range sessions {
+		st := s.monitoringStatus(session.Config(cfg), session.Desk.RiskSnapshot())
+		st.AccountID, st.AccountName, st.ExecMode = session.ID, session.Name, session.Mode
+		out = append(out, st)
+	}
+	return out, version == s.cfg.Version() && limits == s.limitsVersion.Load()
+}
+
+func (s *Server) statusAndPositions(ctx context.Context, src statusSource) (model.Status, []model.Position) {
+	cfg, channel := src.cfg, src.channel
 	execMode := cfg.Execution.Mode
 	if channel.broker != nil {
 		execMode = channel.broker.Mode()
 	}
 	activeStrategies := 0
-	if s.stratStore != nil {
-		list, _ := s.stratStore.List()
+	mgr, strategies := s.mgr, s.stratStore
+	if src.account != nil {
+		mgr, strategies = src.account.Desk, src.account.Strategies
+	}
+	if strategies != nil {
+		list, _ := strategies.List()
 		for _, def := range list {
 			if def.Enabled && def.ValidateLiveTimeframe() == nil {
 				activeStrategies++
 			}
 		}
 	}
-	balance, source := channel.bal.balance(ctx, channel.broker, s.mgr.Cash)
-	snapshot := s.mgr.RiskSnapshot()
+	balance, source := channel.bal.balance(ctx, channel.broker, mgr.Cash)
+	snapshot := mgr.RiskSnapshot()
+	_, multi := s.tradingDesk()
+	if multi {
+		execMode = snapshot.Mode
+		balance = snapshot.Cash - snapshot.Reserved
+		source = "shadow"
+		if execMode == "paper" {
+			source = "paper"
+		}
+	}
 	var pairMode string
 	if s.pair != nil {
 		pairMode = s.pair.Mode()
 	}
-	return model.Status{BalanceSource: source, PairMode: pairMode,
-		Running: true, Halted: snapshot.Halted,
-		FeedMode: s.feedMode.Load().(string), FeedStatus: s.feedStatus.Load().(string),
-		LastTickAgeMs: s.engine.LastTickAge().Milliseconds(), WeightPerMin: weightUsed, WeightLimit: weightLimit,
-		BalanceUSDT: balance, EquityUSDT: snapshot.Equity,
-		DailyPnL: snapshot.DailyPnL, DailyLossLimit: snapshot.DailyLimit,
-		OpenPositions: len(snapshot.Positions), ActiveStrategies: activeStrategies, Monitored: len(s.engine.Metas()),
-		Universe: cfg.Market.Universe, ExecMode: execMode,
-		ConfigVersion: src.version, TS: src.started,
-	}, snapshot.Positions
+	st := s.monitoringStatus(cfg, snapshot)
+	if src.account != nil {
+		st.AccountID, st.AccountName, st.AccountRevision = src.account.ID, src.account.Name, src.account.Revision
+	}
+	st.BalanceSource, st.PairMode, st.MultiMarket = source, pairMode, multi
+	st.Running, st.Halted = true, snapshot.Halted
+	_, st.ManuallyPaused = snapshot.Locks["manual"]
+	_, st.EmergencyHalted = snapshot.Locks["emergency"]
+	st.BalanceUSDT, st.EquityUSDT = balance, snapshot.Equity
+	st.ActiveStrategies, st.Monitored = activeStrategies, len(s.engine.Metas())
+	st.ExecMode, st.ConfigVersion, st.TS = execMode, src.version, src.started
+	return st, snapshot.Positions
 }
 
 type terminalFrame struct {
@@ -128,9 +206,16 @@ func (s *Server) terminalSnapshot(ctx context.Context) (terminalFrame, bool) {
 	cfg := src.cfg
 	held := make(map[string]bool, len(positions))
 	for _, p := range positions {
+		if p.Universe != "" && p.Universe != cfg.Market.Universe {
+			continue
+		}
 		held[p.Symbol] = true
 	}
-	symbols := s.engine.Snapshots(time.Now(), cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), held)
+	now := time.Now()
+	symbols := s.engine.Snapshots(now, cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), held)
+	if src.account != nil {
+		src.account.Signals.Apply(symbols, cfg.Market.Universe, now)
+	}
 	if !s.changeMu.TryLock() {
 		return terminalFrame{}, false
 	}

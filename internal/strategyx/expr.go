@@ -2,245 +2,403 @@ package strategyx
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/expr-lang/expr"
+	"github.com/expr-lang/expr/ast"
+	"github.com/expr-lang/expr/checker"
+	"github.com/expr-lang/expr/compiler"
+	"github.com/expr-lang/expr/conf"
+	"github.com/expr-lang/expr/file"
+	"github.com/expr-lang/expr/parser"
+	"github.com/expr-lang/expr/parser/utils"
+	"github.com/expr-lang/expr/vm"
 )
 
-// 表达式模式：条件写成字符串，例：
-//
-//	crossUp(maS(5), maS(20)) && changePct(1) >= 3 && volumeRatio(60) > 2
-//
-// 变量：idx/i（当前bar下标）、close/open/high/low/volume、prevClose，外加 Extra 快照
-// 变量（spreadPct 等实盘上下文）。指标函数默认返回当前 bar 的标量值（ma(5)）；
-// 带 S 后缀的变体（maS(5)）返回整列序列，供 crossUp/crossDown 与 [idx] 索引使用。
-// 无 IO/无反射面，编译期校验函数名。
-type exprHolder struct {
-	ev  *Evaluator
-	idx int
+// 公式只向 expr 的虚拟机提供标量和布尔值。历史序列仅由编译器识别，
+// 不能通过切片、反射、容器或内置集合函数绕过下标和预热检查。
+const (
+	maxFormulaBytes     = 4096
+	maxFormulaNodes     = 256
+	maxFormulaVariables = 64
+)
+
+type formulaScope struct {
+	inputs      marketInputs
+	def         *Strategy
+	outputs     map[string]formulaOutput
+	variables   map[string]*compiledExpr
+	visiting    map[string]bool
+	seriesByKey map[string]*formulaSeries
 }
 
-func defaultExprEnv() map[string]any {
-	return map[string]any{
-		"idx": 0, "i": 0,
-		"open": 0.0, "high": 0.0, "low": 0.0, "close": 0.0, "volume": 0.0,
-		"prevClose": 0.0,
-		"spreadPct": 0.0, "quoteVolume24h": 0.0, "change24hPct": 0.0,
+type formulaOutput struct {
+	def   IndicatorDef
+	index int
+}
+
+func newFormulaScope(def *Strategy) (*formulaScope, error) {
+	return prepareFormulas(def, false)
+}
+
+func prepareFormulas(def *Strategy, exitsOnly bool) (*formulaScope, error) {
+	if len(def.Variables) > maxFormulaVariables {
+		return nil, fmt.Errorf("variables: max %d", maxFormulaVariables)
 	}
+	s := &formulaScope{
+		def:         def,
+		outputs:     make(map[string]formulaOutput),
+		variables:   make(map[string]*compiledExpr),
+		visiting:    make(map[string]bool),
+		seriesByKey: make(map[string]*formulaSeries),
+	}
+	for _, d := range ListIndicators() {
+		for i, name := range d.ExprNames {
+			if _, dup := s.outputs[name]; dup {
+				return nil, fmt.Errorf("duplicate indicator formula name %q", name)
+			}
+			s.outputs[name] = formulaOutput{d, i}
+		}
+	}
+	for _, alias := range []string{"sma", "SMA"} {
+		s.outputs[alias] = s.outputs["ma"]
+	}
+	if err := s.prepareInputs(exitsOnly); err != nil {
+		return nil, err
+	}
+	// 历史持仓可能包含与离场无关的旧参数或草稿公式，只校验被离场实际引用的依赖。
+	if exitsOnly {
+		return s, nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(def.Params)) {
+		if !validFormulaName(name) || !formulaFinite(def.Params[name]) {
+			return nil, fmt.Errorf("params.%s: expected valid name and finite number", name)
+		}
+	}
+	names := slices.Sorted(maps.Keys(def.Variables))
+	for _, name := range names {
+		if !validFormulaName(name) || s.reserved(name) {
+			return nil, fmt.Errorf("variables.%s: invalid or reserved name", name)
+		}
+	}
+	// 深度优先编译保证正向引用可用，也检查未被规则引用的变量。
+	for _, name := range names {
+		if _, err := s.variable(name); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+func validFormulaName(name string) bool {
+	return len(name) <= 64 && !strings.Contains(name, "$") && utils.IsValidIdentifier(name)
+}
+
+func (s *formulaScope) reserved(name string) bool {
+	switch name {
+	case "true", "false", "nil", "let", "if", "else", "and", "or", "not", "in", "matches", "contains", "startsWith", "endsWith",
+		"idx", "i", "prevClose", "entryPrice", "barsHeld", "pnlPct", "isLong", "isShort", "peak", "trough", "scaledOut",
+		"crossUp", "crossDown", "smaOn", "smaOnS", "emaOn", "emaOnS", "len", "first", "last":
+		return true
+	}
+	_, indicator := s.outputs[strings.TrimSuffix(name, "S")]
+	_, scalar := s.outputs[name]
+	return indicator || scalar || numericFunctions[name] != nil || name == "min" || name == "max"
+}
+
+func (s *formulaScope) variable(name string) (*compiledExpr, error) {
+	if v := s.variables[name]; v != nil {
+		return v, nil
+	}
+	src, ok := s.def.Variables[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown variable %q", name)
+	}
+	if !validFormulaName(name) || s.reserved(name) {
+		return nil, fmt.Errorf("variables.%s: invalid or reserved name", name)
+	}
+	if s.visiting[name] {
+		return nil, fmt.Errorf("cyclic variable reference %q", name)
+	}
+	s.visiting[name] = true
+	v, err := s.build(src)
+	delete(s.visiting, name)
+	if err != nil {
+		return nil, fmt.Errorf("variables.%s: %w", name, err)
+	}
+	s.variables[name] = v
+	return v, nil
 }
 
 func compileExprStr(src string) (*compiledExpr, error) {
-	h := &exprHolder{}
-	opts := append([]expr.Option{expr.Env(defaultExprEnv())}, h.options()...)
-	prog, err := expr.Compile(src, opts...)
+	s, err := newFormulaScope(&Strategy{})
 	if err != nil {
 		return nil, err
 	}
-	return &compiledExpr{prog: prog, holder: h, src: src}, nil
+	return s.compile(src)
+}
+
+func (s *formulaScope) compile(src string) (*compiledExpr, error) {
+	ce, err := s.compileExit(src)
+	if err == nil && ce.holder.needsPosition {
+		return nil, fmt.Errorf("position values are only available in exit expressions")
+	}
+	return ce, err
+}
+
+func (s *formulaScope) compileExit(src string) (*compiledExpr, error) {
+	ce, err := s.build(src)
+	if err != nil {
+		return nil, err
+	}
+	if ce.prog.Node().Type().Kind() != reflect.Bool {
+		return nil, fmt.Errorf("expression must return bool")
+	}
+	return ce, nil
+}
+
+type formulaBuilder struct {
+	*formulaScope
+	cfg      *conf.Config
+	source   file.Source
+	holder   *exprHolder
+	branches []*ast.ConditionalNode
+	visited  int
+}
+
+func (s *formulaScope) build(src string) (*compiledExpr, error) {
+	if len(src) > maxFormulaBytes || strings.TrimSpace(src) == "" {
+		return nil, fmt.Errorf("formula must contain 1..%d bytes", maxFormulaBytes)
+	}
+	cfg := conf.New(map[string]any{})
+	cfg.MaxNodes = maxFormulaNodes
+	expr.DisableAllBuiltins()(cfg)
+	cfg.Builtins = nil
+	tree, err := parser.ParseWithConfig(src, cfg)
+	if err != nil {
+		return nil, err
+	}
+	b := &formulaBuilder{formulaScope: s, cfg: cfg, source: tree.Source, holder: &exprHolder{}}
+	if err := b.lower(&tree.Node); err != nil {
+		return nil, err
+	}
+	t, err := checker.Check(tree, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if t.Kind() != reflect.Bool && t.Kind() != reflect.Float64 {
+		return nil, fmt.Errorf("formula must return a number or bool")
+	}
+	for _, branch := range b.branches {
+		if branch.Exp1.Type() != branch.Exp2.Type() {
+			return nil, fmt.Errorf("conditional branches must have the same type")
+		}
+	}
+	prog, err := compiler.Compile(tree, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &compiledExpr{holder: b.holder, prog: prog, src: src}, nil
+}
+
+// 每个程序有自己的持有器。变量程序间没有环，按需求值，短路分支不读取缺失数据。
+// 逻辑运算的两侧分别编译，与同一份只读求值上下文绑定。左侧缺数据时，
+// 右侧的真可确定 OR，右侧的假可确定 AND，避免交换条件顺序改变结果。
+func (b *formulaBuilder) logical(node *ast.Node, n *ast.BinaryNode) error {
+	operand := func(child ast.Node) (*vm.Program, error) {
+		tree := &parser.Tree{Node: child, Source: b.source}
+		t, err := checker.Check(tree, b.cfg)
+		if err != nil {
+			return nil, err
+		}
+		if t.Kind() != reflect.Bool {
+			return nil, fmt.Errorf("%s expects two boolean conditions", n.Operator)
+		}
+		return compiler.Compile(tree, b.cfg)
+	}
+	left, err := operand(n.Left)
+	if err != nil {
+		return err
+	}
+	right, err := operand(n.Right)
+	if err != nil {
+		return err
+	}
+	decisive := n.Operator == "||" || n.Operator == "or"
+	b.read(node, true, func(f *formulaFrame) (any, error) {
+		l, lerr := expr.Run(left, nil)
+		if lerr == nil && l == decisive {
+			return decisive, nil
+		}
+		r, rerr := expr.Run(right, nil)
+		if lerr == nil {
+			return r, rerr
+		}
+		if rerr == nil && r == decisive {
+			f.ev.warnExpr(lerr)
+			return decisive, nil
+		}
+		return nil, lerr
+	})
+	return nil
+}
+
+// 缓存只存活于一次规则求值，避免同一根 K 线重新绑定持仓或快照后读到旧值。
+type exprHolder struct {
+	inputs         marketInputs
+	seedBars       int
+	windowRelative bool
+	frame          *formulaFrame
+	needsPosition  bool
+	needsSnapshot  bool
+	history        int
+}
+
+type formulaFrame struct {
+	ev   *Evaluator
+	idx  int
+	memo map[*compiledExpr]formulaResult
+}
+
+func (ce *compiledExpr) run(f *formulaFrame) (any, error) {
+	ce.mu.Lock()
+	defer ce.mu.Unlock()
+	ce.holder.frame = f
+	defer func() { ce.holder.frame = nil }()
+	return expr.Run(ce.prog, nil)
 }
 
 func (ce *compiledExpr) eval(ev *Evaluator, idx int) (bool, error) {
-	ce.mu.Lock()
-	defer ce.mu.Unlock()
-	ce.holder.ev = ev
-	ce.holder.idx = idx
-	if idx < 0 || idx >= len(ev.Candles) {
-		return false, nil
+	if ev == nil || idx < 0 || idx >= len(ev.Candles) {
+		return false, fmt.Errorf("bar %d unavailable", idx)
 	}
-	c := ev.Candles[idx]
-	env := map[string]any{
-		"idx": idx, "i": idx,
-		"open": c.Open, "high": c.High, "low": c.Low, "close": c.Close, "volume": c.Vol,
-		"prevClose": c.Open,
-		"spreadPct": math.NaN(), "quoteVolume24h": math.NaN(), "change24hPct": math.NaN(),
-	}
-	if idx > 0 {
-		env["prevClose"] = ev.Candles[idx-1].Close
-	}
-	for k, v := range ev.Extra {
-		env[k] = v
-	}
-	out, err := expr.Run(ce.prog, env)
+	out, err := ce.run(&formulaFrame{ev: ev, idx: idx})
 	if err != nil {
 		return false, err
 	}
-	b, ok := out.(bool)
+	v, ok := out.(bool)
 	if !ok {
 		return false, fmt.Errorf("expression must return bool, got %T", out)
 	}
-	return b, nil
+	return v, nil
 }
 
-// ---- 闭包函数集（经持有器读当前评估器） ----
+type formulaResult struct {
+	value any
+	err   error
+}
 
-func (h *exprHolder) seriesFunc(indicator string, paramNames []string, outIdx int) func(...any) (any, error) {
-	return func(args ...any) (any, error) {
-		if h.ev == nil {
-			return nil, fmt.Errorf("expr evaluator not bound")
-		}
-		params := map[string]float64{}
-		for i, name := range paramNames {
-			if i < len(args) {
-				v, err := toFloat(args[i])
-				if err != nil {
-					return nil, err
-				}
-				params[name] = v
+func (f *formulaFrame) variable(v *compiledExpr) (any, error) {
+	if saved, ok := f.memo[v]; ok {
+		return saved.value, saved.err
+	}
+	val, err := v.run(f)
+	if f.memo == nil {
+		f.memo = make(map[*compiledExpr]formulaResult)
+	}
+	f.memo[v] = formulaResult{val, err}
+	return val, err
+}
+
+func formulaFinite(n float64) bool { return !math.IsNaN(n) && !math.IsInf(n, 0) }
+
+func formulaNumber(n float64) (any, error) {
+	if !formulaFinite(n) {
+		return nil, fmt.Errorf("公式运算结果不是有限数")
+	}
+	return n, nil
+}
+
+// 用有类型的只读函数替换原节点，保留原表达式的位置供 VM 报错。
+func (b *formulaBuilder) bind(node *ast.Node, signature any, fn func(...any) (any, error), args ...ast.Node) {
+	name := fmt.Sprintf("__read%d", len(b.cfg.Functions))
+	expr.Function(name, fn, signature)(b.cfg)
+	ast.Patch(node, &ast.CallNode{Callee: &ast.IdentifierNode{Value: name}, Arguments: args})
+}
+
+func (b *formulaBuilder) read(node *ast.Node, boolean bool, fn func(*formulaFrame) (any, error)) {
+	h := b.holder
+	var signature any = new(func() float64)
+	if boolean {
+		signature = new(func() bool)
+	}
+	b.bind(node, signature, func(...any) (any, error) { return fn(h.frame) })
+}
+
+func (b *formulaBuilder) identifier(node *ast.Node, name string) error {
+	switch name {
+	case "idx", "i":
+		b.holder.windowRelative = true
+		b.read(node, false, func(f *formulaFrame) (any, error) { return float64(f.idx), nil })
+	case "prevClose":
+		b.holder.noteWindow(2)
+		b.read(node, false, func(f *formulaFrame) (any, error) {
+			if f.idx == 0 {
+				return nil, fmt.Errorf("缺少前一根 K 线，无法读取 prevClose")
 			}
+			return formulaNumber(f.ev.Candles[f.idx-1].Close)
+		})
+	case "entryPrice", "barsHeld", "pnlPct", "isLong", "isShort", "peak", "trough":
+		b.holder.needsPosition = true
+		b.read(node, name == "isLong" || name == "isShort", func(f *formulaFrame) (any, error) { return f.positionValue(name) })
+	default:
+		if strings.HasPrefix(name, "$") {
+			v, ok := b.def.Params[name[1:]]
+			if !ok || !formulaFinite(v) {
+				return fmt.Errorf("unknown strategy param %q", name)
+			}
+			ast.Patch(node, &ast.FloatNode{Value: v})
+			return nil
 		}
-		ser, _, err := h.ev.series(indicator, withDefaults(indicator, params))
+		if out, ok := b.outputs[name]; ok && len(out.def.Params) == 0 {
+			return b.indicator(node, name, nil)
+		}
+		if dep, ok := b.inputs[name]; ok {
+			return b.readInput(node, dep)
+		}
+		v, err := b.variable(name)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if outIdx >= len(ser) {
-			return nil, fmt.Errorf("indicator %s output %d unavailable", indicator, outIdx)
-		}
-		return ser[outIdx], nil
+		b.holder.needsPosition = b.holder.needsPosition || v.holder.needsPosition
+		b.holder.needsSnapshot = b.holder.needsSnapshot || v.holder.needsSnapshot
+		b.holder.inputs.merge(v.holder.inputs)
+		b.holder.noteWindow(v.holder.history)
+		b.read(node, v.prog.Node().Type().Kind() == reflect.Bool, func(f *formulaFrame) (any, error) {
+			return f.variable(v)
+		})
 	}
+	return nil
 }
 
-func withDefaults(indicator string, params map[string]float64) map[string]float64 {
-	def, ok := indicatorDef(indicator)
-	if !ok {
-		return params
+func (f *formulaFrame) positionValue(name string) (any, error) {
+	p := f.ev.position
+	if p == nil || p.EntryPrice <= 0 || !formulaFinite(p.EntryPrice) || (p.Side != SideLong && p.Side != SideShort) {
+		return nil, fmt.Errorf("缺少有效持仓信息")
 	}
-	out := make(map[string]float64, len(def.Params))
-	for _, p := range def.Params {
-		out[p.Name] = p.Default
-	}
-	for k, v := range params {
-		out[k] = v
-	}
-	return out
-}
-
-func toFloat(v any) (float64, error) {
-	switch t := v.(type) {
-	case float64:
-		return t, nil
-	case int:
-		return float64(t), nil
-	case int64:
-		return float64(t), nil
-	}
-	return 0, fmt.Errorf("expected number, got %T", v)
-}
-
-func (h *exprHolder) options() []expr.Option {
-	cross := func(up bool) func(...any) (any, error) {
-		return func(args ...any) (any, error) {
-			if len(args) != 2 {
-				return nil, fmt.Errorf("crossUp/crossDown expect 2 series args")
-			}
-			a, ok1 := args[0].([]float64)
-			b, ok2 := args[1].([]float64)
-			if !ok1 || !ok2 || h.idx <= 0 || h.idx >= len(a) || h.idx >= len(b) {
-				return false, nil
-			}
-			if up {
-				return a[h.idx-1] <= b[h.idx-1] && a[h.idx] > b[h.idx], nil
-			}
-			return a[h.idx-1] >= b[h.idx-1] && a[h.idx] < b[h.idx], nil
+	switch name {
+	case "isLong":
+		return p.Side == SideLong, nil
+	case "isShort":
+		return p.Side == SideShort, nil
+	case "entryPrice":
+		return p.EntryPrice, nil
+	case "barsHeld":
+		return float64(max(0, f.idx-p.EntryIdx)), nil
+	case "pnlPct":
+		return formulaNumber(pnlPctOf(p.Side, p.EntryPrice, f.ev.Candles[f.idx].Close))
+	case "peak":
+		if p.Peak > 0 {
+			return formulaNumber(p.Peak)
+		}
+	case "trough":
+		if p.Trough > 0 {
+			return formulaNumber(p.Trough)
 		}
 	}
-	// 标量版（默认，取当前 bar 值）+ S 后缀序列版（供 crossUp 与索引）成对注册。
-	type indSpec struct {
-		name, indicator string
-		params          []string
-		outIdx          int
-	}
-	specs := []indSpec{
-		{"ma", "ma", []string{"period"}, 0},
-		{"ema", "ema", []string{"period"}, 0},
-		{"rsi", "rsi", []string{"period"}, 0},
-		{"atr", "atr", []string{"period"}, 0},
-		{"macdDif", "macd", []string{"fast", "slow", "signal"}, 0},
-		{"macdDea", "macd", []string{"fast", "slow", "signal"}, 1},
-		{"macdHist", "macd", []string{"fast", "slow", "signal"}, 2},
-		{"kdjK", "kdj", []string{"period"}, 0},
-		{"kdjD", "kdj", []string{"period"}, 1},
-		{"kdjJ", "kdj", []string{"period"}, 2},
-		{"bollUpper", "bollinger", []string{"period", "mult"}, 0},
-		{"bollMid", "bollinger", []string{"period", "mult"}, 1},
-		{"bollLower", "bollinger", []string{"period", "mult"}, 2},
-		{"changePct", "changePct", []string{"window"}, 0},
-		{"highest", "highest", []string{"window"}, 0},
-		{"lowest", "lowest", []string{"window"}, 0},
-		{"volatility", "volatility", []string{"window"}, 0},
-		{"volumeRatio", "volumeRatio", []string{"window"}, 0},
-	}
-	opts := make([]expr.Option, 0, len(specs)*2+9)
-	for _, sp := range specs {
-		seriesFn := h.seriesFunc(sp.indicator, sp.params, sp.outIdx)
-		opts = append(opts,
-			expr.Function(sp.name, h.scalarOf(seriesFn)),
-			expr.Function(sp.name+"S", seriesFn),
-		)
-	}
-	volSeries := h.seriesFunc("volume", nil, 0)
-	volMASeries := func(args ...any) (any, error) {
-		period := 20
-		if len(args) > 0 {
-			v, err := toFloat(args[0])
-			if err != nil {
-				return nil, err
-			}
-			period = int(v)
-		}
-		if h.ev == nil {
-			return nil, fmt.Errorf("expr evaluator not bound")
-		}
-		ser, _, err := h.ev.series("volume", nil)
-		if err != nil {
-			return nil, err
-		}
-		if len(ser) == 0 {
-			return nil, fmt.Errorf("empty volume series")
-		}
-		return smaSeries(ser[0], period), nil
-	}
-	nestedSeries := func(fn func([]float64, int) []float64) func(...any) (any, error) {
-		return func(args ...any) (any, error) {
-			if len(args) != 2 {
-				return nil, fmt.Errorf("smaOn/emaOn expect (series, period)")
-			}
-			ser, ok := args[0].([]float64)
-			if !ok {
-				return nil, fmt.Errorf("first arg must be series ([]float64), got %T", args[0])
-			}
-			p, err := toFloat(args[1])
-			if err != nil || int(p) < 1 {
-				return nil, fmt.Errorf("period must be >= 1")
-			}
-			return fn(ser, int(p)), nil
-		}
-	}
-	opts = append(opts,
-		expr.Function("sma", h.scalarOf(h.seriesFunc("ma", []string{"period"}, 0))),
-		expr.Function("volumeS", volSeries),
-		expr.Function("volMA", h.scalarOf(volMASeries)),
-		expr.Function("volMAS", volMASeries),
-		expr.Function("smaOn", h.scalarOf(nestedSeries(smaSeries))),
-		expr.Function("smaOnS", nestedSeries(smaSeries)),
-		expr.Function("emaOn", h.scalarOf(nestedSeries(emaSeries))),
-		expr.Function("emaOnS", nestedSeries(emaSeries)),
-		expr.Function("crossUp", cross(true)),
-		expr.Function("crossDown", cross(false)),
-	)
-	return opts
-}
-
-// scalarOf 将序列函数包装为「当前 bar 标量」函数（越界/预热 NaN 透传，比较自然为假）。
-func (h *exprHolder) scalarOf(seriesFn func(...any) (any, error)) func(...any) (any, error) {
-	return func(args ...any) (any, error) {
-		v, err := seriesFn(args...)
-		if err != nil {
-			return nil, err
-		}
-		ser, ok := v.([]float64)
-		if !ok || h.idx < 0 || h.idx >= len(ser) {
-			return math.NaN(), nil
-		}
-		return ser[h.idx], nil
-	}
+	return nil, fmt.Errorf("缺少持仓字段 %s", name)
 }

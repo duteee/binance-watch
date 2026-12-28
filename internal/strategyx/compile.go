@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -11,8 +12,12 @@ import (
 )
 
 // CompiledStrategy 策略编译产物：参数引用已解析、指标参数已校验、表达式已编译。
-// 回测与实盘共用；并发评估表达式时以 exprMu 串行（函数闭包绑定运行时持有器）。
+// 回测与实盘共用；并发评估表达式时按表达式加锁（函数闭包绑定运行时持有器）。
 type CompiledStrategy struct {
+	inputs              marketInputs
+	exitInputs          marketInputs
+	Warnings            []string
+	FrozenWarning       string // 仅旧持仓恢复时使用，非空时禁止新增仓位。
 	Def                 *Strategy
 	ActivationCond      *CompiledCondition
 	ActivationExpr      *compiledExpr
@@ -32,6 +37,13 @@ type CompiledRule struct {
 	Expr        *compiledExpr
 	Confirm     *CompiledCondition
 	ConfirmExpr *compiledExpr
+	Stages      []CompiledStage
+}
+
+type CompiledStage struct {
+	Stage EntryStage
+	When  *CompiledCondition
+	Expr  *compiledExpr
 }
 
 // compiledExpr 表达式程序 + 运行时持有器（函数闭包在求值时经持有器取当前评估器/下标）。
@@ -43,19 +55,22 @@ type compiledExpr struct {
 }
 
 type CompiledCondition struct {
-	Kind     string // atom | all | any | not
+	Kind     string // atom | expr | all | any | not
+	Expr     *compiledExpr
 	Atom     *CompiledAtom
 	Children []*CompiledCondition
 	Child    *CompiledCondition
 }
 
 type CompiledAtom struct {
-	Indicator string
-	Params    map[string]float64
-	OutputIdx int
-	Output    string
-	Op        string
-	BarsAgo   int
+	Indicator    string
+	Params       map[string]float64
+	OutputIdx    int
+	Output       string
+	Op           string
+	BarsAgo      int
+	LeftBarsAgo  int
+	RightBarsAgo int
 	// 右值三选一
 	Const          float64
 	IsConst        bool
@@ -78,6 +93,10 @@ var opSymbol = map[string]string{
 
 // Compile 校验并编译策略定义；错误带字段路径信息。
 func Compile(def *Strategy) (*CompiledStrategy, error) {
+	return compileStrategy(def, false)
+}
+
+func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 	if def == nil {
 		return nil, fmt.Errorf("strategy is nil")
 	}
@@ -112,29 +131,15 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 		return nil, fmt.Errorf("position.allowPyramid is not supported yet (single position per symbol)")
 	}
 
-	cs := &CompiledStrategy{Def: def, EntryByIdx: map[string]int{}}
-	atomBudget := 0
-	// compileCondPair 校验并编译二选一（Condition 条件树 / Expr 表达式），复用在统一与分多空激活分支。
-	compileCondPair := func(cond *Condition, exprStr, path string) (*CompiledCondition, *compiledExpr, error) {
-		if cond != nil && exprStr != "" {
-			return nil, nil, fmt.Errorf("%s: cannot set both condition tree and expression", path)
-		}
-		if cond != nil {
-			cc, err := compileCondition(cond, def.Params, 0, &atomBudget)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", path, err)
-			}
-			return cc, nil, nil
-		}
-		if exprStr != "" {
-			ce, err := compileExprStr(exprStr)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%sExpr: %w", path, err)
-			}
-			return nil, ce, nil
-		}
-		return nil, nil, nil
+	if err := validateEligibility(def); err != nil {
+		return nil, err
 	}
+	formulas, err := prepareFormulas(def, exitsOnly)
+	if err != nil {
+		return nil, err
+	}
+	cs := &CompiledStrategy{Def: def, EntryByIdx: map[string]int{}}
+	conditions := conditionCompiler{params: def.Params, compileExpr: formulas.compile}
 
 	hasActEntry := false
 	if act := def.Activation; act != nil {
@@ -157,7 +162,7 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 			return nil, fmt.Errorf("activation must set when/whenExpr or at least one of longWhen/shortWhen")
 		}
 		if hasUnified {
-			cc, ce, err := compileCondPair(act.When, act.WhenExpr, "activation.when")
+			cc, ce, err := conditions.pair(act.When, act.WhenExpr, "activation.when")
 			if err != nil {
 				return nil, err
 			}
@@ -168,14 +173,14 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 				return nil, fmt.Errorf("activation.entrySide %q cannot force a single side with longWhen/shortWhen (use AUTO or NONE)", act.EntrySide)
 			}
 			if hasLong {
-				cc, ce, err := compileCondPair(act.LongWhen, act.LongWhenExpr, "activation.longWhen")
+				cc, ce, err := conditions.pair(act.LongWhen, act.LongWhenExpr, "activation.longWhen")
 				if err != nil {
 					return nil, err
 				}
 				cs.ActivationLongCond, cs.ActivationLongExpr = cc, ce
 			}
 			if hasShort {
-				cc, ce, err := compileCondPair(act.ShortWhen, act.ShortWhenExpr, "activation.shortWhen")
+				cc, ce, err := conditions.pair(act.ShortWhen, act.ShortWhenExpr, "activation.shortWhen")
 				if err != nil {
 					return nil, err
 				}
@@ -184,76 +189,75 @@ func Compile(def *Strategy) (*CompiledStrategy, error) {
 			hasActEntry = act.EntrySide != ActivationEntryNone
 		}
 	}
-	if len(def.EntryRules) == 0 && !hasActEntry {
+	if !exitsOnly && len(def.EntryRules) == 0 && !hasActEntry {
 		return nil, fmt.Errorf("entryRules must not be empty (unless activation immediately opens on entry)")
 	}
 	for i, r := range def.EntryRules {
-		if r.Side != SideLong && r.Side != SideShort {
-			return nil, fmt.Errorf("entryRules[%d].side must be LONG or SHORT", i)
+		path := fmt.Sprintf("entryRules[%d]", i)
+		if strings.TrimSpace(r.ID) == "" || r.ID == ActivationRuleID {
+			return nil, fmt.Errorf("%s.id is empty or reserved", path)
 		}
-		if (r.When == nil) == (r.WhenExpr == "") {
-			return nil, fmt.Errorf("entryRules[%d] must set exactly one of when / whenExpr", i)
+		if prev, exists := cs.EntryByIdx[r.ID]; exists {
+			return nil, fmt.Errorf("%s.id duplicates entryRules[%d].id", path, prev)
+		}
+		if r.Side != SideLong && r.Side != SideShort {
+			return nil, fmt.Errorf("%s.side must be LONG or SHORT", path)
+		}
+		if r.CooldownMin < 0 {
+			return nil, fmt.Errorf("%s.cooldownMin must be >= 0", path)
 		}
 		cr := CompiledRule{Rule: r}
-		if r.When != nil {
-			cc, err := compileCondition(r.When, def.Params, 0, &atomBudget)
+		if r.When == nil && r.WhenExpr == "" {
+			return nil, fmt.Errorf("%s must set exactly one of when / whenExpr", path)
+		}
+		cr.When, cr.Expr, err = conditions.pair(r.When, r.WhenExpr, path+".when")
+		if err != nil {
+			return nil, err
+		}
+		if r.ConfirmWithinBars < 0 || (r.Confirm != nil || r.ConfirmExpr != "") && r.ConfirmWithinBars < 1 {
+			return nil, fmt.Errorf("%s.confirmWithinBars must be nonnegative and >= 1 when confirm is set", path)
+		}
+		cr.Confirm, cr.ConfirmExpr, err = conditions.pair(r.Confirm, r.ConfirmExpr, path+".confirm")
+		if err != nil {
+			return nil, err
+		}
+		for j, stage := range r.Stages {
+			step := fmt.Sprintf("%s.stages[%d]", path, j)
+			if stage.WithinBars < 1 {
+				return nil, fmt.Errorf("%s.withinBars must be >= 1", step)
+			}
+			if stage.When == nil && stage.WhenExpr == "" {
+				return nil, fmt.Errorf("%s must set when or whenExpr", step)
+			}
+			when, expr, err := conditions.pair(stage.When, stage.WhenExpr, step+".when")
 			if err != nil {
-				return nil, fmt.Errorf("entryRules[%d].when: %w", i, err)
+				return nil, err
 			}
-			cr.When = cc
-		} else {
-			ce, err := compileExprStr(r.WhenExpr)
-			if err != nil {
-				return nil, fmt.Errorf("entryRules[%d].whenExpr: %w", i, err)
-			}
-			cr.Expr = ce
-		}
-		if r.Confirm != nil && r.ConfirmExpr != "" {
-			return nil, fmt.Errorf("entryRules[%d] must set at most one of confirm / confirmExpr", i)
-		}
-		if r.ConfirmWithinBars < 0 {
-			return nil, fmt.Errorf("entryRules[%d].confirmWithinBars must be >= 0", i)
-		}
-		if r.Confirm != nil || r.ConfirmExpr != "" {
-			if r.ConfirmWithinBars <= 0 {
-				return nil, fmt.Errorf("entryRules[%d].confirmWithinBars must be >= 1 when confirm is set", i)
-			}
-			if r.Confirm != nil {
-				cc, err := compileCondition(r.Confirm, def.Params, 0, &atomBudget)
-				if err != nil {
-					return nil, fmt.Errorf("entryRules[%d].confirm: %w", i, err)
-				}
-				cr.Confirm = cc
-			} else {
-				ce, err := compileExprStr(r.ConfirmExpr)
-				if err != nil {
-					return nil, fmt.Errorf("entryRules[%d].confirmExpr: %w", i, err)
-				}
-				cr.ConfirmExpr = ce
-			}
+			cr.Stages = append(cr.Stages, CompiledStage{Stage: stage, When: when, Expr: expr})
 		}
 		cs.EntryByIdx[r.ID] = i
 		cs.Entry = append(cs.Entry, cr)
 	}
 	cs.SortEntryByPriority()
-
-	if def.Exits.OnSignal != nil && def.Exits.OnSignalExpr != "" {
-		return nil, fmt.Errorf("exits: set only one of onSignal / onSignalExpr")
+	for i := range cs.Entry {
+		cs.EntryByIdx[cs.Entry[i].Rule.ID] = i
 	}
-	if def.Exits.OnSignal != nil {
-		cc, err := compileCondition(def.Exits.OnSignal, def.Params, 0, &atomBudget)
-		if err != nil {
-			return nil, fmt.Errorf("exits.onSignal: %w", err)
-		}
-		cs.ExitCond = cc
+	entryHistory := conditions.history
+	cs.inputs = conditions.inputs
+	conditions.inputs = nil
+	conditions.history = 0
+	conditions.compileExpr = formulas.compileExit
+	cs.ExitCond, cs.ExitExpr, err = conditions.pair(def.Exits.OnSignal, def.Exits.OnSignalExpr, "exits.onSignal")
+	if err != nil {
+		return nil, err
 	}
-	if def.Exits.OnSignalExpr != "" {
-		ce, err := compileExprStr(def.Exits.OnSignalExpr)
-		if err != nil {
-			return nil, fmt.Errorf("exits.onSignalExpr: %w", err)
-		}
-		cs.ExitExpr = ce
+	cs.noteHistory(entryHistory, conditions.history)
+	cs.exitInputs = conditions.inputs
+	cs.inputs.merge(cs.exitInputs)
+	if def.Position.ReverseOnOpposite {
+		cs.exitInputs = cs.inputs
 	}
+	cs.noteMarketHistory()
 	return cs, nil
 }
 
@@ -295,7 +299,37 @@ const (
 	maxAtoms          = 200
 )
 
-func compileCondition(c *Condition, params map[string]float64, depth int, budget *int) (*CompiledCondition, error) {
+// 所有条件共用同一份叶节点预算。整段表达式与树中的表达式叶节点走同一编译入口。
+type conditionCompiler struct {
+	inputs      marketInputs
+	params      map[string]float64
+	compileExpr func(string) (*compiledExpr, error)
+	leaves      int
+	history     int
+}
+
+func (cc *conditionCompiler) pair(cond *Condition, src, path string) (*CompiledCondition, *compiledExpr, error) {
+	if cond != nil && src != "" {
+		return nil, nil, fmt.Errorf("%s: cannot set both condition tree and expression", path)
+	}
+	if cond == nil && src == "" {
+		return nil, nil, nil
+	}
+	if src != "" {
+		cond = &Condition{Expr: src}
+		path += "Expr"
+	}
+	tree, err := cc.tree(cond, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if src != "" {
+		return nil, tree.Expr, nil
+	}
+	return tree, nil, nil
+}
+
+func (cc *conditionCompiler) tree(c *Condition, depth int) (*CompiledCondition, error) {
 	if c == nil {
 		return nil, fmt.Errorf("empty condition")
 	}
@@ -315,25 +349,39 @@ func compileCondition(c *Condition, params map[string]float64, depth int, budget
 	if c.Atom != nil {
 		set++
 	}
+	if c.Expr != "" {
+		set++
+	}
 	if set != 1 {
-		return nil, fmt.Errorf("condition must set exactly one of all/any/not/atom")
+		return nil, fmt.Errorf("condition must set exactly one of all/any/not/atom/expr")
 	}
 	out := &CompiledCondition{}
-	switch {
-	case c.Atom != nil:
-		*budget++
-		if *budget > maxAtoms {
-			return nil, fmt.Errorf("too many atoms (max %d)", maxAtoms)
+	if c.Atom != nil || c.Expr != "" {
+		cc.leaves++
+		if cc.leaves > maxAtoms {
+			return nil, fmt.Errorf("too many atoms or expressions (max %d)", maxAtoms)
 		}
-		a, err := compileAtom(c.Atom, params)
+	}
+	switch {
+	case c.Expr != "":
+		ce, err := cc.compileExpr(c.Expr)
+		if err != nil {
+			return nil, err
+		}
+		out.Kind, out.Expr = "expr", ce
+		cc.inputs.merge(ce.holder.inputs)
+		cc.history = max(cc.history, ce.holder.history)
+	case c.Atom != nil:
+		a, err := compileAtom(c.Atom, cc.params)
 		if err != nil {
 			return nil, err
 		}
 		out.Kind, out.Atom = "atom", a
+		cc.history = max(cc.history, a.window())
 	case c.Not != nil:
-		ch, err := compileCondition(c.Not, params, depth+1, budget)
+		ch, err := cc.tree(c.Not, depth+1)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("not: %w", err)
 		}
 		out.Kind, out.Child = "not", ch
 	default:
@@ -347,9 +395,9 @@ func compileCondition(c *Condition, params map[string]float64, depth int, budget
 			return nil, fmt.Errorf("empty %s group", out.Kind)
 		}
 		for i := range kids {
-			ch, err := compileCondition(&kids[i], params, depth+1, budget)
+			ch, err := cc.tree(&kids[i], depth+1)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%s[%d]: %w", out.Kind, i, err)
 			}
 			out.Children = append(out.Children, ch)
 		}
@@ -365,8 +413,20 @@ func compileAtom(a *Atom, stratParams map[string]float64) (*CompiledAtom, error)
 	if !validOps[a.Op] {
 		return nil, fmt.Errorf("unknown op %q", a.Op)
 	}
-	if a.BarsAgo < 0 {
-		return nil, fmt.Errorf("barsAgo must be >= 0")
+	if a.BarsAgo < 0 || a.LeftBarsAgo < 0 || a.RightBarsAgo < 0 ||
+		a.LeftBarsAgo > math.MaxInt-a.BarsAgo || a.RightBarsAgo > math.MaxInt-a.BarsAgo {
+		return nil, fmt.Errorf("barsAgo, leftBarsAgo and rightBarsAgo must be nonnegative valid offsets")
+	}
+	leftOffset, rightOffset := a.BarsAgo+a.LeftBarsAgo, a.BarsAgo+a.RightBarsAgo
+	cross := a.Op == "crossUp" || a.Op == "crossDown"
+	if def.LiveOnly && (cross || leftOffset > 0) {
+		return nil, fmt.Errorf("%s has no historical values", def.Name)
+	}
+	if a.RightBarsAgo != 0 && a.Value.Indicator == nil {
+		return nil, fmt.Errorf("rightBarsAgo requires an indicator")
+	}
+	if a.Value.Const != nil && a.Value.Param != "" || a.Value.Indicator != nil && (a.Value.Const != nil || a.Value.Param != "") {
+		return nil, fmt.Errorf("value must set exactly one of const/param/indicator")
 	}
 	params, err := def.resolveParams(a.Params, stratParams)
 	if err != nil {
@@ -378,11 +438,11 @@ func compileAtom(a *Atom, stratParams map[string]float64) (*CompiledAtom, error)
 	}
 	ca := &CompiledAtom{
 		Indicator: a.Indicator, Params: params, OutputIdx: outIdx, Output: effectiveOutput(def, a.Output),
-		Op: a.Op, BarsAgo: a.BarsAgo,
+		Op: a.Op, BarsAgo: a.BarsAgo, LeftBarsAgo: a.LeftBarsAgo, RightBarsAgo: a.RightBarsAgo,
 	}
 	leftDesc := indicatorDesc(def, params, outIdx)
-	if a.BarsAgo > 0 {
-		leftDesc += fmt.Sprintf("(%d根前)", a.BarsAgo)
+	if leftOffset > 0 {
+		leftDesc += fmt.Sprintf("(%d根前)", leftOffset)
 	}
 	rightDesc := ""
 	switch {
@@ -410,7 +470,13 @@ func compileAtom(a *Atom, stratParams map[string]float64) (*CompiledAtom, error)
 			return nil, err
 		}
 		ca.RightInd, ca.RightParams, ca.RightOutputIdx, ca.RightOutput = rd.Name, rp, roi, effectiveOutput(rd, a.Value.Indicator.Output)
+		if rd.LiveOnly && (cross || rightOffset > 0) {
+			return nil, fmt.Errorf("%s has no historical values", rd.Name)
+		}
 		rightDesc = indicatorDesc(rd, rp, roi)
+		if rightOffset > 0 {
+			rightDesc += fmt.Sprintf("(%d根前)", rightOffset)
+		}
 	default:
 		return nil, fmt.Errorf("value must set one of const/param/indicator")
 	}
@@ -433,7 +499,7 @@ func indicatorDesc(def IndicatorDef, params map[string]float64, outIdx int) stri
 	name := def.Label
 	// 已有中文标签时用「标签(参数)」；无参数指标直接用标签。
 	if len(def.Params) == 0 {
-		name = strings.TrimSuffix(name, "（仅实盘）")
+		name = strings.TrimSuffix(name, "（实时快照）")
 	} else {
 		parts := make([]string, 0, len(def.Params))
 		for _, p := range def.Params {
@@ -465,7 +531,7 @@ func paramKey(params map[string]float64) string {
 	for _, k := range keys {
 		b.WriteString(k)
 		b.WriteByte('=')
-		b.WriteString(trimNum(params[k]))
+		b.WriteString(strconv.FormatFloat(params[k], 'g', -1, 64))
 		b.WriteByte(';')
 	}
 	return b.String()

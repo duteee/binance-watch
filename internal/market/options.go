@@ -88,12 +88,13 @@ func (f *BinanceFeed) discoverOptions(ctx context.Context) ([]model.SymbolMeta, 
 		if t, ok := bySym[s.Symbol]; ok {
 			last := util.ParseFloat(firstStr(t, "lastPrice", "markPrice"))
 			m.LastPrice = last
-			if qv := util.ParseFloat(strField(t, "quoteVolume")); qv > 0 {
-				m.QuoteVolume24h = qv
-			} else if vol := util.ParseFloat(strField(t, "volume")); vol > 0 && last > 0 {
-				m.QuoteVolume24h = vol * last
+			m.QuoteVolume24h, m.HasQuoteVolume24h = tickerNumber(strField(t, "quoteVolume"))
+			if !m.HasQuoteVolume24h {
+				if vol, valid := tickerNumber(strField(t, "volume")); valid && vol >= 0 && last > 0 {
+					m.QuoteVolume24h, m.HasQuoteVolume24h = vol*last, true
+				}
 			}
-			m.PriceChange24h = util.ParseFloat(strField(t, "priceChangePercent"))
+			m.PriceChange24h, m.HasChange24h = tickerNumber(strField(t, "priceChangePercent"))
 		}
 		metas = append(metas, m)
 	}

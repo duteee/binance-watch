@@ -18,6 +18,7 @@ type ExitRequest struct {
 	Symbol, Reason string
 	EntryTS        time.Time
 	EntryClientID  string
+	ExpectedQty    float64 // Multi-market manual confirmation, zero for strategy exits.
 	Fraction       float64
 	ScaleOutStep   int
 	Metrics        map[string]float64
@@ -64,6 +65,7 @@ func (m *Manager) ExitPosition(ctx context.Context, exit ExitRequest) (*model.Or
 		return nil, 0, fmt.Errorf("%s 有未决订单或账户差异，先核对", symbol)
 	}
 	pos := *p
+	dust := m.spotDust[symbol].Qty
 	m.closing[symbol] = true
 	m.revision++
 	m.mu.Unlock()
@@ -98,7 +100,7 @@ func (m *Manager) ExitPosition(ctx context.Context, exit ExitRequest) (*model.Or
 				return nil, 0, err
 			}
 		}
-		if err := b.cancelProtection(ctx, pos); err != nil {
+		if err := b.cancelProtection(ctx, pos, dust); err != nil {
 			m.setLock("protection:"+symbol, "撤销保护单未确认，需立即核对")
 			return nil, 0, err
 		}

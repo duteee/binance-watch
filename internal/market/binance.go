@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -54,8 +55,7 @@ func (w *WeightTracker) Used() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if time.Since(w.windowStart) > time.Minute {
-		w.used = 0
-		w.windowStart = time.Now()
+		return 0
 	}
 	return w.used
 }
@@ -69,23 +69,29 @@ func (w *WeightTracker) Limit() int {
 // Allow 按预留边际判断是否可发请求：核心请求保留到 95%，非核心到 75% 即停发，
 // 给突发流量与重试留额度，避免触发 429/418。
 func (w *WeightTracker) Allow(est int, core bool) bool {
+	return WeightAllowed(w.Used()+est, w.Limit(), core)
+}
+
+// WeightAllowed 与后台权重告警共用预算边界。
+func WeightAllowed(used, limit int, core bool) bool {
 	frac := 0.95
 	if !core {
 		frac = 0.75
 	}
-	return float64(w.Used()+est) < float64(w.Limit())*frac
+	return float64(used) < float64(limit)*frac
 }
 
 // BinanceFeed 真实行情：exchangeInfo 发现 + 全市场完整 ticker/bookTicker 双连接热备。
 type BinanceFeed struct {
-	cfgMu   sync.RWMutex // 保护 cfg 热更新与并发读
-	cfg     config.Config
-	http    *http.Client
-	proxy   func(*http.Request) (*url.URL, error)
-	wt      *WeightTracker
-	mu      sync.Mutex
-	cumVol  map[string]float64
-	poolSet bool
+	cfgMu         sync.RWMutex // 保护 cfg 热更新与并发读
+	cfg           config.Config
+	contractSizes map[string]float64 // COIN-M 每张合约的美元面值，随交易规则整体更新
+	http          *http.Client
+	proxy         func(*http.Request) (*url.URL, error)
+	wt            *WeightTracker
+	mu            sync.Mutex
+	cumVol        map[string]float64
+	poolSet       bool
 	// ws 压缩协商结果只打一次日志（进程级），避免重连风暴刷屏。
 	wsCompLogged atomic.Bool
 	wsCompWarned atomic.Bool
@@ -114,6 +120,9 @@ func (f *BinanceFeed) getCfg() config.Config {
 
 func (f *BinanceFeed) SetConfig(c config.Config) {
 	f.cfgMu.Lock()
+	if f.cfg.Market.Universe != c.Market.Universe || f.cfg.Binance.APIBase != c.Binance.APIBase {
+		f.contractSizes = nil
+	}
 	f.cfg = c
 	f.cfgMu.Unlock()
 	f.wt.mu.Lock()
@@ -135,12 +144,13 @@ func (f *BinanceFeed) klinesPath() string { return f.adapter().klinesPath }
 
 type exchangeInfoResp struct {
 	Symbols []struct {
-		Symbol      string   `json:"symbol"`
-		BaseAsset   string   `json:"baseAsset"`
-		QuoteAsset  string   `json:"quoteAsset"`
-		Status      string   `json:"status"`
-		Permissions []string `json:"permissions"`
-		Filters     []struct {
+		Symbol       string   `json:"symbol"`
+		BaseAsset    string   `json:"baseAsset"`
+		QuoteAsset   string   `json:"quoteAsset"`
+		ContractSize any      `json:"contractSize"`
+		Status       string   `json:"status"`
+		Permissions  []string `json:"permissions"`
+		Filters      []struct {
 			FilterType  string `json:"filterType"`
 			TickSize    string `json:"tickSize"`
 			StepSize    string `json:"stepSize"`
@@ -155,6 +165,7 @@ type ticker24 struct {
 	LastPrice          string `json:"lastPrice"`
 	PriceChangePercent string `json:"priceChangePercent"`
 	QuoteVolume        string `json:"quoteVolume"`
+	Volume             any    `json:"volume"`
 }
 
 func firstNonEmpty(a, b string) string {
@@ -185,7 +196,8 @@ func parallel2[A, B any](fa func() (A, error), fb func() (B, error)) (A, B, erro
 // DiscoverAll 合并 exchangeInfo（状态与精度过滤器）与 24h ticker（成交额/涨跌幅），
 // 返回完整交易规则，便于在过滤开仓范围后仍能恢复存量仓位的数量步长。
 func (f *BinanceFeed) DiscoverAll(ctx context.Context) ([]model.SymbolMeta, error) {
-	if f.getCfg().Market.Universe == "options" {
+	cfg := f.getCfg()
+	if cfg.Market.Universe == "options" {
 		return f.discoverOptions(ctx)
 	}
 	ei, ticks, errEI, errTicker := parallel2(
@@ -208,6 +220,10 @@ func (f *BinanceFeed) DiscoverAll(ctx context.Context) ([]model.SymbolMeta, erro
 		bySym[t.Symbol] = t
 	}
 	metas := []model.SymbolMeta{}
+	var sizes map[string]float64
+	if cfg.Market.Universe == "coinm" {
+		sizes = make(map[string]float64, len(ei.Symbols))
+	}
 	for _, s := range ei.Symbols {
 		m := model.SymbolMeta{Symbol: s.Symbol, BaseAsset: s.BaseAsset, QuoteAsset: s.QuoteAsset, Status: s.Status, Permissions: s.Permissions}
 		for _, fl := range s.Filters {
@@ -220,14 +236,59 @@ func (f *BinanceFeed) DiscoverAll(ctx context.Context) ([]model.SymbolMeta, erro
 				m.MinNotional = max(m.MinNotional, util.ParseFloat(firstNonEmpty(fl.MinNotional, fl.Notional)))
 			}
 		}
+		if sizes != nil {
+			if size, ok := contractNumber(s.ContractSize); ok && size > 0 {
+				sizes[s.Symbol] = size
+			}
+		}
 		if t, ok := bySym[s.Symbol]; ok {
-			m.QuoteVolume24h = util.ParseFloat(t.QuoteVolume)
-			m.PriceChange24h = util.ParseFloat(t.PriceChangePercent)
+			if sizes != nil {
+				if count, valid := contractNumber(t.Volume); valid {
+					m.QuoteVolume24h, m.HasQuoteVolume24h = contractAmount(count, sizes[s.Symbol])
+				}
+			} else {
+				m.QuoteVolume24h, m.HasQuoteVolume24h = tickerNumber(t.QuoteVolume)
+			}
+			m.PriceChange24h, m.HasChange24h = tickerNumber(t.PriceChangePercent)
 			m.LastPrice = util.ParseFloat(t.LastPrice)
 		}
 		metas = append(metas, m)
 	}
+	if sizes != nil {
+		f.cfgMu.Lock()
+		if f.cfg.Market.Universe == cfg.Market.Universe && f.cfg.Binance.APIBase == cfg.Binance.APIBase {
+			f.contractSizes = sizes
+		}
+		f.cfgMu.Unlock()
+	}
 	return metas, nil
+}
+
+// 合约面值和张数可能以 JSON 数字或字符串返回。缺项与真实零成交分开处理。
+func contractNumber(raw any) (float64, bool) {
+	switch n := raw.(type) {
+	case float64:
+		return n, !math.IsNaN(n) && !math.IsInf(n, 0)
+	case string:
+		return tickerNumber(n)
+	}
+	return 0, false
+}
+
+func contractAmount(count, size float64) (float64, bool) {
+	amount := count * size
+	if count < 0 || size <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return 0, false
+	}
+	return amount, true
+}
+
+func tickerNumber(raw string) (float64, bool) {
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
+		return 0, false
+	}
+	return v, true
 }
 
 // SetTrackedSymbols preserves volume baselines only across continuous

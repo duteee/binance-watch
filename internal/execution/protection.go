@@ -27,6 +27,102 @@ func matchesNumber(raw string, target float64) bool {
 	n, e := strconv.ParseFloat(raw, 64)
 	return e == nil && positive(target) && n == target
 }
+
+// A protection leg may never have been accepted, or a previous exit may
+// already have cancelled it. Only cancel live orders owned by this entry.
+func (b *BinanceBroker) openProtection(ctx context.Context, p model.Position) ([]string, error) {
+	if p.EntryClientID == "" {
+		return nil, errors.New("历史保护单缺少关联编号，需核对")
+	}
+	spot := b.cfg.Market.Universe == "spot"
+	path, params := "/fapi/v1/openAlgoOrders", url.Values{"symbol": {p.Symbol}}
+	if spot {
+		path, params = "/api/v3/openOrderList", url.Values{}
+	}
+	raw, err := b.signedDo(ctx, http.MethodGet, path, params)
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct{ Symbol, ClientAlgoID, ListClientOrderID string }
+	if json.Unmarshal(raw, &rows) != nil || rows == nil {
+		return nil, errors.New("无法确认未结保护单")
+	}
+	var active []string
+	for _, row := range rows {
+		id := row.ClientAlgoID
+		owned := id == p.EntryClientID+"-0" || id == p.EntryClientID+"-1"
+		if spot {
+			id = row.ListClientOrderID
+			owned = id == p.EntryClientID+"-oco"
+		}
+		if id == "" || row.Symbol == "" || (owned || !spot) && row.Symbol != p.Symbol {
+			return nil, errors.New("未结保护单编号或标的异常")
+		}
+		if owned {
+			active = append(active, id)
+		}
+	}
+	return active, nil
+}
+
+func (b *BinanceBroker) requireNoProtection(ctx context.Context, p model.Position) error {
+	ids, err := b.openProtection(ctx, p)
+	if err != nil {
+		return err
+	}
+	if len(ids) != 0 {
+		return errors.New("原持仓仍有未结保护单，请先核对")
+	}
+	return nil
+}
+
+func (b *BinanceBroker) cancelProtection(ctx context.Context, p model.Position, spotDust float64) error {
+	if !needsRemoteProtection(p, b.cfg.Market.Universe) {
+		return nil
+	}
+	ids, err := b.openProtection(ctx, p)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		path, params := "/fapi/v1/algoOrder", url.Values{"clientAlgoId": {id}}
+		if b.cfg.Market.Universe == "spot" {
+			path, params = "/api/v3/orderList", url.Values{"symbol": {p.Symbol}, "listClientOrderId": {id}}
+		}
+		if _, err = b.signedDo(ctx, http.MethodDelete, path, params); err != nil {
+			return err
+		}
+	}
+	if len(ids) > 0 {
+		if err = b.requireNoProtection(ctx, p); err != nil {
+			return err
+		}
+	}
+	// A vanished protection order could have filled. Recheck the actual
+	// position before selling inventory or submitting a reduce-only exit.
+	positions, err := b.FetchPositions(ctx)
+	if err != nil {
+		return err
+	}
+	matched := false
+	for _, remote := range positions {
+		if remote.Symbol != p.Symbol {
+			continue
+		}
+		if remote.Side == "SPOT" {
+			remote.Qty = remainingQty(remote.Qty, spotDust)
+		}
+		if matched || remote.Qty != p.Qty || remote.Side != p.Side && !(remote.Side == "SPOT" && p.Side == "LONG") {
+			return errors.New("保护撤销后仓位已变化，请先核对")
+		}
+		matched = true
+	}
+	if !matched {
+		return errors.New("保护撤销后原仓位不存在，请先核对成交")
+	}
+	return nil
+}
+
 func (b *BinanceBroker) verifyProtection(ctx context.Context, p model.Position) error {
 	if p.EntryClientID == "" {
 		return errors.New("保护单缺少原始编号")

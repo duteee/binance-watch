@@ -47,6 +47,8 @@ func TestOfflineControlAndRetiredRoutes(t *testing.T) {
 	const halt = `{"halted":true}`
 	run("GET", "/api/risk", "", "", "", "192.0.2.1", 403)
 	run("GET", "/api/risk", "", "", "", local, 200)
+	run("GET", "/api/backtests/jobs", "", "", "", local, 403)
+	run("GET", "/api/backtests/jobs", "", valid, "", local, 200)
 	run("POST", path, halt, "", "", local, 403)
 	run("POST", path, halt, valid, "http://other.example", local, 403)
 	run("POST", path, halt, valid, "http://example.com", local, 200)

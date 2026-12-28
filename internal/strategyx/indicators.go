@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"unicode"
+	"unicode/utf8"
 
 	"binance-trader/internal/model"
 )
@@ -22,20 +24,41 @@ type ParamDef struct {
 // Compute 输出与 candles 等长的列序列（每列一个 []float64，预热段填 NaN）；
 // 列数与 Outputs 一一对应。LiveOnly 指标不走 Compute，由评估器从 Extra 上下文取值。
 type IndicatorDef struct {
-	Name     string                                                                  `json:"name"`
-	Label    string                                                                  `json:"label"`
-	Params   []ParamDef                                                              `json:"params,omitempty"`
-	Outputs  []string                                                                `json:"outputs"`
-	LiveOnly bool                                                                    `json:"liveOnly,omitempty"`
-	Compute  func(candles []model.Candle, p map[string]float64) ([][]float64, error) `json:"-"`
+	Name      string                                                                  `json:"name"`
+	Label     string                                                                  `json:"label"`
+	Params    []ParamDef                                                              `json:"params,omitempty"`
+	Outputs   []string                                                                `json:"outputs"`
+	ExprNames []string                                                                `json:"exprNames,omitempty"` // 与 Outputs 一一对应，历史序列在名称后加 S
+	LiveOnly  bool                                                                    `json:"liveOnly,omitempty"`
+	Compute   func(candles []model.Candle, p map[string]float64) ([][]float64, error) `json:"-"`
 }
 
 var indicatorRegistry = map[string]IndicatorDef{}
+
+const maxIndicatorPeriod = 10000
 
 // RegisterIndicator 注册插件指标（重复注册 panic：属编程错误，需在启动期暴露）。
 func RegisterIndicator(d IndicatorDef) {
 	if _, dup := indicatorRegistry[d.Name]; dup {
 		panic("strategyx: duplicate indicator " + d.Name)
+	}
+	if len(d.ExprNames) == 0 {
+		for _, output := range d.Outputs {
+			name := d.Name
+			if len(d.Outputs) > 1 {
+				head, size := utf8.DecodeRuneInString(output)
+				name += string(unicode.ToUpper(head)) + output[size:]
+			}
+			d.ExprNames = append(d.ExprNames, name)
+		}
+	}
+	if len(d.ExprNames) != len(d.Outputs) {
+		panic("strategyx: mismatched formula outputs for " + d.Name)
+	}
+	for i := range d.Params {
+		if d.Params[i].Kind == "int" && d.Params[i].Max == nil {
+			d.Params[i].Max = f64p(maxIndicatorPeriod)
+		}
 	}
 	indicatorRegistry[d.Name] = d
 }
@@ -71,6 +94,12 @@ func (d IndicatorDef) resolveParams(in map[string]ParamValue, stratParams map[st
 		v, err := pv.resolved(stratParams)
 		if err != nil {
 			return nil, fmt.Errorf("indicator %s param %s: %w", d.Name, name, err)
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("indicator %s param %s must be finite", d.Name, name)
+		}
+		if def.Kind == "int" && v != math.Trunc(v) {
+			return nil, fmt.Errorf("indicator %s param %s must be an integer", d.Name, name)
 		}
 		if def.Min != nil && v < *def.Min {
 			return nil, fmt.Errorf("indicator %s param %s=%v below min %v", d.Name, name, v, *def.Min)
@@ -339,7 +368,8 @@ func init() {
 			{Name: "period", Label: "周期", Kind: "int", Default: 20, Min: f64p(2)},
 			{Name: "mult", Label: "标准差倍数", Kind: "float", Default: 2, Min: f64p(0.1)},
 		},
-		Outputs: []string{"upper", "mid", "lower"},
+		Outputs:   []string{"upper", "mid", "lower"},
+		ExprNames: []string{"bollUpper", "bollMid", "bollLower"},
 		Compute: func(candles []model.Candle, p map[string]float64) ([][]float64, error) {
 			period := intParam(p, "period", 20)
 			mult := p["mult"]
@@ -511,10 +541,10 @@ func init() {
 		},
 	})
 
-	// 仅实盘平面（tick 快照上下文注入），回测中恒缺失 → 条件为假并在 UI 标注。
-	RegisterIndicator(IndicatorDef{Name: "spreadPct", Label: "价差%（仅实盘）", Outputs: []string{"value"}, LiveOnly: true})
-	RegisterIndicator(IndicatorDef{Name: "quoteVolume24h", Label: "24h成交额（仅实盘）", Outputs: []string{"value"}, LiveOnly: true})
-	RegisterIndicator(IndicatorDef{Name: "change24hPct", Label: "24h涨跌幅%（仅实盘）", Outputs: []string{"value"}, LiveOnly: true})
+	// 实时行情快照在模拟和实盘中按可用字段注入。历史回测没有对应值时返回未知。
+	RegisterIndicator(IndicatorDef{Name: "spreadPct", Label: "价差%（实时快照）", Outputs: []string{"value"}, LiveOnly: true})
+	RegisterIndicator(IndicatorDef{Name: "quoteVolume24h", Label: "24h成交额（实时快照）", Outputs: []string{"value"}, LiveOnly: true})
+	RegisterIndicator(IndicatorDef{Name: "change24hPct", Label: "24h涨跌幅%（实时快照）", Outputs: []string{"value"}, LiveOnly: true})
 }
 
 func candlesMaxHigh(c []model.Candle) float64 {

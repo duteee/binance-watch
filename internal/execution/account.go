@@ -70,7 +70,7 @@ func (m *Manager) SetAccount(mon AccountMonitor, apiKey, problem string) {
 	}
 	fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(apiKey)))
 	if m.accountKey != "" && fingerprint != m.accountKey {
-		if len(m.positions)+len(m.pending) > 0 {
+		if len(m.positions)+len(m.pending)+len(m.spotDust) > 0 {
 			m.unreadable = true
 			m.locks["market"] = "账户标识与原账本不一致"
 			return
@@ -145,6 +145,9 @@ func (m *Manager) grossLimitLocked(c config.Config, amount float64) error {
 		return nil
 	}
 	var gross float64
+	for _, dust := range m.spotDust {
+		gross += dust.Cost
+	}
 	for _, p := range m.positions {
 		gross += p.Qty * max(p.EntryPrice, p.CurrentPrice)
 	}
@@ -198,6 +201,7 @@ func (m *Manager) ResetDrawdown() error {
 			return errors.New("仍有未对齐仓位")
 		}
 	}
+	previousAccountPeak, previousPeak, reason := m.accountPeak, m.peak, m.locks["drawdown"]
 	if m.monitor != nil {
 		v := m.monitor.Snapshot()
 		if len(v.Positions) != 0 {
@@ -207,7 +211,11 @@ func (m *Manager) ResetDrawdown() error {
 	}
 	m.peak = m.equityLocked()
 	delete(m.locks, "drawdown")
-	return m.persistStateLocked()
+	if err := m.persistStateLocked(); err != nil {
+		m.accountPeak, m.peak, m.locks["drawdown"] = previousAccountPeak, previousPeak, reason
+		return err
+	}
+	return nil
 }
 
 // ImportExit is a reconciliation operation only. It cannot submit an order.
@@ -254,6 +262,11 @@ func (m *Manager) ImportExit(ctx context.Context, sym string, id int64) error {
 	if qErr != nil || pErr != nil || q != qty || !positive(avg) || math.Abs(px-avg) > max(1e-8, px*1e-6) {
 		return errors.New("成交量价与终态不符")
 	}
+	if needsRemoteProtection(pos, "futures") {
+		if err := b.requireNoProtection(ctx, pos); err != nil {
+			return err
+		}
+	}
 	remote, err := b.FetchPositions(ctx)
 	if err != nil {
 		return err
@@ -264,9 +277,6 @@ func (m *Manager) ImportExit(ctx context.Context, sym string, id int64) error {
 		}
 	}
 	r := model.OrderIntent{ClientID: "external-" + strconv.FormatInt(id, 10), Kind: "IMPORT", Qty: qty, RefPrice: px, Symbol: sym, Side: status.Side, TS: last, Mode: "live", Universe: "futures", OrderType: "EXTERNAL", Reason: "按交易所逐笔回报补记完整退出"}
-	m.mu.Lock()
-	m.pending[sym] = r
-	m.mu.Unlock()
 	_, _, err = m.settle(ctx, r, model.Order{FilledQty: qty, FilledPx: px, ExchangeID: id, TS: last}, nil, nil)
 	return err
 }

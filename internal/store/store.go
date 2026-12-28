@@ -15,8 +15,7 @@ import (
 	"binance-trader/internal/model"
 )
 
-// Store 持久化接口：默认 JSONL 文件实现（零依赖单机可审计）。
-// migrations/schema.sql 提供 Postgres 建表脚本，可按接口替换实现。
+// Store 为每个交易账户提供独立流水。主服务用 SQLite，文件实现保留给离线演练与旧格式兼容。
 type Store interface {
 	AppendOrder(o model.Order) error
 	AppendSignal(s model.Signal) error
@@ -26,13 +25,13 @@ type Store interface {
 	Close() error
 }
 
-// StateStore 可选运行态快照持久化接口（FileStore 实现；重启恢复持仓、当日盈亏与熔断状态）。
+// StateStore 提供单市场重启恢复所需的持仓、盈亏和熔断状态。
 type StateStore interface {
 	LoadState() (*model.RuntimeState, error)
 	SaveState(st model.RuntimeState) error
 }
 
-// AuditStore 可选复盘留痕持久化接口（FileStore 实现；持久化已平仓台账 trades.jsonl 与全链路决策审计 audit.jsonl）。
+// AuditStore 提供已平仓台账和决策审计。
 type AuditStore interface {
 	AppendTrade(tr model.TradeRecord) error
 	AppendAudit(ev model.AuditEvent) error
@@ -259,9 +258,37 @@ func (fs *FileStore) LoadState() (*model.RuntimeState, error) {
 		}
 		return nil, err
 	}
+	return decodeRuntime(b)
+}
+
+// Validate before converting slices to maps. Duplicate or invalid positions
+// would otherwise disappear on the very next state write.
+func decodeRuntime(b []byte) (*model.RuntimeState, error) {
 	var st model.RuntimeState
+	if _, err := decodeHeader(b, "runtime"); err != nil {
+		return nil, err
+	}
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
+	}
+	seen := make(map[string]bool, len(st.Positions))
+	for symbol, dust := range st.SpotDust {
+		if symbol == "" || dust.Cost <= 0 || dust.Qty <= 0 {
+			return nil, fmt.Errorf("单市场账本零散余额异常")
+		}
+	}
+	for _, p := range st.Positions {
+		if p.Symbol == "" || p.Qty <= 0 || seen[p.Symbol] || p.EntryPrice <= 0 || p.Side != "LONG" && p.Side != "SHORT" {
+			return nil, fmt.Errorf("单市场账本持仓缺失、重复或无效")
+		}
+		seen[p.Symbol] = true
+	}
+	for key, in := range st.Pending {
+		opening := in.Kind == "OPEN" && !seen[key]
+		closing := (in.Kind == "CLOSE" || in.Kind == "SCALE") && seen[key]
+		if key == "" || in.Symbol != key || in.ClientID == "" || in.Qty <= 0 || !opening && !closing {
+			return nil, fmt.Errorf("单市场账本未决委托与持仓不符")
+		}
 	}
 	return &st, nil
 }
@@ -269,11 +296,17 @@ func (fs *FileStore) LoadState() (*model.RuntimeState, error) {
 func (fs *FileStore) SaveState(st model.RuntimeState) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	return SaveJSON(fs.statePath(), st)
+}
+
+// SaveJSON synchronizes the new snapshot before replacing the old one.
+// The owner of the file must serialize writes.
+func SaveJSON(path string, st any) error {
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := fs.statePath() + ".tmp"
+	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
@@ -288,5 +321,5 @@ func (fs *FileStore) SaveState(st model.RuntimeState) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(tmp, fs.statePath())
+	return os.Rename(tmp, path)
 }

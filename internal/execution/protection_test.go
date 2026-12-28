@@ -95,3 +95,95 @@ func TestSpotOCORequiresBothChildren(t *testing.T) {
 		t.Fatal("insufficient coverage")
 	}
 }
+
+func TestProtectedExitCanRetryAfterOneLegMissingAndIOCExpires(t *testing.T) {
+	m, _, _, sig := safetyPrepare()
+	sig.StrategyID = ""
+	safetyOpen(t, m, sig)
+	p := m.positions[sig.Symbol]
+	p.TPPrice, p.SLPrice, p.EntryClientID = 110, 90, "owned"
+	var cancels, posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /fapi/v1/openAlgoOrders":
+			if r.FormValue("symbol") != sig.Symbol {
+				t.Error("unscoped query")
+			}
+			if cancels.Load() == 0 {
+				fmt.Fprint(w, `[{"symbol":"REVIEWUSDT","clientAlgoId":"owned-0"},{"symbol":"REVIEWUSDT","clientAlgoId":"unrelated"}]`)
+			} else {
+				fmt.Fprint(w, `[{"symbol":"REVIEWUSDT","clientAlgoId":"unrelated"}]`)
+			}
+		case "DELETE /fapi/v1/algoOrder":
+			if r.FormValue("clientAlgoId") != "owned-0" || cancels.Add(1) != 1 {
+				http.Error(w, `{"code":-2011}`, 400)
+				return
+			}
+			fmt.Fprint(w, `{"clientAlgoId":"owned-0","code":"200","msg":"success"}`)
+		case "GET /fapi/v2/positionRisk":
+			fmt.Fprint(w, `[{"symbol":"REVIEWUSDT","positionAmt":"10"}]`)
+		case "POST /fapi/v1/order":
+			if r.FormValue("reduceOnly") != "true" || r.FormValue("timeInForce") != "IOC" {
+				t.Error("not a reduce-only IOC")
+			}
+			status, qty, avg := "EXPIRED", "0", "0"
+			if posts.Add(1) == 2 {
+				status, qty, avg = "FILLED", "10", "100"
+			}
+			fmt.Fprintf(w, `{"symbol":"REVIEWUSDT","clientOrderId":%q,"orderId":1,"side":"SELL","status":%q,"executedQty":%q,"avgPrice":%q}`, r.FormValue("newClientOrderId"), status, qty, avg)
+		default:
+			t.Error(r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	cfg := m.cfg()
+	cfg.Binance.APIBase = srv.URL
+	cfg.Execution.OrderType, cfg.Execution.MaxSlippageBps = "LIMIT_IOC", 20
+	m.cfg = func() config.Config { return cfg }
+	m.SetBroker(&BinanceBroker{cfg: cfg, enabled: true, client: srv.Client()})
+	if _, _, err := m.ClosePosition(t.Context(), sig.Symbol, "first"); err == nil || !m.Halted() || posts.Load() != 1 {
+		t.Fatal("expected an expired exit and a protection lock", err, posts.Load())
+	}
+	if n := m.CloseAll(t.Context(), "retry"); n != 1 || cancels.Load() != 1 || posts.Load() != 2 || len(m.Positions()) != 0 {
+		t.Fatal("failed to retry exit", n, cancels.Load(), posts.Load(), m.RiskSnapshot())
+	}
+}
+
+func TestSpotExitRequiresConfirmedCancellationAndUnchangedInventory(t *testing.T) {
+	var lists, balances atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v3/openOrderList":
+			fmt.Fprint(w, lists.Load())
+		case "DELETE /api/v3/orderList":
+			if r.FormValue("listClientOrderId") != "owned-oco" {
+				t.Error("wrong list")
+			}
+			fmt.Fprint(w, "{}")
+		case "GET /api/v3/account":
+			fmt.Fprint(w, balances.Load())
+		default:
+			t.Error(r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	cfg := config.Default()
+	cfg.Market.Universe, cfg.Binance.APIBase = "spot", srv.URL
+	b := &BinanceBroker{cfg: cfg, client: srv.Client(), enabled: true}
+	pos := model.Position{Symbol: safetySymbol, Side: "LONG", Qty: 10, EntryClientID: "owned", TPPrice: 110, SLPrice: 90}
+	balances.Store(`{"balances":[{"asset":"REVIEW","free":"10","locked":"0"}]}`)
+	for _, raw := range []string{"null", "[{}]", `[{"symbol":"REVIEWUSDT","listClientOrderId":"owned-oco"}]`} {
+		lists.Store(raw)
+		if err := b.cancelProtection(t.Context(), pos, 0); err == nil {
+			t.Fatal("unverified cancellation", raw)
+		}
+	}
+	lists.Store("[]")
+	if err := b.cancelProtection(t.Context(), pos, 0); err != nil {
+		t.Fatal(err)
+	}
+	balances.Store(`{"balances":[{"asset":"REVIEW","free":"9","locked":"0"}]}`)
+	if err := b.cancelProtection(t.Context(), pos, 0); err == nil {
+		t.Fatal("ignored a partial fill")
+	}
+}

@@ -1,6 +1,7 @@
 package strategyx
 
 import (
+	"context"
 	"fmt"
 	"math"
 
@@ -9,6 +10,9 @@ import (
 
 // BacktestOptions 回测参数。FeeRate==0 取默认 0.001（与影子账本一致），负数视为 0。
 type BacktestOptions struct {
+	StartTime   int64
+	EndTime     int64
+	Market      *MarketData
 	Capital     float64
 	FeeRate     float64
 	SlippageBps float64
@@ -39,13 +43,15 @@ type Trade struct {
 // Marker 图表交易标记（前端据此构建 lightweight-charts markers）。
 // reverseLong/reverseShort 由同根反手（exit+entry）合并产生，避免同一 K 线上叠出双 B / 双 S。
 type Marker struct {
-	Time   int64   `json:"time"`
-	Index  int     `json:"index"`
-	Kind   string  `json:"kind"` // entryLong|entryShort|exitLong|exitShort|reverseLong|reverseShort|scaleOut|activated|armed
-	Side   string  `json:"side,omitempty"`
-	Price  float64 `json:"price"`
-	Reason string  `json:"reason"`
-	PnLPct float64 `json:"pnlPct,omitempty"`
+	Stage      int     `json:"stage,omitempty"`
+	StageCount int     `json:"stageCount,omitempty"`
+	Time       int64   `json:"time"`
+	Index      int     `json:"index"`
+	Kind       string  `json:"kind"` // entryLong|entryShort|exitLong|exitShort|reverseLong|reverseShort|scaleOut|activated|armed
+	Side       string  `json:"side,omitempty"`
+	Price      float64 `json:"price"`
+	Reason     string  `json:"reason"`
+	PnLPct     float64 `json:"pnlPct,omitempty"`
 }
 
 // ActivationRecord 回测期间标的触发「动态异动入池」的区间摘要。
@@ -83,39 +89,43 @@ type Metrics struct {
 }
 
 type BacktestResult struct {
-	StrategyID     string        `json:"strategyId"`
-	Symbol         string        `json:"symbol"`
-	Interval       string        `json:"interval"`
-	Bars           int           `json:"bars"`
-	StartTime      int64         `json:"startTime"`
-	EndTime        int64         `json:"endTime"`
-	InitialCapital float64       `json:"initialCapital"`
-	FinalEquity    float64       `json:"finalEquity"`
-	OpenAtEnd      bool          `json:"openAtEnd"`
-	Trades         []Trade            `json:"trades"`
-	Markers        []Marker           `json:"markers"`
-	Activations    []ActivationRecord `json:"activations"`
-	Candles        []model.Candle     `json:"candles,omitempty"`
-	EquityCurve    []EquityPoint      `json:"equityCurve"`
-	Metrics        Metrics       `json:"metrics"`
+	MembershipMode    string             `json:"membershipMode,omitempty"`
+	Membership        []PoolSnapshot     `json:"membership,omitempty"`
+	UnknownBars       int                `json:"unknownBars,omitempty"`
+	UnclosedPositions int                `json:"unclosedPositions,omitempty"`
+	MarketSnapshot    *MarketSnapshot    `json:"marketSnapshot,omitempty"`
+	Warnings          []string           `json:"warnings,omitempty"`
+	StrategyID        string             `json:"strategyId"`
+	Symbol            string             `json:"symbol"`
+	Interval          string             `json:"interval"`
+	Bars              int                `json:"bars"`
+	StartTime         int64              `json:"startTime"`
+	EndTime           int64              `json:"endTime"`
+	InitialCapital    float64            `json:"initialCapital"`
+	FinalEquity       float64            `json:"finalEquity"`
+	OpenAtEnd         bool               `json:"openAtEnd"`
+	Trades            []Trade            `json:"trades"`
+	Markers           []Marker           `json:"markers"`
+	Activations       []ActivationRecord `json:"activations"`
+	Candles           []model.Candle     `json:"candles,omitempty"`
+	EquityCurve       []EquityPoint      `json:"equityCurve"`
+	Metrics           Metrics            `json:"metrics"`
 }
 
 // RunBacktest 对整段 K 线回测：与实盘共用 Engine.Step 决策，信号在 bar i 收盘判定、
 // 成交于 bar i+1 开盘（防未来函数），成交价含滑点。执行顺序逐 bar：先以开盘价落实
 // 上根信号的挂起事件，再对已收盘 bar 作新判定。
 func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, opts BacktestOptions) *BacktestResult {
-	capital := opts.Capital
-	if capital <= 0 {
-		capital = 100000
+	res, _ := RunBacktestContext(context.Background(), cs, symbol, candles, opts)
+	return res
+}
+
+// RunBacktestContext 在每根 K 线之前检查服务停机、显式取消和超时。
+func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string, candles []model.Candle, opts BacktestOptions) (*BacktestResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	feeRate := opts.FeeRate
-	if feeRate == 0 {
-		feeRate = 0.001
-	}
-	if feeRate < 0 {
-		feeRate = 0
-	}
-	slip := opts.SlippageBps / 10000
+	capital, feeRate, slip := backtestSettings(opts)
 
 	res := &BacktestResult{
 		StrategyID: cs.Def.ID, Symbol: symbol, Interval: cs.Def.Timeframe,
@@ -129,79 +139,77 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 
 	eng := NewEngine(cs)
 	ev := NewEvaluator(candles, nil)
-	st := NewState(symbol)
+	var history *PoolHistory
+	if opts.Market != nil {
+		history = opts.Market.History
+	}
+	period := int64(IntervalMinutes(cs.Def.Timeframe)) * 60
+	if period <= 0 {
+		return nil, fmt.Errorf("无效的回测周期 %q", cs.Def.Timeframe)
+	}
+	if history != nil && len(candles) > 0 {
+		from, to := res.StartTime, res.EndTime
+		if opts.StartTime > 0 {
+			from = opts.StartTime
+		}
+		if opts.EndTime > 0 {
+			to = opts.EndTime
+		}
+		res.Membership, res.UnknownBars = history.Timeline(from+period, to+period, period)
+		if res.UnknownBars > 0 {
+			ev.warn("缺少历史监控池成分，缺失期间禁止开仓")
+		}
+	}
+	if len(cs.inputs) > 0 || history != nil {
+		ev.SetMarket(symbol, cs.backtestMarket(symbol, candles, opts.Market))
+	}
+	for _, warning := range cs.Warnings {
+		ev.warn(warning)
+	}
+	st := NewState(marketSymbol(symbol))
+	var gate poolGate
+	minutes := IntervalMinutes(cs.Def.Timeframe)
+	var volume quoteWindow
 	cash := capital
-	var posQty, entryFeeTotal, entryQtyTotal float64
-	var curRuleName, curEntryDetail string
+	var fill backtestFill
 	var pending []Event
 	inPosBars := 0
 	activeRecIdx := -1
 
 	equityAt := func(i int) float64 {
-		if st.Position == nil || posQty <= 0 {
+		if st.Position == nil || fill.qty <= 0 {
 			return cash
 		}
 		closePx := candles[i].Close
 		if st.Position.Side == SideShort {
 			remOpenFee := 0.0
-			if entryQtyTotal > 0 {
-				remOpenFee = entryFeeTotal * (posQty / entryQtyTotal)
+			if fill.openedQty > 0 {
+				remOpenFee = fill.openingFee * (fill.qty / fill.openedQty)
 			}
-			return cash + posQty*st.Position.EntryPrice + posQty*(st.Position.EntryPrice-closePx) - remOpenFee
+			return cash + fill.qty*st.Position.EntryPrice + fill.qty*(st.Position.EntryPrice-closePx) - remOpenFee
 		}
-		return cash + posQty*closePx
-	}
-	fillPrice := func(px float64, adverseUp bool) float64 {
-		if adverseUp {
-			return px * (1 + slip)
-		}
-		return px * (1 - slip)
+		return cash + fill.qty*closePx
 	}
 
 	closeLeg := func(fillFx float64, exitIdx int, reason, exitDetail string, frac float64) {
 		pos := st.Position
-		legQty := posQty * frac
-		if legQty <= 0 || entryQtyTotal <= 0 {
+		trade, released := fill.close(pos, exitIdx, candles[exitIdx].TS, fillFx, frac, feeRate, reason, exitDetail)
+		if trade.Qty <= 0 {
 			return
 		}
-		entryPx := pos.EntryPrice
-		var gross float64
+		if period > 0 {
+			// 图表下标不含缺失的 K 线，持仓时长与时间止损仍按真实经过的周期计算。
+			trade.BarsHeld = int((trade.ExitTime - trade.EntryTime) / period)
+			if reason == ReasonEndOfData {
+				trade.BarsHeld++
+			}
+		}
+		// 原单标的空头在平仓时才扣开仓费。
 		if pos.Side == SideShort {
-			gross = legQty * (entryPx - fillFx)
-		} else {
-			gross = legQty * (fillFx - entryPx)
+			released = trade.EntryNotional + trade.PnL
 		}
-		openFeeLeg := entryFeeTotal * (legQty / entryQtyTotal)
-		closeFee := legQty * fillFx * feeRate
-		pnl := gross - openFeeLeg - closeFee
-		// 现金回流与执行账本一致：多头入场已扣名义+开仓费；空头入场只占保证金，平仓补扣双边费。
-		if pos.Side == SideShort {
-			cash += legQty*entryPx + gross - closeFee - openFeeLeg
-		} else {
-			cash += legQty*fillFx - closeFee
-		}
-		entryReason := ReasonSignal
-		if pos.RuleID == ActivationRuleID {
-			entryReason = ReasonActivation
-		}
-		entryDetail := curEntryDetail
-		if entryDetail == "" {
-			entryDetail = ExitReasonLabel(entryReason, pos.Side)
-		}
-		if exitDetail == "" {
-			exitDetail = ExitReasonLabel(reason, pos.Side)
-		}
-		notional := legQty * entryPx
-		res.Trades = append(res.Trades, Trade{
-			Side: pos.Side, RuleID: pos.RuleID, RuleName: curRuleName,
-			EntryTime: pos.EntryTime, EntryIndex: pos.EntryIdx, EntryPrice: entryPx,
-			ExitTime: candles[exitIdx].TS, ExitIndex: exitIdx, ExitPrice: fillFx,
-			Qty: legQty, EntryNotional: notional,
-			EntryReason: entryReason, EntryDetail: entryDetail,
-			ExitReason: reason, ExitDetail: exitDetail,
-			PnL: pnl, PnLPct: pctOf(pnl, notional), Fees: openFeeLeg + closeFee,
-			BarsHeld: exitIdx - pos.EntryIdx,
-		})
+		cash += released
+		res.Trades = append(res.Trades, trade)
 		mkKind := "exitLong"
 		if pos.Side == SideShort {
 			mkKind = "exitShort"
@@ -211,18 +219,42 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 		}
 		res.Markers = append(res.Markers, Marker{
 			Time: candles[exitIdx].TS, Index: exitIdx, Kind: mkKind,
-			Price: fillFx, Reason: reason, PnLPct: pctOf(pnl, notional),
+			Price: fillFx, Reason: reason, PnLPct: trade.PnLPct,
 		})
-		posQty -= legQty
 	}
 
+	// 历史回放中，指标和确认只能读取连续行情。成交记录和图表仍按原始下标返回。
+	base := 0
 	for i := range candles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if i == 0 || candles[i].TS != candles[i-1].TS+period {
+			if i > 0 {
+				st.RestartWindow(int((candles[i].TS - candles[base].TS) / period))
+				activeRecIdx = -1
+				ev.warn("主行情断档，指标及入场确认重新预热")
+			}
+			base = i
+			end := i + 1
+			for end < len(candles) && candles[end].TS == candles[end-1].TS+period {
+				end++
+			}
+			next := NewEvaluator(candles[base:end], nil)
+			next.market, next.warnings = ev.market, ev.warnings
+			ev = next
+		}
+		idx := i - base
 		// 1) 落实上根信号：以本根开盘价成交（含滑点）。
 		revExitMarkerIdx := -1
 		for _, e := range pending {
 			openPx := candles[i].Open
 			switch e.Kind {
 			case "entry":
+				if candles[i].TS-e.Time != int64(minutes*60) {
+					ev.warn("K 线不连续，已跳过无法在下一根开盘成交的开仓信号")
+					continue
+				}
 				if st.Position != nil {
 					continue
 				}
@@ -238,21 +270,13 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 					continue
 				}
 				adverseUp := e.Side == SideLong
-				fx := fillPrice(openPx, adverseUp)
-				qty := notional / fx
-				fee := notional * feeRate
-				if e.Side == SideShort {
-					cash -= notional
-				} else {
-					cash -= notional + fee
+				fx := backtestPrice(openPx, slip, adverseUp)
+				fill = newBacktestFill(e, i, notional, fx, feeRate)
+				cash -= notional
+				if e.Side == SideLong {
+					cash -= fill.openingFee
 				}
-				posQty, entryFeeTotal, entryQtyTotal = qty, fee, qty
-				curRuleName = e.RuleName
-				if curRuleName == "" {
-					curRuleName = e.RuleID
-				}
-				curEntryDetail = e.Detail
-				st.ConfirmEntry(e.Side, e.RuleID, i, candles[i].TS, fx)
+				st.ConfirmEntry(e.Side, e.RuleID, idx-1, candles[i].TS, fx)
 				if activeRecIdx >= 0 && activeRecIdx < len(res.Activations) {
 					res.Activations[activeRecIdx].TradesDuring++
 				}
@@ -277,38 +301,60 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 					continue
 				}
 				adverseUp := st.Position.Side == SideShort
-				fx := fillPrice(openPx, adverseUp)
+				fx := backtestPrice(openPx, slip, adverseUp)
 				beforeLen := len(res.Markers)
 				closeLeg(fx, i, e.Reason, e.Detail, 1)
 				if e.Reason == ReasonReverse && len(res.Markers) > beforeLen {
 					revExitMarkerIdx = len(res.Markers) - 1
 				}
 				st.ConfirmExit()
-				posQty, entryFeeTotal, entryQtyTotal = 0, 0, 0
-				curRuleName, curEntryDetail = "", ""
+				fill = backtestFill{}
 			case "scaleOut":
 				if st.Position == nil || e.Fraction <= 0 {
 					continue
 				}
 				adverseUp := st.Position.Side == SideShort
-				fx := fillPrice(openPx, adverseUp)
+				fx := backtestPrice(openPx, slip, adverseUp)
+				before := fill.qty
 				closeLeg(fx, i, ReasonScaleOut, e.Detail, e.Fraction)
-				if posQty <= 1e-12 {
+				if fill.qty < before {
+					st.Position.ConfirmScaleOut(e.ScaleOutIdx)
+				}
+				if fill.qty <= 1e-12 {
 					st.ConfirmExit()
-					posQty, entryFeeTotal, entryQtyTotal = 0, 0, 0
-					curRuleName, curEntryDetail = "", ""
+					fill = backtestFill{}
 				}
 			}
+		}
+		if revExitMarkerIdx >= 0 && st.Position == nil {
+			res.Trades[len(res.Trades)-1].unfilledReverse()
 		}
 		pending = nil
 
 		// 2) 已收盘 bar 判定（最后一根不判定：无次根可成交）。
 		if i < len(candles)-1 {
 			prevActIdx := st.ActivatedIdx
-			prevArmed := st.Armed
-			pending = eng.Step(st, ev, i)
+			var quote *float64
+			if min := cs.Def.Filters.MinQuoteVolume24h; min != nil && *min > 0 {
+				if ev.market != nil {
+					m := ev.market.data
+					key := SeriesKey{ev.market.symbol, cs.Def.Timeframe}
+					quote = m.historicalQuote(key, candles[i].TS+int64(minutes)*60)
+				} else {
+					quote = volume.push(candles, i, minutes)
+				}
+			}
+			restriction := cs.Def.EntryRestriction(symbol, quote)
+			if history != nil {
+				row, _ := history.At(candles[i].TS + int64(minutes)*60)
+				if cause := gate.restriction(st, row); cause != "" {
+					restriction = cause
+				}
+			}
+			ev.warn(restriction)
+			pending = eng.StepWithEligibility(st, ev, idx, restriction == "")
 			if cs.Def.Activation != nil {
-				if st.ActivatedIdx == i && st.ActivatedIdx != prevActIdx {
+				if st.ActivatedIdx == idx && st.ActivatedIdx != prevActIdx {
 					actReason := fmt.Sprintf("异动入池（保持%d根）", cs.Def.Activation.HoldBars)
 					res.Markers = append(res.Markers, Marker{
 						Time: candles[i].TS, Index: i, Kind: "activated",
@@ -321,18 +367,21 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 					})
 					activeRecIdx = len(res.Activations) - 1
 				}
-				if activeRecIdx >= 0 && st.ActiveUntilIdx >= i {
+				if activeRecIdx >= 0 && st.ActiveUntilIdx >= idx {
 					res.Activations[activeRecIdx].EndIndex = i
 					res.Activations[activeRecIdx].EndTime = candles[i].TS
 				}
-				if activeRecIdx >= 0 && i > st.ActiveUntilIdx {
+				if activeRecIdx >= 0 && idx > st.ActiveUntilIdx {
 					activeRecIdx = -1
 				}
 			}
-			if st.Armed != nil && st.Armed.ArmedIdx == i && (prevArmed == nil || prevArmed.ArmedIdx != i) {
+			for a := st.Armed; a != nil; a = a.Next() {
+				if a.ArmedIdx != idx {
+					continue
+				}
 				res.Markers = append(res.Markers, Marker{
-					Time: candles[i].TS, Index: i, Kind: "armed", Side: st.Armed.Side,
-					Price: candles[i].Close, Reason: fmt.Sprintf("前置触发(%s) · 观察期", st.Armed.Side),
+					Time: candles[i].TS, Index: i, Kind: "armed", Side: a.Side,
+					Price: candles[i].Close, Reason: a.Description(), Stage: a.StageIdx + 1, StageCount: a.StageCount,
 				})
 			}
 		}
@@ -346,15 +395,28 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 	if st.Position != nil && len(candles) > 0 {
 		last := len(candles) - 1
 		res.OpenAtEnd = true
-		closeLeg(candles[last].Close, last, ReasonEndOfData, fmt.Sprintf("回测区间结束按末根收盘价强制平%s", SideZh(st.Position.Side)), 1)
-		st.ConfirmExit()
+		if history != nil && opts.EndTime > res.EndTime {
+			ev.warn("区间末尾缺少主行情，未平仓部分按最近已知收盘价估值")
+			res.UnclosedPositions = 1
+			cash = equityAt(last)
+		} else {
+			closeLeg(candles[last].Close, last, ReasonEndOfData, endOfDataDetail(st.Position), 1)
+			st.ConfirmExit()
+		}
 	}
+	if len(cs.inputs) > 0 && len(candles) > 0 {
+		res.MarketSnapshot = cs.marketSnapshot(ev, len(ev.Candles)-1)
+	}
+	res.Warnings = ev.Warnings()
 	res.FinalEquity = cash
 	if len(candles) > 0 {
 		res.EquityCurve[len(res.EquityCurve)-1].Equity = cash
 	}
 	res.Metrics = computeMetrics(res.Trades, res.EquityCurve, inPosBars, len(candles), cs.Def.Timeframe)
-	return res
+	if res.UnclosedPositions > 0 {
+		res.Metrics.TotalPnL = res.FinalEquity - res.InitialCapital
+	}
+	return res, nil
 }
 
 // SizingNotional 统一仓位定容计算（回测与实盘共用）：
@@ -407,10 +469,15 @@ func pctOf(pnl, base float64) float64 {
 }
 
 func computeMetrics(trades []Trade, equity []EquityPoint, inPosBars, totalBars int, tf string) Metrics {
-	m := Metrics{TradeCount: len(trades)}
+	return summarizeMetrics(len(trades), func(i int) Trade { return trades[i] }, equity, inPosBars, totalBars, tf)
+}
+
+func summarizeMetrics(count int, trade func(int) Trade, equity []EquityPoint, inPosBars, totalBars int, tf string) Metrics {
+	m := Metrics{TradeCount: count}
 	wins, losses := 0, 0
 	holdSum := 0.0
-	for _, t := range trades {
+	for i := range count {
+		t := trade(i)
 		m.TotalPnL += t.PnL
 		holdSum += float64(t.BarsHeld)
 		if t.PnL > 0 {
@@ -466,11 +533,15 @@ func computeMetrics(trades []Trade, equity []EquityPoint, inPosBars, totalBars i
 		for _, r := range rets {
 			mean += r
 		}
-		mean /= float64(len(rets))
+		if len(rets) > 0 {
+			mean /= float64(len(rets))
+		}
 		for _, r := range rets {
 			sd += (r - mean) * (r - mean)
 		}
-		sd = math.Sqrt(sd / float64(len(rets)))
+		if len(rets) > 0 {
+			sd = math.Sqrt(sd / float64(len(rets)))
+		}
 		if sd > 0 {
 			mins := IntervalMinutes(tf)
 			if mins <= 0 {

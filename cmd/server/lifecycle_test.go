@@ -120,11 +120,17 @@ func TestMultiStepScaleOutUsesRemainingQuantity(t *testing.T) {
 	if p := mgr.Positions()[0]; p.Qty != 2.5 || !slices.Equal(p.ScaleOutSteps, []int{1, 2}) {
 		t.Fatalf("quantity %v, steps %v", p.Qty, p.ScaleOutSteps)
 	}
+	if filled := r.sessions[def.ID+"|"+sym].state.Position.ScaleOutFilled; !filled[0] || !filled[1] {
+		t.Fatalf("missing actual fills %v", filled)
+	}
 	delete(r.sessions, def.ID+"|"+sym)
 	r.reload()
 	done := r.sessions[def.ID+"|"+sym].state.Position.ScaleOutDone
 	if !done[0] || !done[1] {
 		t.Fatal("did not recover both steps", done)
+	}
+	if filled := r.sessions[def.ID+"|"+sym].state.Position.ScaleOutFilled; !filled[0] || !filled[1] {
+		t.Fatalf("restart lost actual fills %v", filled)
 	}
 }
 

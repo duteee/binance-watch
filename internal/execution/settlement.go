@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +10,8 @@ import (
 
 	"binance-trader/internal/config"
 	"binance-trader/internal/model"
+	"binance-trader/internal/store"
+	"binance-trader/internal/strategyx"
 )
 
 // channelMu covers routing through settlement. Never hold mu across network calls.
@@ -16,6 +19,17 @@ func (m *Manager) finishFlight(sym string) {
 	m.mu.Lock()
 	delete(m.closing, sym)
 	m.mu.Unlock()
+}
+
+type entryStore interface {
+	SaveStateIf(model.RuntimeState, func(*sql.Tx, string) error) error
+	CheckPortfolio(func(*sql.Tx, string) error) error
+}
+
+func checkEntry(sig model.Signal) func(*sql.Tx, string) error {
+	return func(tx *sql.Tx, accountID string) error {
+		return strategyx.CheckEntryActivation(tx, accountID, sig.StrategyID, sig.StrategyVersion, sig.SwitchRevision)
+	}
 }
 
 func (m *Manager) reserveLocked(in *model.OrderIntent, cfg config.Config) error {
@@ -27,10 +41,17 @@ func (m *Manager) reserveLocked(in *model.OrderIntent, cfg config.Config) error 
 	if in.OrderType == "" {
 		in.OrderType = "MARKET"
 	}
+	if in.OrderType == "LIMIT_IOC" && in.Kind != "OPEN" {
+		in.LimitPrice = IOCPrice(in.RefPrice, in.TickSize, cfg.Execution.MaxSlippageBps, in.Side == "BUY")
+	}
 	m.pending[in.Symbol] = *in
 	m.rememberOrder(in.Symbol, in.ClientID, 0)
 	m.revision++
-	if err := m.persistStateLocked(); err != nil {
+	var entry *model.Signal
+	if in.Kind == "OPEN" && in.Mode == "live" && in.Signal.StrategyID != "" {
+		entry = &in.Signal
+	}
+	if err := m.persistReportLocked(nil, nil, entry); err != nil {
 		delete(m.pending, in.Symbol)
 		return fmt.Errorf("委托预留写入失败: %w", err)
 	}
@@ -41,6 +62,20 @@ func (m *Manager) submitReserved(ctx context.Context, in model.OrderIntent, metr
 	var o model.Order
 	var err error
 	if b, ok := m.broker.(*BinanceBroker); ok {
+		if in.Kind == "OPEN" && in.Signal.StrategyID != "" {
+			if gate, ok := m.st.(entryStore); ok {
+				err = gate.CheckPortfolio(checkEntry(in.Signal))
+			}
+			m.mu.Lock()
+			paused := len(m.locks) != 0 || m.draining > 0 || m.accountViewLocked().reason() != ""
+			m.mu.Unlock()
+			if err == nil && (paused || !b.auto) {
+				err = errors.New("账户已停开，取消未发送的策略委托")
+			}
+			if err != nil {
+				return m.settle(ctx, in, o, err, metrics)
+			}
+		}
 		o, err = b.Submit(ctx, in)
 	} else if b, ok := m.broker.(SmartBroker); ok {
 		o.FilledPx, o.FilledQty, err = b.SmartOrder(ctx, in.Symbol, in.Side, in.Qty, in.RefPrice, in.TickSize)
@@ -59,7 +94,14 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	o.Symbol, o.Side, o.Qty, o.Price = sym, in.Side, in.Qty, in.RefPrice
 	o.Type, o.Mode, o.ClientID, o.Reason = in.OrderType, in.Mode, in.ClientID, in.Reason
 	m.mu.Lock()
-	if m.pending[sym].ClientID != in.ClientID {
+	// ImportExit already owns the symbol. A verified external fill must never
+	// appear in a concurrently saved snapshot as a queryable local order.
+	if in.Kind == "IMPORT" {
+		if !m.closing[sym] || m.pending[sym].ClientID != "" || m.imported[orderKey(sym, o.ExchangeID)] {
+			m.mu.Unlock()
+			return nil, 0, errors.New("补记退出状态已变化，请重新核对")
+		}
+	} else if m.pending[sym].ClientID != in.ClientID {
 		m.mu.Unlock()
 		return nil, 0, fmt.Errorf("委托已处理或编号不一致")
 	}
@@ -68,6 +110,15 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	m.revision++
 	if err == nil && (!positive(o.FilledPx) || !positive(o.FilledQty) || o.FilledQty > in.Qty || opening != (pos == nil)) {
 		err = errUnknown
+	}
+	if err == nil && o.BaseFeeQty > 0 {
+		if !positive(in.StepSize) {
+			meta, _ := m.meta(sym)
+			in.StepSize = meta.StepSize
+		}
+		if !opening || in.Universe != "spot" || sig.Side != "LONG" || !positive(in.StepSize) || o.BaseFeeQty >= o.FilledQty {
+			err = errUnknown
+		}
 	}
 	if err != nil {
 		kind := "ENTRY_REJECTED"
@@ -105,10 +156,14 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	}
 	o = m.recordOrder(o)
 	var realized float64
-	var before model.Position
+	var trade *model.TradeRecord
 	if opening {
 		short := sig.Side == "SHORT"
-		m.ledger.OpenCharge(sym, q, px, short)
+		if o.BaseFeeQty > 0 {
+			q = m.chargeSpotBuy(sym, q, o.BaseFeeQty, px, in.StepSize)
+		} else {
+			m.ledger.OpenCharge(sym, q, px, short)
+		}
 		pos = &model.Position{Symbol: sym, Universe: in.Universe, Side: sig.Side, Qty: q, EntryClientID: in.ClientID, EntryPrice: px, CurrentPrice: px, HighestPrice: px, LowestPrice: px, TickSize: in.TickSize, EntryTS: in.TS,
 			SignalType: string(sig.Type), EntryReason: sig.Reason, EntryMetrics: cloneMetrics(sig.Metrics), StrategyID: sig.StrategyID,
 			StrategyName: sig.StrategyName, StrategyVersion: sig.StrategyVersion, RuleID: sig.RuleID, ExitPolicy: sig.ExitPolicy, Protection: "none"}
@@ -126,9 +181,13 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 				pos.SLPrice = RoundPrice(px*(1-direction*sl/100), in.TickSize)
 			}
 		}
-		m.positions[sym] = pos
+		if q > 0 {
+			m.positions[sym] = pos
+		} else {
+			pos = nil
+		}
 	} else {
-		before = *pos
+		before := *pos
 		if q == pos.Qty {
 			realized = m.ledger.SettleClose(sym, pos.Side, q, pos.EntryPrice, px)
 			delete(m.positions, sym)
@@ -150,6 +209,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 				pos.EntryClientID = in.ClientID
 			}
 		}
+		trade = m.buildTrade(before, q, px, realized, in.Reason, metrics, o.TS)
 	}
 	protect := pos != nil && pos.StrategyID == "" && (pos.TPPrice > 0 || pos.SLPrice > 0)
 	var snapshot model.Position
@@ -158,8 +218,9 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 		m.locks["protection:"+sym] = "等待保护单确认"
 		snapshot = *pos
 	}
-	m.checkLimitsLocked(cfg)
-	saveErr := m.persistStateLocked()
+	m.applyLimitsLocked(cfg)
+	_, atomicReport := m.st.(store.StateReportStore)
+	saveErr := m.persistReportLocked(&o, trade, nil)
 	m.mu.Unlock()
 	if protect {
 		protectionErr := m.broker.PlaceTPSL(ctx, snapshot)
@@ -179,9 +240,14 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 			m.auditControl("保护单未确认 " + sym + "，请核对交易所委托")
 		}
 	}
-	if m.st != nil {
+	if !atomicReport && m.st != nil {
 		if writeErr := m.st.AppendOrder(o); writeErr != nil {
 			m.storageFailure("订单记录", writeErr)
+		}
+		if as, ok := m.st.(store.AuditStore); ok && trade != nil {
+			if writeErr := as.AppendTrade(*trade); writeErr != nil {
+				m.storageFailure("平仓记录", writeErr)
+			}
 		}
 	}
 	m.emit("order", o)
@@ -194,7 +260,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 			kind = "EXIT_FILLED"
 			m.emit("positionClosed", sym)
 		}
-		m.recordTradeAndAudit(before, q, px, realized, in.Reason, kind, metrics, o.TS)
+		m.publishTrade(*trade, kind)
 	}
 	if m.nt != nil {
 		m.nt.SendAsync("委托成交", fmt.Sprintf("%s %s %s %g @ %g", sym, in.Side, o.Status, q, px))

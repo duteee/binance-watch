@@ -5,27 +5,20 @@ import (
 	"sort"
 )
 
-// ArmedState 两阶段入场的观察期状态（先触发 Setup，在观察窗内等待 Confirm 确认）。
-type ArmedState struct {
-	RuleID    string
-	Side      string
-	ArmedIdx  int
-	ExpireIdx int
-}
-
 // State 单（策略×币种）评估状态。绑定于一条单调增长的 K 线序列（bar 下标稳定）；
 // 实盘 Runner 自维护每键窗口，回测用整段历史，二者一致。
-// 有限状态机阶段：IDLE -> (Activation命中) -> ACTIVE -> (Setup命中) -> ARMED -> (Confirm命中) -> IN_POSITION -> IDLE。
+// 空仓和持仓反手共用入场观察状态。持仓时 Phase 始终为 IN_POSITION。
 type State struct {
 	Symbol string
 	// Position 已确认持仓（由执行方在成交后 ConfirmEntry 写入；Step 本身不写）。
 	Position       *PosState
-	Armed          *ArmedState
+	Armed          *ArmedState // 按规则优先级排列的观察期，首项优先级最高
 	ActivatedIdx   int
 	ActiveUntilIdx int
 	ActivatedAt    int64
 	ActivatedPrice float64
 	LastEvalIdx    int
+	lastEvalTime   int64
 	RuleLastIdx    map[string]int // ruleID → 最近产出入场事件的 bar 下标（冷却判定）
 	LastEntryIdx   int
 }
@@ -51,24 +44,25 @@ func NewState(symbol string) *State {
 	}
 }
 
-// PosState 已确认持仓的策略侧账本（成交价/峰谷由执行方确认，Step 只读判定）。
+// PosState 已确认持仓的策略侧账本。成交价和实际减仓由执行方确认。
 type PosState struct {
-	Side         string
-	RuleID       string
-	EntryIdx     int
-	EntryTime    int64 // 秒
-	EntryPrice   float64
-	Peak         float64      // 入场后最高 bar 高点
-	Trough       float64      // 入场后最低 bar 低点
-	ScaleOutDone map[int]bool // exits.scaleOut 下标
+	Side           string
+	RuleID         string
+	EntryIdx       int
+	EntryTime      int64 // 秒
+	EntryPrice     float64
+	Peak           float64      // 入场后最高 bar 高点
+	Trough         float64      // 入场后最低 bar 低点
+	ScaleOutDone   map[int]bool // 已发出减仓意图，失败可回滚，按 exits.scaleOut 下标
+	ScaleOutFilled map[int]bool // 执行方已确认成交的档位，按 exits.scaleOut 下标
 }
 
 // ConfirmEntry 成交确认后登记持仓（回测在成交 bar 开盘、实盘在信号 bar 收盘后市价成交时调用）。
 func (s *State) ConfirmEntry(side, ruleID string, idx int, ts int64, price float64) {
-	s.Armed = nil
+	s.ResetArmed()
 	s.Position = &PosState{
 		Side: side, RuleID: ruleID, EntryIdx: idx, EntryTime: ts, EntryPrice: price,
-		Peak: price, Trough: price, ScaleOutDone: map[int]bool{},
+		Peak: price, Trough: price, ScaleOutDone: map[int]bool{}, ScaleOutFilled: map[int]bool{},
 	}
 	s.LastEntryIdx = idx
 }
@@ -76,7 +70,7 @@ func (s *State) ConfirmEntry(side, ruleID string, idx int, ts int64, price float
 // ConfirmExit 离场成交后清仓。
 func (s *State) ConfirmExit() {
 	s.Position = nil
-	s.Armed = nil
+	s.ResetArmed()
 }
 
 // Event 状态机产出的交易意图（成交由执行方完成，价格口径见各执行方）。
@@ -147,8 +141,8 @@ func (cs *CompiledStrategy) SortEntryByPriority() {
 }
 
 // Engine 评估状态机：纯决策逻辑（无 IO）。Step 消费当前已收盘 bar[idx] 与其上下文，
-// 产出交易事件；持仓的建立/清除由执行方经 ConfirmEntry/ConfirmExit 完成，
-// 执行失败（如实盘拒单）则状态保持原样，天然回滚。
+// 产出交易事件。持仓的建立/清除由执行方经 ConfirmEntry/ConfirmExit 完成。
+// 发出事件即消耗本轮确认，执行失败后也不能复用旧观察期直接开仓。
 type Engine struct {
 	cs *CompiledStrategy
 }
@@ -163,51 +157,8 @@ func (e *Engine) cooldownBars(rule EntryRule) int {
 	if mins <= 0 {
 		mins = 1
 	}
-	bars := rule.CooldownMin / mins
-	if bars < 1 {
-		bars = 1
-	}
-	return bars
-}
-
-// ruleHit 判定单条入场规则在 idx 是否命中（条件树或表达式），含冷却。
-func (e *Engine) ruleHit(st *State, ev *Evaluator, rule CompiledRule, idx int) bool {
-	if cd := e.cooldownBars(rule.Rule); cd > 0 {
-		if last, ok := st.RuleLastIdx[rule.Rule.ID]; ok && idx-last < cd {
-			return false
-		}
-	}
-	if rule.When != nil {
-		hit, _ := ev.Eval(rule.When, idx)
-		return hit
-	}
-	if rule.Expr != nil {
-		hit, err := rule.Expr.eval(ev, idx)
-		return err == nil && hit
-	}
-	return false
-}
-
-// ruleConfirmHit 判定两阶段规则的二次确认条件在 idx 是否命中。
-func (e *Engine) ruleConfirmHit(ev *Evaluator, rule CompiledRule, idx int) bool {
-	if rule.Confirm != nil {
-		hit, _ := ev.Eval(rule.Confirm, idx)
-		return hit
-	}
-	if rule.ConfirmExpr != nil {
-		hit, err := rule.ConfirmExpr.eval(ev, idx)
-		return err == nil && hit
-	}
-	return false
-}
-
-func (e *Engine) findRule(ruleID string) (CompiledRule, bool) {
-	for _, r := range e.cs.Entry {
-		if r.Rule.ID == ruleID {
-			return r, true
-		}
-	}
-	return CompiledRule{}, false
+	// 例如 5 分钟周期上的 6 分钟冷却，要等两根收盘才能再次触发。
+	return 1 + (rule.CooldownMin-1)/mins
 }
 
 func evalCondPair(ev *Evaluator, cc *CompiledCondition, ce *compiledExpr, idx int) bool {
@@ -215,11 +166,8 @@ func evalCondPair(ev *Evaluator, cc *CompiledCondition, ce *compiledExpr, idx in
 		hit, _ := ev.Eval(cc, idx)
 		return hit
 	}
-	if ce != nil {
-		hit, err := ce.eval(ev, idx)
-		return err == nil && hit
-	}
-	return false
+	hit, valid := ev.evalExpr(ce, idx)
+	return valid && hit
 }
 
 func barDirectionSide(ev *Evaluator, idx int) string {
@@ -277,21 +225,37 @@ func (e *Engine) activationEntrySide(ev *Evaluator, idx int, splitMatchSide stri
 	}
 }
 
-// Step 对已收盘 bar[idx] 作出至多一组事件。判定顺序：
+// Step 对已收盘 bar[idx] 作出至多一组事件，调用方未施加额外入场限制。
+func (e *Engine) Step(st *State, ev *Evaluator, idx int) []Event {
+	return e.StepWithEligibility(st, ev, idx, true)
+}
+
+// StepWithEligibility 在仅跟踪等情形下继续处理已有持仓，禁止开仓和反手开新仓。判定顺序：
 // 1) 若配了动态异动激活（Activation），先判定是否进入/续期活跃目标池；
 // 2) 持仓中 → 硬退出（止损→止盈→移动→时间→信号退出）→ 反手（若已过活跃期且需反手则只平不开）→ 分批止盈；
 // 3) 若刚从休眠首次入池且配置了「入池当场开仓（统一方向或分多空匹配方向）」，立即产生开仓事件；
-// 4) 观察期（ARMED）→ 超时回退 IDLE，否则判定二次确认条件；
-// 5) 空仓（IDLE/ACTIVE）→ 若配了激活池且当前不在活跃期则跳过，否则按优先级入场规则首命中。
-func (e *Engine) Step(st *State, ev *Evaluator, idx int) []Event {
-	if idx < 0 || idx >= len(ev.Candles) {
+// 4) 空仓且允许入场时，与反手一样逐条推进观察期，按优先级取第一条已完成全部确认的规则。
+func (e *Engine) StepWithEligibility(st *State, ev *Evaluator, idx int, allowEntry bool) []Event {
+	if idx < 0 || idx >= len(ev.Candles) || idx <= st.LastEvalIdx {
 		return nil
 	}
 	bar := ev.Candles[idx]
-	st.LastEvalIdx = idx
+	if st.Armed != nil && (bar.TS != 0 || st.lastEvalTime != 0) {
+		period := int64(IntervalMinutes(e.cs.Def.Timeframe)) * 60
+		if bar.TS-st.lastEvalTime != int64(idx-st.LastEvalIdx)*period {
+			st.ResetArmed()
+			ev.warn("K 线时间不连续，已取消未完成的入场确认")
+		}
+	}
+	st.LastEvalIdx, st.lastEvalTime = idx, bar.TS
 
 	hasAct := e.cs.Def.Activation != nil
 	pos := st.Position
+	ev.position = pos
+	if !allowEntry && pos == nil {
+		st.ResetArmed()
+		return nil
+	}
 	newlyActivated := false
 	actMatchSide := ""
 	// 状态机约束：只有在空仓(IDLE->ACTIVE)或当前仍在活跃期内未断档时才评估激活信号；
@@ -313,13 +277,14 @@ func (e *Engine) Step(st *State, ev *Evaluator, idx int) []Event {
 	isActive := !hasAct || (st.ActiveUntilIdx >= 0 && idx <= st.ActiveUntilIdx)
 
 	if pos == nil {
+		if !isActive || newlyActivated {
+			st.ResetArmed() // 观察期不能跨越两次独立的入池
+		}
 		if !isActive {
-			st.Armed = nil
 			return nil
 		}
 		if newlyActivated {
 			if actSide := e.activationEntrySide(ev, idx, actMatchSide); actSide != "" {
-				st.Armed = nil
 				st.LastEntryIdx = idx
 				rName := "入池当场开" + SideZh(actSide)
 				return []Event{{
@@ -329,49 +294,7 @@ func (e *Engine) Step(st *State, ev *Evaluator, idx int) []Event {
 				}}
 			}
 		}
-		if st.Armed != nil {
-			if idx > st.Armed.ExpireIdx {
-				st.Armed = nil
-			} else if rule, ok := e.findRule(st.Armed.RuleID); ok {
-				if e.ruleConfirmHit(ev, rule, idx) {
-					st.Armed = nil
-					st.RuleLastIdx[rule.Rule.ID] = idx
-					st.LastEntryIdx = idx
-					rName := ruleDisplayName(rule)
-					return []Event{{
-						Kind: "entry", Side: rule.Rule.Side, RuleID: rule.Rule.ID, RuleName: rName,
-						Reason: ReasonSignal, Detail: fmt.Sprintf("观察期确认「%s」开%s", rName, SideZh(rule.Rule.Side)),
-						Index: idx, Time: bar.TS, Price: bar.Close,
-					}}
-				}
-				return nil // 仍在观察窗口内，等待确认
-			} else {
-				st.Armed = nil
-			}
-		}
-		for _, rule := range e.cs.Entry {
-			if !e.ruleHit(st, ev, rule, idx) {
-				continue
-			}
-			if rule.Confirm != nil || rule.ConfirmExpr != nil {
-				st.Armed = &ArmedState{
-					RuleID:    rule.Rule.ID,
-					Side:      rule.Rule.Side,
-					ArmedIdx:  idx,
-					ExpireIdx: idx + rule.Rule.ConfirmWithinBars,
-				}
-				return nil
-			}
-			st.RuleLastIdx[rule.Rule.ID] = idx
-			st.LastEntryIdx = idx
-			rName := ruleDisplayName(rule)
-			return []Event{{
-				Kind: "entry", Side: rule.Rule.Side, RuleID: rule.Rule.ID, RuleName: rName,
-				Reason: ReasonSignal, Detail: fmt.Sprintf("触发规则「%s」开%s", rName, SideZh(rule.Rule.Side)),
-				Index: idx, Time: bar.TS, Price: bar.Close,
-			}}
-		}
-		return nil
+		return e.entryEvents(st, ev, idx, isActive)
 	}
 
 	// 持仓中：先以当前根高低点刷新峰谷（trailing 判定用）。
@@ -386,49 +309,22 @@ func (e *Engine) Step(st *State, ev *Evaluator, idx int) []Event {
 
 	// 硬退出（止损优先于止盈/反手，避免新信号掩盖风险敞口）。
 	if reason, detail := e.hardExit(ev, idx, pos); reason != "" {
+		st.ResetArmed()
 		return []Event{{Kind: "exit", Side: pos.Side, RuleID: pos.RuleID, Reason: reason, Detail: detail, Index: idx, Time: bar.TS, Price: bar.Close}}
 	}
 
-	// 反向入场规则命中时的处理（仍在活跃期则反手产出 exit+entry；已退出活跃期只平不开新反向仓）。
-	for _, rule := range e.cs.Entry {
-		if rule.Rule.Side == pos.Side {
-			continue
+	if e.cs.Def.Position.ReverseOnOpposite {
+		if events := e.entryEvents(st, ev, idx, isActive && allowEntry); len(events) > 0 {
+			return events
 		}
-		if e.ruleHit(st, ev, rule, idx) {
-			if e.cs.Def.Position.ReverseOnOpposite {
-				rName := ruleDisplayName(rule)
-				if !isActive {
-					return []Event{
-						{
-							Kind: "exit", Side: pos.Side, RuleID: pos.RuleID, Reason: ReasonSignalExit,
-							Detail: fmt.Sprintf("触发反向规则「%s」平%s（活跃期已结束，不反手）", rName, SideZh(pos.Side)),
-							Index:  idx, Time: bar.TS, Price: bar.Close,
-						},
-					}
-				}
-				st.RuleLastIdx[rule.Rule.ID] = idx
-				st.LastEntryIdx = idx
-				return []Event{
-					{
-						Kind: "exit", Side: pos.Side, RuleID: pos.RuleID, Reason: ReasonReverse,
-						Detail: fmt.Sprintf("触发反向规则「%s」平%s并反手开%s", rName, SideZh(pos.Side), SideZh(rule.Rule.Side)),
-						Index:  idx, Time: bar.TS, Price: bar.Close,
-					},
-					{
-						Kind: "entry", Side: rule.Rule.Side, RuleID: rule.Rule.ID, RuleName: rName, Reason: ReasonSignal,
-						Detail: fmt.Sprintf("反手信号「%s」开%s", rName, SideZh(rule.Rule.Side)),
-						Index:  idx, Time: bar.TS, Price: bar.Close,
-					},
-				}
-			}
-			break // 反向信号命中但策略配置为不反手：本根不再评估其他退出新信号（硬退出已判）
-		}
+	} else {
+		st.ResetArmed()
 	}
 
 	// 分批止盈（多档可同bar触发多档）。
 	var scaleEvents []Event
 	for i, so := range exits.ScaleOut {
-		if !pos.ScaleOutDone[i] && pnlPct >= so.AtPct {
+		if !pos.ScaleOutDone[i] && !pos.ScaleOutFilled[i] && pnlPct >= so.AtPct {
 			pos.ScaleOutDone[i] = true
 			scaleEvents = append(scaleEvents, Event{
 				Kind: "scaleOut", Side: pos.Side, RuleID: pos.RuleID, Reason: ReasonScaleOut,
@@ -475,7 +371,7 @@ func (e *Engine) hardExit(ev *Evaluator, idx int, pos *PosState) (string, string
 			return ReasonSignalExit, "满足策略退出条件平" + sZh
 		}
 	} else if e.cs.ExitExpr != nil {
-		if hit, err := e.cs.ExitExpr.eval(ev, idx); err == nil && hit {
+		if hit, valid := ev.evalExpr(e.cs.ExitExpr, idx); valid && hit {
 			return ReasonSignalExit, "满足策略退出表达式平" + sZh
 		}
 	}

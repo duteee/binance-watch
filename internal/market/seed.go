@@ -60,12 +60,14 @@ func (f *BinanceFeed) SeedHistory(ctx context.Context, engine interface {
 			}
 			// 权重预算不足时短暂等待（ctx 可取消），避免即刻被拒后直接放弃该币种。
 			waitWeight()
-			candles, err := f.Klines(ctx, sym, "1m", 500, 0)
+			// 整个回填使用请求开始前的收盘边界，避免请求跨分钟把尾根当作已确认。
+			now := time.Now().Truncate(time.Minute)
+			endMS := now.UnixMilli() - 1
+			candles, err := f.Klines(ctx, sym, "1m", 500, endMS)
 			if err != nil {
 				slog.Debug("seed klines failed", "symbol", sym, "err", err)
 				return
 			}
-			now := time.Now()
 			cutoff := now.Add(-70 * time.Minute)
 			n := 0
 			for _, c := range candles {
@@ -85,17 +87,20 @@ func (f *BinanceFeed) SeedHistory(ctx context.Context, engine interface {
 			}
 			// 长窗口回填：拉最近 1500 根 1m K 线灌入 barRing（分页：1000 + 更早 500）。
 			if needLong && ctx.Err() == nil && waitWeight() {
-				if page1, err := f.Klines(ctx, sym, "1m", 1000, 0); err == nil {
-					if len(page1) == 1000 && waitWeight() {
-						if page2, err2 := f.Klines(ctx, sym, "1m", 500, page1[0].TS*1000-1); err2 == nil {
-							for _, c := range page2 {
+				if page1, err := f.Klines(ctx, sym, "1m", 1000, endMS); err == nil {
+					seedClosed := func(bars []model.Candle) {
+						for _, c := range bars {
+							if c.Close > 0 && c.TS+60 <= now.Unix() {
 								engine.SeedCandle(sym, c)
 							}
 						}
 					}
-					for _, c := range page1 {
-						engine.SeedCandle(sym, c)
+					if len(page1) == 1000 && waitWeight() {
+						if page2, err2 := f.Klines(ctx, sym, "1m", 500, page1[0].TS*1000-1); err2 == nil {
+							seedClosed(page2)
+						}
 					}
+					seedClosed(page1)
 				} else {
 					slog.Debug("seed long bars failed", "symbol", sym, "err", err)
 				}

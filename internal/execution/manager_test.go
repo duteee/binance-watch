@@ -151,6 +151,24 @@ func TestOpenSignalStrategySkipsGlobalTPSL(t *testing.T) {
 	}
 }
 
+func TestRiskReadsCannotRollDayOrAdvanceLegacyPeak(t *testing.T) {
+	cfg := config.Default()
+	m := NewManager(func() config.Config { return cfg }, newFakeMarket(), &fakeBroker{mode: "paper"}, nil, nil, nil)
+	m.ledger.realizedDay = "2001-01-01"
+	m.ledger.realizedToday = -123
+	m.peak = 1
+	m.locks["daily"] = "prior day"
+	for i := 0; i < 50; i++ {
+		if m.DailyPnL() != 0 || !m.RiskSnapshot().Halted || m.peak != 1 || m.ledger.realizedToday != -123 {
+			t.Fatal("read changed the ledger")
+		}
+	}
+	m.MonitorTick(t.Context())
+	if m.ledger.realizedDay != todayKey() || m.ledger.realizedToday != 0 || m.peak <= 1 || m.Halted() {
+		t.Fatal("monitor did not roll the day and advance the peak")
+	}
+}
+
 func TestOpenSignalChecksCashAndZeroTPSL(t *testing.T) {
 	cfg := config.Default()
 	cfg.Risk.CapitalUSDT = 500
@@ -402,12 +420,13 @@ func TestBinanceBrokerLimitIOCClientOrderIDAndFetchPositions(t *testing.T) {
 	cfg.Binance.LiveTrading = true
 	cfg.Binance.APIKeyEnv = "TEST_KEY"
 	cfg.Binance.APISecretEnv = "TEST_SEC"
-	cfg.Binance.APIBase = srv.URL
+	cfg.Binance.APIBase = "https://fapi.binance.com"
 	cfg.Execution.Mode = "live"
 	cfg.Execution.OrderType = "LIMIT_IOC"
 	cfg.Execution.MaxSlippageBps = 50
 
 	b := NewBinanceBroker(cfg)
+	b.cfg.Binance.APIBase = srv.URL // loopback fixture after production endpoint validation
 	px, qty, err := b.SmartOrder(context.Background(), "BTCUSDT", "BUY", 1, 100, 0.01)
 	if err != nil {
 		t.Fatalf("SmartOrder IOC failed: %v", err)

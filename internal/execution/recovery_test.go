@@ -76,7 +76,7 @@ func TestRestartLooksUpUnknownOrderExactlyOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b := &BinanceBroker{cfg: cfg, enabled: true, client: srv.Client()}
+		b := &BinanceBroker{cfg: cfg, enabled: true, auto: true, client: srv.Client()}
 		return NewManager(func() config.Config { return cfg }, market, b, st, nil, nil), st
 	}
 	m, st := start()
@@ -261,7 +261,6 @@ func TestUnknownCloseRetainsPositionAndReduceOnly(t *testing.T) {
 
 func TestProtectionFailureKeepsExposureAndBlocksEntries(t *testing.T) {
 	m, _, _, sig := safetyPrepare()
-	sig.StrategyID = ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/fapi/v1/order":
@@ -279,7 +278,9 @@ func TestProtectionFailureKeepsExposureAndBlocksEntries(t *testing.T) {
 	cfg := m.cfg()
 	cfg.Binance.APIBase = srv.URL
 	m.SetBroker(&BinanceBroker{cfg: cfg, enabled: true, client: srv.Client()})
-	safetyOpen(t, m, sig)
+	if o, err := m.OpenManual(t.Context(), cfg.Market.Universe, sig.Symbol, "LONG", 1000); err != nil || o.FilledQty != 10 {
+		t.Fatal(o, err)
+	}
 	if r := m.RiskSnapshot(); !r.Halted || r.Positions[0].Protection != "unconfirmed" || m.Resume("early") == nil {
 		t.Fatal(r)
 	}

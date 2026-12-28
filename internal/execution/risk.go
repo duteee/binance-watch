@@ -29,6 +29,7 @@ type RiskContext struct {
 
 	// 由风控定容规则写入，供后续规则与下单通道使用
 	ResolvedQty      float64
+	LimitPrice       float64
 	ResolvedNotional float64
 	RequiredCash     float64
 }
@@ -163,16 +164,27 @@ func (OrderSizingRiskRule) Check(rc *RiskContext) error {
 		slog.Warn("strategy order size capped by global maxOrderUsdt", "symbol", rc.Sig.Symbol, "requested", rc.RequestedUSDT, "maxOrderUsdt", usdt)
 	}
 	usdt = min(usdt, rc.RequestedUSDT)
-	qty := usdt / rc.RefPrice
+	budget, minPrice := rc.RefPrice, rc.RefPrice
+	if rc.Cfg.Execution.OrderType == "LIMIT_IOC" {
+		rc.LimitPrice = IOCPrice(rc.RefPrice, rc.Meta.TickSize, rc.Cfg.Execution.MaxSlippageBps, rc.Sig.Side == "LONG")
+		if !positive(rc.LimitPrice) {
+			return fmt.Errorf("无法确认 IOC 限价")
+		}
+		budget, minPrice = max(budget, rc.LimitPrice), min(minPrice, rc.LimitPrice)
+	}
+	qty := usdt / budget
 	if rc.HasMeta && rc.Meta.StepSize > 0 {
 		qty = RoundDown(qty, rc.Meta.StepSize)
 	}
 	if !positive(qty) {
 		return fmt.Errorf("数量步长过滤后数量为 0")
 	}
-	notional := qty * rc.RefPrice
-	if rc.HasMeta && rc.Meta.MinNotional > 0 && notional < rc.Meta.MinNotional {
-		return fmt.Errorf("名义价值 %.2f < MIN_NOTIONAL %.2f", notional, rc.Meta.MinNotional)
+	notional := qty * budget
+	if !positive(notional) || notional > usdt+1e-9 {
+		return fmt.Errorf("委托名义金额超出预算")
+	}
+	if rc.HasMeta && rc.Meta.MinNotional > 0 && qty*minPrice < rc.Meta.MinNotional {
+		return fmt.Errorf("名义价值 %.2f < MIN_NOTIONAL %.2f", qty*minPrice, rc.Meta.MinNotional)
 	}
 	rc.ResolvedQty = qty
 	rc.ResolvedNotional = notional

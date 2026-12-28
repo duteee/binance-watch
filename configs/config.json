@@ -32,11 +32,13 @@
     "trailingStopPct": 3
   },
   "execution": {
-    "mode": "live",
+    "mode": "paper",
     "orderType": "MARKET"
   },
   "binance": {
     "liveTrading": false,
+    "multiMarket": true,
+    "portfolioMargin": false,
     "apiKeyEnv": "BINANCE_API_KEY",
     "apiSecretEnv": "BINANCE_API_SECRET",
     "weightLimitPerMin": 1200,

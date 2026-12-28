@@ -39,7 +39,9 @@ func ControlAccess(token string, liveEnabled bool) echo.MiddlewareFunc {
 			}
 			host, _, _ := net.SplitHostPort(r.RemoteAddr)
 			local := net.ParseIP(host).IsLoopback()
-			if !local || (r.Method != http.MethodGet && (liveEnabled || token != "")) {
+			// 已提交的草稿回测结果只对具备提交权限的调用方开放。
+			controlled := r.Method != http.MethodGet || strings.HasPrefix(r.URL.Path, "/api/backtests/jobs")
+			if !local || (controlled && (liveEnabled || token != "")) {
 				if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 					return jsonErr(c, 403, "操作需要控制令牌，请在风控中心授权")
 				}

@@ -6,6 +6,7 @@
 package strategyx
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -14,21 +15,59 @@ import (
 
 // Strategy 一个可保存/可复制/可导入导出的策略定义（模板）。
 type Strategy struct {
-	ID          string             `json:"id"`
-	Name        string             `json:"name"`
-	Version     int                `json:"version"`
-	Description string             `json:"description,omitempty"`
-	Enabled     bool               `json:"enabled"` // 是否参与实盘信号扫描（策略级开关）
-	Timeframe   string             `json:"timeframe"`
-	Scope       Scope              `json:"scope"`
-	Activation  *ActivationConfig  `json:"activation,omitempty"` // 动态异动激活（Hot Pool）：命中后维持 HoldBars 根 K 线活跃期
-	Params      map[string]float64 `json:"params,omitempty"`     // 命名参数池（供 "$name" 引用）
-	EntryRules  []EntryRule        `json:"entryRules"`
-	Exits       ExitRules          `json:"exits"`
-	Position    PositionConfig     `json:"position"`
-	Filters     Filters            `json:"filters,omitempty"`
-	CreatedAt   time.Time          `json:"createdAt,omitempty"`
-	UpdatedAt   time.Time          `json:"updatedAt,omitempty"`
+	ID             string                  `json:"id"`
+	Name           string                  `json:"name"`
+	Version        int                     `json:"version"`
+	Description    string                  `json:"description,omitempty"`
+	Enabled        bool                    `json:"enabled"`                  // 是否参与实盘信号扫描（策略级开关）
+	SwitchRevision int64                   `json:"switchRevision,omitempty"` // 账户内启停序号，不参与共享版本比较
+	Timeframe      string                  `json:"timeframe"`
+	Scope          Scope                   `json:"scope"`
+	Activation     *ActivationConfig       `json:"activation,omitempty"` // 动态异动激活（Hot Pool）：命中后维持 HoldBars 根 K 线活跃期
+	Params         map[string]float64      `json:"params,omitempty"`     // 命名参数池（供 "$name" 引用）
+	Variables      map[string]string       `json:"variables,omitempty"`  // 命名公式，按依赖编译，可供多个条件引用
+	Sources        map[string]MarketSource `json:"sources,omitempty"`
+	Rankings       map[string]Ranking      `json:"rankings,omitempty"`
+	EntryRules     []EntryRule             `json:"entryRules"`
+	Exits          ExitRules               `json:"exits"`
+	Position       PositionConfig          `json:"position"`
+	Filters        Filters                 `json:"filters,omitempty"`
+	CreatedAt      time.Time               `json:"createdAt,omitempty"`
+	UpdatedAt      time.Time               `json:"updatedAt,omitempty"`
+}
+
+// MarketSource 在同一市场的指定交易对、周期上计算只读行情公式。省略的字段沿用主图标的和策略周期。
+type MarketSource struct {
+	Symbol    string `json:"symbol,omitempty"`
+	Timeframe string `json:"timeframe,omitempty"`
+	Expr      string `json:"expr"`
+}
+
+// Ranking 在共同收盘时点比较不同标的。MinMembers 为 0 时要求符合条件的全部标的都有有效分数。
+type Ranking struct {
+	Symbols    []string `json:"symbols,omitempty"`
+	Timeframe  string   `json:"timeframe,omitempty"`
+	Expr       string   `json:"expr"`
+	Order      string   `json:"order,omitempty"`
+	MinMembers int      `json:"minMembers,omitempty"`
+}
+
+// symbol 和 symbols 分别控制数据来源与比较组。将拼错的字段静默忽略会
+// 改用主标的或整个监控池，所以仅对这两个新增配置对象严格检查字段。
+func decodeMarketField(raw []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(out)
+}
+
+func (s *MarketSource) UnmarshalJSON(raw []byte) error {
+	type source MarketSource
+	return decodeMarketField(raw, (*source)(s))
+}
+
+func (r *Ranking) UnmarshalJSON(raw []byte) error {
+	type ranking Ranking
+	return decodeMarketField(raw, (*ranking)(r))
 }
 
 // ActivationConfig 动态异动激活（Hot Pool）：
@@ -57,17 +96,26 @@ type Scope struct {
 
 // EntryRule 一条入场规则：方向 + 条件（条件树或表达式，二选一）+ 可选二次确认（ARMED 观察窗口）+ 冷却。
 type EntryRule struct {
-	ID                string     `json:"id"`
-	Name              string     `json:"name"`
-	Side              string     `json:"side"` // LONG | SHORT
-	Priority          int        `json:"priority"`
-	When              *Condition `json:"when,omitempty"` // 条件树（或作为两阶段入场的 Setup 触发条件）
-	WhenExpr          string     `json:"whenExpr,omitempty"`
-	Confirm           *Condition `json:"confirm,omitempty"`           // 可选二次确认条件（配置后先进入 ARMED 观察期）
-	ConfirmExpr       string     `json:"confirmExpr,omitempty"`       // 可选二次确认表达式
-	ConfirmWithinBars int        `json:"confirmWithinBars,omitempty"` // 观察窗口长度（K线根数，含触发后等待的最多根数）
-	CooldownMin       int        `json:"cooldownMin,omitempty"`
-	Note              string     `json:"note,omitempty"`
+	ID                string       `json:"id"`
+	Name              string       `json:"name"`
+	Side              string       `json:"side"` // LONG | SHORT
+	Priority          int          `json:"priority"`
+	When              *Condition   `json:"when,omitempty"` // 条件树（或作为两阶段入场的 Setup 触发条件）
+	WhenExpr          string       `json:"whenExpr,omitempty"`
+	Confirm           *Condition   `json:"confirm,omitempty"`           // 可选二次确认条件（配置后先进入 ARMED 观察期）
+	ConfirmExpr       string       `json:"confirmExpr,omitempty"`       // 可选二次确认表达式
+	ConfirmWithinBars int          `json:"confirmWithinBars,omitempty"` // 观察窗口长度（K线根数，含触发后等待的最多根数）
+	Stages            []EntryStage `json:"stages,omitempty"`            // 在初始条件及可选的二次确认之后依次等待
+	CooldownMin       int          `json:"cooldownMin,omitempty"`
+	Note              string       `json:"note,omitempty"`
+}
+
+// EntryStage 从前一阶段命中后的下一根 K 线开始等待，最后一根也可确认。
+type EntryStage struct {
+	Name       string     `json:"name,omitempty"`
+	WithinBars int        `json:"withinBars"`
+	When       *Condition `json:"when,omitempty"`
+	WhenExpr   string     `json:"whenExpr,omitempty"`
 }
 
 // ExitRules 退出规则集（结构化而非散规则）：任一触发即离场，实际判定顺序见 Engine.Step。
@@ -104,7 +152,7 @@ type ScaleOut struct {
 type PositionConfig struct {
 	Sizing            Sizing `json:"sizing"`
 	AllowPyramid      bool   `json:"allowPyramid"`      // 持仓中同向信号是否加仓（实盘与回测当前均按单仓位执行，保留字段待加仓实现）
-	ReverseOnOpposite bool   `json:"reverseOnOpposite"` // 反向信号直接反手
+	ReverseOnOpposite bool   `json:"reverseOnOpposite"` // 反向规则通过全部确认后平仓，允许开仓时反手
 }
 
 type Sizing struct {
@@ -112,7 +160,7 @@ type Sizing struct {
 	Value float64 `json:"value"`
 }
 
-// Filters 前置过滤（与入场条件分开表达，不满足整根 bar 跳过评估）。
+// Filters 只过滤新增仓位，保留已持仓的退出判定。
 type Filters struct {
 	MinQuoteVolume24h *float64 `json:"minQuoteVolume24h,omitempty"`
 	ExcludeSymbols    []string `json:"excludeSymbols,omitempty"`
@@ -120,8 +168,9 @@ type Filters struct {
 
 // ---- 条件模型 ----
 
-// Condition 条件树：叶子为 Atom，组合为 All/Any/Not（恰一）。
+// Condition 条件树：叶子为 Atom 或 Expr，组合为 All/Any/Not（恰一）。
 type Condition struct {
+	Expr string      `json:"expr,omitempty"`
 	All  []Condition `json:"all,omitempty"`
 	Any  []Condition `json:"any,omitempty"`
 	Not  *Condition  `json:"not,omitempty"`
@@ -129,14 +178,16 @@ type Condition struct {
 }
 
 // Atom 原子条件：指标（输出列）与右值按算符比较。
-// BarsAgo 把左值回溯到 N 根之前（如「MA5>3根前的MA5」/「现价>昨收」）。
+// BarsAgo 保留旧版的整项偏移。LeftBarsAgo 和 RightBarsAgo 在此基础上分别偏移。
 type Atom struct {
-	Indicator string                `json:"indicator"`
-	Params    map[string]ParamValue `json:"params,omitempty"`
-	Output    string                `json:"output,omitempty"` // 输出列名，缺省第一列
-	Op        string                `json:"op"`               // gt|ge|lt|le|eq|ne|crossUp|crossDown
-	Value     ValueRef              `json:"value"`
-	BarsAgo   int                   `json:"barsAgo,omitempty"`
+	Indicator    string                `json:"indicator"`
+	Params       map[string]ParamValue `json:"params,omitempty"`
+	Output       string                `json:"output,omitempty"` // 输出列名，缺省第一列
+	Op           string                `json:"op"`               // gt|ge|lt|le|eq|ne|crossUp|crossDown
+	Value        ValueRef              `json:"value"`
+	LeftBarsAgo  int                   `json:"leftBarsAgo,omitempty"`
+	RightBarsAgo int                   `json:"rightBarsAgo,omitempty"`
+	BarsAgo      int                   `json:"barsAgo,omitempty"`
 }
 
 // ValueRef 右值：常量 / 策略参数引用 / 另一指标（同根比较，cross 类常用）。

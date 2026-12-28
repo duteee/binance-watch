@@ -172,7 +172,7 @@ func safetyResponse(m *Manager, universe, body string) *safetyTransport {
 	c.Binance.APIBase = "https://offline.invalid"
 	c.Market.Universe = universe
 	m.cfg = func() config.Config { return c }
-	m.SetBroker(&BinanceBroker{cfg: c, enabled: true, client: &http.Client{Transport: r}})
+	m.SetBroker(&BinanceBroker{cfg: c, enabled: true, auto: true, client: &http.Client{Transport: r}})
 	return r
 }
 
@@ -188,7 +188,7 @@ func TestSafetyNoResubmitOnAck(t *testing.T) {
 
 func TestSafetySpotFillPrice(t *testing.T) {
 	m, _, _, s := safetyPrepare()
-	safetyResponse(m, "spot", `{"symbol":"REVIEWUSDT","orderId":1,"status":"FILLED","executedQty":"10","cummulativeQuoteQty":"1010","fills":[{"price":"101","qty":"10"}]}`)
+	safetyResponse(m, "spot", `{"symbol":"REVIEWUSDT","orderId":1,"status":"FILLED","executedQty":"10","cummulativeQuoteQty":"1010","fills":[{"price":"101","qty":"10","commission":"0"}]}`)
 	o, err := m.OpenFromSignalWithSize(context.Background(), s, 1000)
 	if err != nil {
 		t.Fatal(err)

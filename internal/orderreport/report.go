@@ -7,6 +7,51 @@ import (
 	"strconv"
 )
 
+// SamePrice allows rounding of exchange averages, not a different execution.
+func SamePrice(a, b float64) bool {
+	return a > 0 && b > 0 && !math.IsInf(a, 0) && !math.IsInf(b, 0) &&
+		math.Abs(a-b) <= max(a, b)*1e-8+1e-12
+}
+
+// WithinLimit is for a reported or reconstructed average. Individual
+// execution prices are compared directly to the submitted tick price.
+func WithinLimit(side string, price, limit float64) bool {
+	if !(price > 0 && limit > 0) || math.IsInf(price, 0) || math.IsInf(limit, 0) {
+		return false
+	}
+	return side == "BUY" && (price <= limit || SamePrice(price, limit)) ||
+		side == "SELL" && (price >= limit || SamePrice(price, limit))
+}
+
+// LinearPrice checks every supplied source of price information for a
+// positive fill. A missing source may be substituted, a contradiction cannot.
+func LinearPrice(qty, weighted float64, average string, quotes ...string) (float64, bool) {
+	px := weighted
+	check := func(raw string, divisor float64) bool {
+		if raw == "" {
+			return true
+		}
+		value, err := strconv.ParseFloat(raw, 64)
+		price := value / divisor
+		if err != nil || !(price > 0) || math.IsInf(price, 0) || px != 0 && !SamePrice(px, price) {
+			return false
+		}
+		if px == 0 {
+			px = price
+		}
+		return true
+	}
+	if !(qty > 0) || math.IsInf(qty, 0) || !check(average, 1) {
+		return 0, false
+	}
+	for _, raw := range quotes {
+		if !check(raw, qty) {
+			return 0, false
+		}
+	}
+	return px, px > 0 && !math.IsInf(px, 0)
+}
+
 // DefinitiveRejection is deliberately an allowlist. In particular -2010
 // can indicate a duplicate identifier and requires lookup by the original ID.
 func DefinitiveRejection(status, code int) bool {

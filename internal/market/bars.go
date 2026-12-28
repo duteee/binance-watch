@@ -44,7 +44,8 @@ func (r *barRing) addTick(t model.Tick) {
 	n := len(r.candles)
 	if n == 0 || bucket > r.candles[n-1].TS {
 		r.candles = append(r.candles, model.Candle{
-			TS: bucket, Open: t.Price, High: t.Price, Low: t.Price, Close: t.Price, Vol: t.VolDelta,
+			FromTicks: true,
+			TS:        bucket, Open: t.Price, High: t.Price, Low: t.Price, Close: t.Price, Vol: t.VolDelta,
 		})
 		r.trimLocked()
 		return
@@ -53,6 +54,7 @@ func (r *barRing) addTick(t model.Tick) {
 		return
 	}
 	last := &r.candles[n-1]
+	last.FromTicks = true
 	last.Close = t.Price
 	if t.Price > last.High {
 		last.High = t.Price

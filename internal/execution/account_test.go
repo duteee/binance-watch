@@ -103,6 +103,7 @@ func TestExchangeExitIsReadOnlyAndIdempotent(t *testing.T) {
 	rest.Qty = 6
 	a.events = []account.Event{fill, rest}
 	var remote atomic.Bool
+	var leftover atomic.Bool
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -110,6 +111,12 @@ func TestExchangeExitIsReadOnlyAndIdempotent(t *testing.T) {
 			t.Error("unexpected request", r.Method)
 		}
 		switch r.URL.Path {
+		case "/fapi/v1/openAlgoOrders":
+			if leftover.Load() {
+				fmt.Fprintf(w, `[{"symbol":"REVIEWUSDT","clientAlgoId":%q}]`, p.EntryClientID+"-1")
+			} else {
+				fmt.Fprint(w, "[]")
+			}
 		case "/fapi/v2/positionRisk":
 			if remote.Load() {
 				fmt.Fprint(w, `[{"symbol":"REVIEWUSDT","positionAmt":"10","entryPrice":"100","positionSide":"BOTH"}]`)
@@ -150,6 +157,13 @@ func TestExchangeExitIsReadOnlyAndIdempotent(t *testing.T) {
 		t.Fatal("unmatched live position")
 	}
 	remote.Store(false)
+	m.positions[safetySymbol].StrategyID = ""
+	m.positions[safetySymbol].SLPrice = 95
+	leftover.Store(true)
+	if err := m.ImportExit(ctx, safetySymbol, 2026); err == nil || len(m.Positions()) != 1 {
+		t.Fatal("import removed a position with an outstanding protection order")
+	}
+	leftover.Store(false)
 	if err := m.ImportExit(ctx, safetySymbol, 2026); err != nil {
 		t.Fatal(err)
 	}

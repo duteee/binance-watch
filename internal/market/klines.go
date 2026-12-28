@@ -17,7 +17,10 @@ func (f *BinanceFeed) Klines(ctx context.Context, symbol, interval string, limit
 	if limit <= 0 || limit > 1000 {
 		limit = 96
 	}
-	ad := f.adapter()
+	f.cfgMu.RLock()
+	universe, size := f.cfg.Market.Universe, f.contractSizes[symbol]
+	f.cfgMu.RUnlock()
+	ad := adapterFor(universe)
 	var rows [][]any
 	path := fmt.Sprintf("%s?symbol=%s&interval=%s&limit=%d", ad.klinesPath, strings.ReplaceAll(symbol, "+", "%2B"), interval, limit)
 	if endTimeMs > 0 {
@@ -26,6 +29,21 @@ func (f *BinanceFeed) Klines(ctx context.Context, symbol, interval string, limit
 	if err := f.getJSON(ctx, path, 2, true, &rows); err != nil {
 		return nil, err
 	}
+	return parseKlineRows(rows, universe == "coinm", size), nil
+}
+
+// ParseKlineRows decodes the public candle format shared by the scanner
+// and the background monitor, each using its own market and environment.
+func ParseKlineRows(rows [][]any) []model.Candle {
+	return parseKlineRows(rows, false, 0)
+}
+
+// ParseInverseKlineRows 供原市场后台持仓按各自的合约面值换算成交额。
+func ParseInverseKlineRows(rows [][]any, contractSize float64) []model.Candle {
+	return parseKlineRows(rows, true, contractSize)
+}
+
+func parseKlineRows(rows [][]any, inverse bool, contractSize float64) []model.Candle {
 	out := make([]model.Candle, 0, len(rows))
 	for _, row := range rows {
 		if len(row) < 6 {
@@ -36,14 +54,28 @@ func (f *BinanceFeed) Klines(ctx context.Context, symbol, interval string, limit
 		highS, ok3 := row[2].(string)
 		lowS, ok4 := row[3].(string)
 		closeS, ok5 := row[4].(string)
-		volS, ok6 := row[5].(string)
-		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 			continue
 		}
-		var quote float64
-		if len(row) > 7 {
-			raw, _ := row[7].(string)
-			quote = util.ParseFloat(raw)
+		var vol, quote float64
+		if inverse {
+			// COIN-M 的第 8 列是基础币成交量，美元成交额按第 6 列张数和合约面值计算。
+			count, valid := contractNumber(row[5])
+			if !valid || count < 0 {
+				continue
+			}
+			vol = count
+			quote, _ = contractAmount(count, contractSize)
+		} else {
+			volS, ok := row[5].(string)
+			if !ok {
+				continue
+			}
+			vol = util.ParseFloat(volS)
+			if len(row) > 7 {
+				raw, _ := row[7].(string)
+				quote = util.ParseFloat(raw)
+			}
 		}
 		out = append(out, model.Candle{
 			QuoteVolume: quote,
@@ -52,8 +84,8 @@ func (f *BinanceFeed) Klines(ctx context.Context, symbol, interval string, limit
 			High:        util.ParseFloat(highS),
 			Low:         util.ParseFloat(lowS),
 			Close:       util.ParseFloat(closeS),
-			Vol:         util.ParseFloat(volS),
+			Vol:         vol,
 		})
 	}
-	return out, nil
+	return out
 }

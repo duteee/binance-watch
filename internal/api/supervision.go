@@ -47,17 +47,22 @@ func (s *Server) riskRoutes(e *echo.Echo) {
 		if req.Action == "resume" || req.Action == "reset-drawdown" {
 			return jsonErr(c, http.StatusGone, "配对策略已退役，禁止恢复开仓")
 		}
+		ctx, done, err := s.acceptCommand(c)
+		if err != nil {
+			return err
+		}
+		defer done()
 		if req.Action == "ack-account" {
 			if s.pairAccount == nil || req.Confirm != "live-ack-account" {
 				return jsonErr(c, 409, "无对应账户或缺少明确确认")
 			}
-			if err := s.pair.Command(c.Request().Context(), hedge.Control{Action: "pause", Confirm: "live-pause"}); err != nil {
+			if err := s.pair.Command(ctx, hedge.Control{Action: "pause", Confirm: "live-pause"}); err != nil {
 				return jsonErr(c, 409, err.Error())
 			}
 			if err := s.pairAccount.Acknowledge(); err != nil {
 				return jsonErr(c, 409, err.Error())
 			}
-		} else if err := s.pair.Command(c.Request().Context(), req); err != nil {
+		} else if err := s.pair.Command(ctx, req); err != nil {
 			return jsonErr(c, 409, err.Error())
 		}
 		return s.pairView(c)
@@ -68,11 +73,21 @@ func (s *Server) riskRoutes(e *echo.Echo) {
 		if c.Bind(&r) != nil || r.Action == "" || r.Confirm != "account-"+r.Action {
 			return jsonErr(c, 400, "缺少操作确认")
 		}
-		ctl, ok := s.mgr.(accountControls)
+		ctx, done, err := s.acceptCommand(c)
+		if err != nil {
+			return err
+		}
+		defer done()
+		if d, ok := s.tradingDesk(); ok && r.Action == "reset-drawdown" {
+			if err := d.ResetDrawdown(); err != nil {
+				return jsonErr(c, 409, err.Error())
+			}
+			return c.JSON(200, d.RiskSnapshot())
+		}
+		ctl, ok := s.manager().(accountControls)
 		if !ok {
 			return jsonErr(c, 409, "账户管理器不支持此操作")
 		}
-		var err error
 		switch r.Action {
 		case "ack":
 			err = ctl.AcknowledgeAccount()
@@ -83,14 +98,14 @@ func (s *Server) riskRoutes(e *echo.Echo) {
 			if e != nil || id <= 0 || r.Symbol == "" {
 				return jsonErr(c, 400, "需要成交标的与交易所订单号")
 			}
-			err = ctl.ImportExit(c.Request().Context(), r.Symbol, id)
+			err = ctl.ImportExit(ctx, r.Symbol, id)
 		default:
 			err = errors.New("无效账户操作")
 		}
 		if err != nil {
 			return jsonErr(c, 409, err.Error())
 		}
-		return c.JSON(200, s.mgr.RiskSnapshot())
+		return c.JSON(200, s.manager().RiskSnapshot())
 	})
 }
 func (s *Server) pairView(c echo.Context) error {

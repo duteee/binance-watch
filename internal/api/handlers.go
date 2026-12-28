@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -37,7 +38,11 @@ func (s *Server) handleSnapshot(c echo.Context) error {
 
 func (s *Server) handleSymbols(c echo.Context) error {
 	cfg := s.cfg.Get()
-	snaps := s.engine.Snapshots(time.Now(), cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.mgr.HasPositionMap())
+	now := time.Now()
+	snaps := s.engine.Snapshots(now, cfg.Scanner.VolumeSurgeWindowMin, cfg.ScannerWindows(), cfg.VolatilityWindow(), s.manager().HasPositionMap())
+	if s.accounts != nil {
+		s.accounts.Active().Signals.Apply(snaps, cfg.Market.Universe, now)
+	}
 	return c.JSON(http.StatusOK, snaps)
 }
 
@@ -53,7 +58,14 @@ func (s *Server) handleCandles(c echo.Context) error {
 }
 
 func (s *Server) handleGetConfig(c echo.Context) error {
-	return c.JSON(http.StatusOK, publicConfig(s.cfg.Get()))
+	s.changeMu.Lock()
+	cfg := s.cfg.Get()
+	if s.accounts != nil {
+		cfg = s.accounts.Active().Config(cfg)
+	}
+	s.changeMu.Unlock()
+	c.Response().Header().Set("ETag", settingsTag(cfg))
+	return c.JSON(http.StatusOK, publicConfig(cfg))
 }
 
 func (s *Server) handlePutConfig(c echo.Context) error {
@@ -65,17 +77,22 @@ func (s *Server) handlePutConfig(c echo.Context) error {
 	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
-	updated, err := s.applySettings(patch)
+	updated, err := s.applySettingsIfCurrent(patch, c.Request().Header.Get("If-Match"))
+	if errors.Is(err, errStaleSettings) {
+		return jsonErr(c, http.StatusPreconditionFailed, err.Error())
+	}
 	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
 	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
+	c.Response().Header().Set("ETag", settingsTag(updated))
 	return c.JSON(http.StatusOK, publicConfig(updated))
 }
 
 func (s *Server) handleKillswitch(c echo.Context) error {
 	var body struct {
-		Halted *bool `json:"halted"`
+		Halted *bool  `json:"halted"`
+		Mode   string `json:"mode"`
 	}
 	if err := c.Bind(&body); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
@@ -83,14 +100,26 @@ func (s *Server) handleKillswitch(c echo.Context) error {
 	if body.Halted == nil {
 		return jsonErr(c, 400, "缺少明确的暂停或恢复指令")
 	}
+	if d, ok := s.tradingDesk(); ok && !*body.Halted && body.Mode != d.Mode() {
+		return jsonErr(c, 409, "请确认当前交易环境后恢复")
+	}
+	ctx, done, err := s.acceptCommand(c)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if *body.Halted {
-		s.mgr.SetHalted(true, "前端手动暂停")
+		pauseErr := s.manager().PauseEntries("前端手动暂停")
 		if s.pair != nil {
-			if err := s.pair.Command(c.Request().Context(), hedge.Control{Action: "pause", Confirm: s.pair.Mode() + "-pause"}); err != nil {
-				return jsonErr(c, 409, err.Error())
+			if err := s.pair.Command(ctx, hedge.Control{Action: "pause", Confirm: s.pair.Mode() + "-pause"}); err != nil {
+				pauseErr = errors.Join(pauseErr, err)
 			}
 		}
-	} else if err := s.mgr.Resume("前端人工核对"); err != nil {
+		if pauseErr != nil {
+			s.hub.BroadcastEvent("status", s.Status(ctx))
+			return jsonErr(c, http.StatusConflict, pauseErr.Error())
+		}
+	} else if err := s.manager().Resume("前端人工核对"); err != nil {
 		return jsonErr(c, 409, err.Error())
 	}
 	status := s.Status(c.Request().Context())
@@ -99,7 +128,7 @@ func (s *Server) handleKillswitch(c echo.Context) error {
 }
 
 func (s *Server) handlePositions(c echo.Context) error {
-	return c.JSON(http.StatusOK, s.mgr.Positions())
+	return c.JSON(http.StatusOK, s.manager().Positions())
 }
 
 func (s *Server) handleClosePosition(c echo.Context) error {
@@ -108,16 +137,25 @@ func (s *Server) handleClosePosition(c echo.Context) error {
 		Reason        string    `json:"reason"`
 		EntryTS       time.Time `json:"entryTs"`
 		EntryClientID string    `json:"entryClientId"`
+		ExpectedQty   float64   `json:"expectedQty"`
 	}
 	if err := c.Bind(&body); err != nil || body.EntryTS.IsZero() {
 		return jsonErr(c, http.StatusBadRequest, "请刷新持仓后重新确认平仓，缺少有效的 entryTs")
+	}
+	if _, multi := s.tradingDesk(); multi && body.ExpectedQty <= 0 {
+		return jsonErr(c, 400, "缺少确认时的持仓数量")
 	}
 	reason := body.Reason
 	if reason == "" {
 		reason = "手动平仓"
 	}
-	order, realized, err := s.mgr.ExitPosition(c.Request().Context(), execution.ExitRequest{
-		Symbol: sym, Reason: reason, Fraction: 1, EntryTS: body.EntryTS, EntryClientID: body.EntryClientID,
+	ctx, done, err := s.acceptCommand(c)
+	if err != nil {
+		return err
+	}
+	defer done()
+	order, realized, err := s.manager().ExitPosition(ctx, execution.ExitRequest{
+		Symbol: sym, Reason: reason, Fraction: 1, EntryTS: body.EntryTS, EntryClientID: body.EntryClientID, ExpectedQty: body.ExpectedQty,
 	})
 	if err != nil {
 		slog.Warn("manual close rejected", "symbol", sym, "reason", reason, "err", err)
@@ -128,12 +166,34 @@ func (s *Server) handleClosePosition(c echo.Context) error {
 }
 
 func (s *Server) handleCloseAll(c echo.Context) error {
+	if d, ok := s.tradingDesk(); ok {
+		var req struct {
+			Mode string `json:"mode"`
+		}
+		if c.Bind(&req) != nil || req.Mode != d.Mode() {
+			return jsonErr(c, 409, "请确认当前交易环境后全平")
+		}
+	}
 	if s.pair != nil && s.pair.Mode() == "live" {
 		return jsonErr(c, 409, "请在存量退出页面单独确认双腿紧急退出")
 	}
-	n := s.mgr.CloseAll(c.Request().Context(), "紧急全平")
+	// 全平可能需要逐单撤销和逐仓退出，仅沿用各次网络调用的超时。
+	ctx, done, err := s.acceptTimed(c, 0)
+	if err != nil {
+		return err
+	}
+	defer done()
+	n := s.manager().CloseAll(ctx, "紧急全平")
 	slog.Warn("close all executed from UI", "closed", n)
-	return c.JSON(http.StatusOK, map[string]any{"closed": n, "risk": s.mgr.RiskSnapshot()})
+	risk := s.manager().RiskSnapshot()
+	result := echo.Map{"closed": n, "risk": risk}
+	if risk.Locks["storage"] != "" {
+		// CloseAll must still attempt exits on a storage fault. Never invite
+		// an automatic retry or report that its emergency lock is durable.
+		result["error"] = "已尝试紧急退出，账本写入异常，停开或成交状态可能未保存，请核对委托和剩余持仓"
+		return c.JSON(http.StatusConflict, result)
+	}
+	return c.JSON(http.StatusOK, result)
 }
 
 func (s *Server) handleManualOrder(c echo.Context) error {
@@ -146,7 +206,12 @@ func (s *Server) handleManualOrder(c echo.Context) error {
 	if err := c.Bind(&body); err != nil || body.Symbol == "" {
 		return jsonErr(c, http.StatusBadRequest, "symbol required")
 	}
-	order, err := s.mgr.OpenManual(c.Request().Context(), body.Universe, body.Symbol, body.Side, body.USDT)
+	ctx, done, err := s.acceptCommand(c)
+	if err != nil {
+		return err
+	}
+	defer done()
+	order, err := s.manager().OpenManual(ctx, body.Universe, body.Symbol, body.Side, body.USDT)
 	if err != nil {
 		slog.Warn("manual order rejected", "symbol", body.Symbol, "side", body.Side, "usdt", body.USDT, "err", err)
 		return jsonErr(c, http.StatusBadRequest, err.Error())
@@ -156,22 +221,22 @@ func (s *Server) handleManualOrder(c echo.Context) error {
 }
 
 func (s *Server) handleOrders(c echo.Context) error {
-	return c.JSON(http.StatusOK, s.store.LoadRecentOrders(queryLimit(c, 100)))
+	return c.JSON(http.StatusOK, s.journal().LoadRecentOrders(queryLimit(c, 100)))
 }
 
 func (s *Server) handleSignals(c echo.Context) error {
-	return c.JSON(http.StatusOK, s.store.LoadRecentSignals(queryLimit(c, 100)))
+	return c.JSON(http.StatusOK, s.journal().LoadRecentSignals(queryLimit(c, 100)))
 }
 
 func (s *Server) handleTrades(c echo.Context) error {
-	if as, ok := s.store.(store.AuditStore); ok {
+	if as, ok := s.journal().(store.AuditStore); ok {
 		return c.JSON(http.StatusOK, as.LoadRecentTrades(queryLimit(c, 200)))
 	}
 	return c.JSON(http.StatusOK, []model.TradeRecord{})
 }
 
 func (s *Server) handleAudit(c echo.Context) error {
-	if as, ok := s.store.(store.AuditStore); ok {
+	if as, ok := s.journal().(store.AuditStore); ok {
 		return c.JSON(http.StatusOK, as.LoadRecentAudits(queryLimit(c, 300)))
 	}
 	return c.JSON(http.StatusOK, []model.AuditEvent{})
@@ -179,6 +244,19 @@ func (s *Server) handleAudit(c echo.Context) error {
 
 func (s *Server) handleActiveTargets(c echo.Context) error {
 	return c.JSON(http.StatusOK, s.currentActiveTargets())
+}
+
+func (s *Server) handleRadar(c echo.Context) error {
+	c.Response().Header().Set("Cache-Control", "no-store")
+	universe := s.cfg.Get().Market.Universe
+	if requested := c.QueryParam("universe"); requested != "" && requested != universe {
+		return jsonErr(c, http.StatusConflict, "行情市场已切换")
+	}
+	if s.radar == nil {
+		return jsonErr(c, http.StatusServiceUnavailable, "异动历史未启用")
+	}
+	rows, failed := s.radar.Recent(universe, queryLimit(c, 200))
+	return c.JSON(http.StatusOK, echo.Map{"universe": universe, "events": rows, "storageError": failed})
 }
 
 func queryLimit(c echo.Context, def int) int {
@@ -210,10 +288,18 @@ func (s *Server) handleWS(c echo.Context) error {
 	client := s.hub.Register(wsConn)
 	defer s.hub.Unregister(client)
 	// 立即向新连接下发一次全量快照（旧实现误用 BroadcastEvent 广播全场，每次新连接都扰动所有客户端）。
-	if frame, ok := s.terminalSnapshot(c.Request().Context()); ok {
-		client.sendEvent("snapshot", frame)
-	}
-	client.sendEvent("activeTargets", s.currentActiveTargets())
+	func() {
+		s.accountGate.RLock()
+		defer s.accountGate.RUnlock()
+		if frame, ok := s.terminalSnapshot(c.Request().Context()); ok {
+			client.sendEvent(wsEvent{Type: "snapshot", Data: frame})
+		}
+		targets := wsEvent{Type: "activeTargets", Data: s.currentActiveTargets()}
+		if s.accounts != nil {
+			targets.AccountRevision = s.accounts.Active().Revision
+		}
+		client.sendEvent(targets)
+	}()
 	for {
 		if _, _, err := wsConn.ReadMessage(); err != nil {
 			return nil
@@ -240,7 +326,7 @@ func (s *Server) handleSwitchUniverse(c echo.Context) error {
 func (s *Server) switchUniverse(universe string) error {
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
-	return s.mgr.WithRoutingChange(func() (execution.Broker, error) {
+	return s.withRoutingChange(func() (execution.Broker, error) {
 		if err := s.OnUniverseSwitch(universe); err != nil {
 			return nil, err
 		}

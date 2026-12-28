@@ -1,7 +1,9 @@
 package strategyx
 
 import (
+	"errors"
 	"math"
+	"slices"
 
 	"binance-trader/internal/model"
 )
@@ -9,13 +11,52 @@ import (
 // Evaluator 单次评估会话：持有 K 线窗口与指标计算缓存，对某根 bar 求值条件树。
 // Extra 为实盘快照上下文（指标名 → 值，如 spreadPct），回测中可为空。
 type Evaluator struct {
-	Candles []model.Candle
-	Extra   map[string]float64
-	cache   map[string][][]float64
+	market   *marketBinding
+	Candles  []model.Candle
+	Extra    map[string]float64
+	cache    map[string][][]float64
+	derived  map[*formulaSeries][]float64
+	position *PosState
+	warnings []string
 }
 
 func NewEvaluator(candles []model.Candle, extra map[string]float64) *Evaluator {
-	return &Evaluator{Candles: candles, Extra: extra, cache: map[string][][]float64{}}
+	return &Evaluator{Candles: candles, Extra: extra, cache: map[string][][]float64{}, derived: map[*formulaSeries][]float64{}}
+}
+
+// Warnings 汇总不同原因，避免长回测逐根累积相同提示。
+func (e *Evaluator) Warnings() []string { return slices.Clone(e.warnings) }
+
+func (e *Evaluator) warn(msg string) {
+	if msg == "" || len(e.warnings) >= 12 {
+		return
+	}
+	if chars := []rune(msg); len(chars) > 300 {
+		msg = string(chars[:300]) + "…"
+	}
+	if !slices.Contains(e.warnings, msg) {
+		e.warnings = append(e.warnings, msg)
+	}
+}
+
+func (e *Evaluator) evalExpr(ce *compiledExpr, idx int) (bool, bool) {
+	if ce == nil {
+		return false, false
+	}
+	hit, err := ce.eval(e, idx)
+	if err != nil {
+		e.warnExpr(err)
+		return false, false
+	}
+	return hit, true
+}
+
+func (e *Evaluator) warnExpr(err error) {
+	// VM 的错误会逐层附加源代码位置，按根因去重。
+	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(err) {
+		err = cause
+	}
+	e.warn(err.Error())
 }
 
 // series 返回指标全序列（缓存：同名同参只算一次）。
@@ -50,16 +91,25 @@ func (e *Evaluator) valueAt(name string, params map[string]float64, outIdx, idx 
 	if !ok {
 		return 0, false
 	}
+	if idx < 0 || idx >= len(e.Candles) {
+		e.warn(name + " 需要更多历史 K 线")
+		return 0, false
+	}
 	if def.LiveOnly {
 		v, ok := e.Extra[name]
-		return v, ok
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+			e.warn("缺少实时快照指标 " + name)
+			return 0, false
+		}
+		return v, true
 	}
 	ser, _, err := e.series(name, params)
-	if err != nil || idx < 0 || idx >= len(e.Candles) || outIdx >= len(ser) {
+	if err != nil || outIdx < 0 || outIdx >= len(ser) || idx >= len(ser[outIdx]) {
 		return 0, false
 	}
 	v := ser[outIdx][idx]
-	if math.IsNaN(v) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		e.warn(name + " 预热不足或数据缺失")
 		return 0, false
 	}
 	return v, true
@@ -67,6 +117,9 @@ func (e *Evaluator) valueAt(name string, params map[string]float64, outIdx, idx 
 
 // SnapshotMetrics 采集某根 K 线收盘时的常用技术指标快照（供交易复盘与决策留痕记录）。
 func (e *Evaluator) SnapshotMetrics(idx int) map[string]float64 {
+	// 采集复盘字段不应给未使用这些指标的策略产生预热提示。
+	warnings := e.warnings
+	defer func() { e.warnings = warnings }()
 	if idx < 0 || idx >= len(e.Candles) {
 		return nil
 	}
@@ -116,12 +169,13 @@ type AtomResult struct {
 
 // EvalAtom 对单原子条件在 idx 求值。
 func (e *Evaluator) EvalAtom(a *CompiledAtom, idx int) AtomResult {
-	li := idx - a.BarsAgo
+	li := idx - a.BarsAgo - a.LeftBarsAgo
+	ri := idx - a.BarsAgo - a.RightBarsAgo
 	left, lok := e.valueAt(a.Indicator, a.Params, a.OutputIdx, li)
 	var right float64
 	rok := true
 	if a.RightInd != "" {
-		right, rok = e.valueAt(a.RightInd, a.RightParams, a.RightOutputIdx, li)
+		right, rok = e.valueAt(a.RightInd, a.RightParams, a.RightOutputIdx, ri)
 	} else {
 		right = a.Const
 	}
@@ -133,7 +187,7 @@ func (e *Evaluator) EvalAtom(a *CompiledAtom, idx int) AtomResult {
 		pl, ok1 := e.valueAt(a.Indicator, a.Params, a.OutputIdx, li-1)
 		pr, ok2 := right, true
 		if a.RightInd != "" {
-			pr, ok2 = e.valueAt(a.RightInd, a.RightParams, a.RightOutputIdx, li-1)
+			pr, ok2 = e.valueAt(a.RightInd, a.RightParams, a.RightOutputIdx, ri-1)
 		}
 		if !ok1 || !ok2 {
 			res.Valid = false
@@ -168,37 +222,40 @@ func compare(op string, l, r float64) bool {
 	return false
 }
 
-// Eval 递归求值条件树；全量子树都求值以产出完整 AtomResult（解释需要），命中与否按树语义汇总。
+// Eval 只有明确为真的条件才触发信号。保留全部叶节点供复盘。
 func (e *Evaluator) Eval(c *CompiledCondition, idx int) (bool, []AtomResult) {
+	hit, valid, results := e.evalTree(c, idx)
+	return valid && hit, results
+}
+
+// 缺失数据向上传递，NOT 不反转未知值。ALL 中任一假、ANY 中任一真仍可确定结果。
+func (e *Evaluator) evalTree(c *CompiledCondition, idx int) (hit, valid bool, results []AtomResult) {
 	if c == nil {
-		return false, nil
+		return false, false, nil
 	}
 	switch c.Kind {
 	case "atom":
 		r := e.EvalAtom(c.Atom, idx)
-		hit := r.Valid && r.Hit
-		return hit, []AtomResult{r}
+		return r.Hit, r.Valid, []AtomResult{r}
+	case "expr":
+		hit, valid = e.evalExpr(c.Expr, idx)
+		return hit, valid, []AtomResult{{Desc: c.Expr.src, Op: "expr", Hit: hit, Valid: valid}}
 	case "not":
-		hit, rs := e.Eval(c.Child, idx)
-		return !hit, rs
-	case "all":
-		ok := true
-		var all []AtomResult
+		hit, valid, results = e.evalTree(c.Child, idx)
+		return valid && !hit, valid, results
+	case "all", "any":
+		anyTrue := c.Kind == "any"
+		decisive, unknown := false, false
 		for _, ch := range c.Children {
-			h, rs := e.Eval(ch, idx)
-			ok = ok && h
-			all = append(all, rs...)
+			h, v, rs := e.evalTree(ch, idx)
+			results = append(results, rs...)
+			unknown = unknown || !v
+			decisive = decisive || (v && h == anyTrue)
 		}
-		return ok, all
-	case "any":
-		ok := false
-		var all []AtomResult
-		for _, ch := range c.Children {
-			h, rs := e.Eval(ch, idx)
-			ok = ok || h
-			all = append(all, rs...)
+		if decisive {
+			return anyTrue, true, results
 		}
-		return ok, all
+		return !anyTrue && !unknown, !unknown, results
 	}
-	return false, nil
+	return false, false, nil
 }

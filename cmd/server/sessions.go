@@ -6,18 +6,18 @@ import (
 	"log/slog"
 	"reflect"
 	"strings"
-	"time"
 
 	"binance-trader/internal/model"
 	"binance-trader/internal/strategyx"
 )
 
-// reload 依存储装载已启用策略并对账会话集（新增建会话、消失或缩容的销毁、定义变更换引擎保留状态）。
+// reload 依存储装载已启用策略并对账会话集（新增建会话、消失或缩容的销毁、空仓定义变更重置观察，已有持仓保留冻结退出策略）。
 func (r *liveRunner) reload() {
-	universe := r.cfgMgr.Get().Market.Universe
+	route, _ := r.currentSource()
+	universe := route.universe
 	list, err := r.stratStore.List()
 	if err != nil {
-		slog.Warn("strategy list failed", "err", err)
+		slog.Warn("strategy list failed", "account", r.accountID, "err", err)
 	}
 	desired := map[string]*strategyx.Strategy{}
 	compiled := map[string]*strategyx.Engine{}
@@ -27,12 +27,12 @@ func (r *liveRunner) reload() {
 			continue
 		}
 		if err := def.ValidateLiveTimeframe(); err != nil {
-			slog.Warn("unsupported live timeframe", "id", def.ID, "err", err)
+			slog.Warn("unsupported live timeframe", "account", r.accountID, "id", def.ID, "err", err)
 			continue
 		}
 		cs, err := strategyx.Compile(def)
 		if err != nil {
-			slog.Warn("strategy compile failed, skipped", "id", def.ID, "err", err)
+			slog.Warn("strategy compile failed, skipped", "account", r.accountID, "id", def.ID, "err", err)
 			continue
 		}
 		desired[def.ID] = def
@@ -46,11 +46,24 @@ func (r *liveRunner) reload() {
 	defer r.mu.Unlock()
 	posBySym := map[string]model.Position{}
 	for _, p := range r.mgr.Positions() {
+		if p.Universe != "" && p.Universe != universe {
+			continue
+		}
+		if prev, found := posBySym[p.Symbol]; found && prev.StrategyID != "" && p.StrategyID == "" {
+			continue
+		}
 		posBySym[p.Symbol] = p
 	}
 
 	if universe != r.cfgMgr.Get().Market.Universe {
 		return
+	}
+	if r.sessionEpoch != route.epoch {
+		// A switch away and back between reconciliations can have the same
+		// market name. Restore positions from the ledger on fresh clocks.
+		clear(r.sessions)
+		r.references = liveMarket{}
+		r.sessionEpoch = route.epoch
 	}
 	for k, s := range r.sessions {
 		if s.universe != "" && s.universe != universe {
@@ -77,6 +90,11 @@ func (r *liveRunner) reload() {
 						sess.mu.Unlock()
 						continue
 					}
+					// 规则名称和版本均可复用，旧条件产生的观察期不能交给新定义。
+					if !reflect.DeepEqual(sess.def, def) {
+						sess.state.ResetArmed()
+						sess.state.ActivatedIdx, sess.state.ActiveUntilIdx = -1, -1
+					}
 					sess.def = def
 					sess.engine = engine
 					sess.exitOnly = false
@@ -98,8 +116,20 @@ func (r *liveRunner) reload() {
 		key := p.StrategyID + "|" + sym
 		sess := r.sessions[key]
 		var frozen strategyx.Strategy
-		if len(p.ExitPolicy) > 0 && json.Unmarshal(p.ExitPolicy, &frozen) == nil && frozen.ID == p.StrategyID {
-			if compiled, err := strategyx.Compile(&frozen); err == nil {
+		if len(p.ExitPolicy) > 0 {
+			if err := json.Unmarshal(p.ExitPolicy, &frozen); err != nil || frozen.ID != p.StrategyID {
+				// 持仓声明有冻结规则却无法读取时，不能借用同名策略产生新订单。
+				slog.Error("invalid frozen strategy identity", "account", r.accountID, "symbol", sym, "strategy", p.StrategyID, "err", err)
+				delete(desiredKeys, key)
+				continue
+			}
+			if compiled, err := strategyx.CompileFrozen(&frozen); err == nil {
+				if compiled.FrozenWarning != "" {
+					if sess == nil || !reflect.DeepEqual(sess.def, compiled.Def) {
+						slog.Warn("frozen strategy degraded", "account", r.accountID, "strategy", frozen.ID, "symbol", sym, "err", compiled.FrozenWarning)
+					}
+					frozen = *compiled.Def
+				}
 				if sess == nil || sess.def.Version != p.StrategyVersion || sess.def.Timeframe != frozen.Timeframe {
 					sess = &liveSession{universe: universe, def: &frozen, engine: strategyx.NewEngine(compiled), state: strategyx.NewState(sym)}
 					r.sessions[key] = sess
@@ -110,6 +140,10 @@ func (r *liveRunner) reload() {
 					sess.engine = strategyx.NewEngine(compiled)
 					sess.mu.Unlock()
 				}
+			} else {
+				delete(desiredKeys, key)
+				slog.Error("frozen strategy restore failed", "account", r.accountID, "strategy", p.StrategyID, "symbol", sym, "err", err)
+				continue
 			}
 		}
 		if sess == nil && len(p.ExitPolicy) == 0 && desired[p.StrategyID] != nil {
@@ -127,16 +161,9 @@ func (r *liveRunner) reload() {
 		if sess.state.Position == nil || sess.entryID != p.EntryClientID {
 			sess.entryID = p.EntryClientID
 			sess.alignEntry = true
-			sess.state.ConfirmEntry(p.Side, p.RuleID, -1, p.EntryTS.Unix(), p.EntryPrice)
-			sess.state.Position.Peak = max(p.HighestPrice, p.EntryPrice)
-			if p.LowestPrice > 0 {
-				sess.state.Position.Trough = p.LowestPrice
-			}
-		}
-		for _, step := range p.ScaleOutSteps {
-			if step > 0 {
-				sess.state.Position.ScaleOutDone[step-1] = true
-			}
+			sess.state.RestorePosition(p, -1)
+		} else {
+			sess.state.Position.SyncFills(p)
 		}
 		sess.mu.Unlock()
 		desiredKeys[key] = true
@@ -156,14 +183,15 @@ func (r *liveRunner) reload() {
 	reloadKey := strings.Join(order, ",") + "|sessions=" + fmt.Sprint(len(r.sessions))
 	if reloadKey != r.reloadLogKey {
 		r.reloadLogKey = reloadKey
-		slog.Info("live runner sessions reconciled", "sessions", len(r.sessions), "strategies", len(order))
+		slog.Info("live runner sessions reconciled", "account", r.accountID, "sessions", len(r.sessions), "strategies", len(order))
 	}
 }
 
 func (r *liveRunner) scopeSymbols(def *strategyx.Strategy) []string {
 	var symbols []string
-	if def.Scope.Type == "symbol" && len(def.Scope.Symbols) > 0 {
+	if def.Scope.Type == "symbol" {
 		for _, sym := range def.Scope.Symbols {
+			sym = strings.ToUpper(strings.TrimSpace(sym))
 			if meta, ok := r.eng.Meta(sym); ok && !meta.ExitOnly {
 				symbols = append(symbols, sym)
 			}
@@ -182,22 +210,28 @@ const liveBufferMax = model.MinuteHistoryLimit
 
 // pollNewBars 从行情引擎取 1m bar、丢弃未收盘尾桶、重采样并把新收盘 bar 追加进会话缓冲。
 func (r *liveRunner) pollNewBars(sess *liveSession, symbol string) {
+	r.pollNewBarsBefore(sess, symbol, r.now().Unix()/60*60, nil)
+}
+
+func (r *liveRunner) pollNewBarsBefore(sess *liveSession, symbol string, nowMin int64, primary map[strategyx.SeriesKey][]model.Candle) {
 	sess.mu.Lock()
 	tf := sess.def.Timeframe
+	period := int64(strategyx.IntervalMinutes(tf)) * 60
+	dependent := len(sess.def.Sources)+len(sess.def.Rankings) > 0
+	current := !sess.alignEntry && sess.lastEvalTS > 0 && sess.lastEvalTS+period == strategyx.MarketClosedAt(nowMin, tf)
 	sess.mu.Unlock()
-	src := r.eng.Candles(symbol, liveBufferMax)
-	if len(src) == 0 {
+	if current || period <= 0 {
 		return
 	}
-	nowMin := time.Now().Unix() / 60 * 60
-	closed1m := src
-	if closed1m[len(closed1m)-1].TS >= nowMin {
-		closed1m = closed1m[:len(closed1m)-1]
+	key := strategyx.SeriesKey{Symbol: symbol, Timeframe: tf}
+	bars, ok := primary[key]
+	if !ok {
+		src := r.eng.Candles(symbol, liveBufferMax)
+		bars = strategyx.ResampleClosedBefore(src, tf, nowMin)
+		if dependent && primary != nil {
+			primary[key] = bars
+		}
 	}
-	if len(closed1m) == 0 {
-		return
-	}
-	bars := strategyx.ResampleClosedBefore(closed1m, tf, nowMin)
 	if len(bars) == 0 {
 		return
 	}
@@ -209,6 +243,10 @@ func (r *liveRunner) pollNewBars(sess *liveSession, symbol string) {
 	}
 	for _, b := range bars {
 		if b.TS > lastTS {
+			if len(sess.candles) > 0 && b.TS != lastTS+period {
+				sess.state.RestartWindow(int((b.TS - sess.candles[0].TS) / period))
+				sess.candles = nil
+			}
 			sess.candles = append(sess.candles, b)
 			lastTS = b.TS
 		}
@@ -221,7 +259,6 @@ func (r *liveRunner) pollNewBars(sess *liveSession, symbol string) {
 	if pos := sess.state.Position; pos != nil && sess.alignEntry {
 		// EntryIdx represents the last close at or before the fill, just as in
 		// the backtest. For older entries count elapsed periods before the ring.
-		period := int64(strategyx.IntervalMinutes(tf)) * 60
 		aligned := -1
 		if first := sess.candles[0].TS; pos.EntryTime > 0 && pos.EntryTime < first {
 			aligned -= int(first/period - pos.EntryTime/period)
@@ -245,10 +282,7 @@ func adjustStateIndices(st *strategyx.State, dropped int) {
 		// Negative indices preserve the elapsed bars beyond the ring window.
 		st.Position.EntryIdx -= dropped
 	}
-	if st.Armed != nil {
-		st.Armed.ArmedIdx -= dropped
-		st.Armed.ExpireIdx -= dropped
-	}
+	st.ShiftArmed(dropped)
 	if st.ActivatedIdx >= 0 {
 		st.ActivatedIdx -= dropped
 	}

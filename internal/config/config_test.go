@@ -20,7 +20,7 @@ func TestLoadValidatesEffectiveConfig(t *testing.T) {
 			t.Errorf("startup accepted %s", bad)
 		}
 	}
-	t.Setenv("BT_EXEC_MODE", "paper")
+	t.Setenv("BT_EXEC_MODE", "invalid")
 	if _, err := Load(""); err == nil {
 		t.Error("startup accepted invalid environment override")
 	}
@@ -210,7 +210,13 @@ func TestSetUniverseRuntime(t *testing.T) {
 
 func TestValidateExecutionAndRiskGuards(t *testing.T) {
 	c := Default()
-	c.Execution.Mode = "paper"
+	for _, mode := range []string{"off", "paper", "demo", "live"} {
+		c.Execution.Mode = mode
+		if err := c.Validate(); err != nil {
+			t.Fatalf("valid execution mode %s: %v", mode, err)
+		}
+	}
+	c.Execution.Mode = "invalid"
 	if err := c.Validate(); err == nil {
 		t.Fatal("unsupported execution.mode must be rejected")
 	}

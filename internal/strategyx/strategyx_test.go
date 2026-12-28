@@ -10,9 +10,13 @@ import (
 )
 
 func flatCandles(n int, px float64) []model.Candle {
+	return flatCandlesAt(n, px, 1)
+}
+
+func flatCandlesAt(n int, px float64, minutes int) []model.Candle {
 	out := make([]model.Candle, n)
 	for i := range out {
-		out[i] = model.Candle{TS: int64(1700000000 + i*60), Open: px, High: px, Low: px, Close: px, Vol: 10}
+		out[i] = model.Candle{TS: int64(1700000000 + i*60*minutes), Open: px, High: px, Low: px, Close: px, Vol: 10}
 	}
 	return out
 }
@@ -589,7 +593,7 @@ func TestActivationImmediateEntryLongShortAutoAndValidation(t *testing.T) {
 	}
 
 	// 2) 当场开多 LONG（无任何额外入场规则）：bar 3 拉升 >=4% 触发入池，bar 4 开盘立即开多，续期内 bar 5 再次暴涨不得重复开仓
-	candlesUp := flatCandles(10, 100)
+	candlesUp := flatCandlesAt(10, 100, 5)
 	candlesUp[3] = model.Candle{TS: candlesUp[3].TS, Open: 100, High: 106, Low: 100, Close: 105, Vol: 100}
 	candlesUp[4] = model.Candle{TS: candlesUp[4].TS, Open: 105, High: 106, Low: 105, Close: 106, Vol: 100}
 	candlesUp[5] = model.Candle{TS: candlesUp[5].TS, Open: 106, High: 112, Low: 106, Close: 112, Vol: 100} // +5.66% 触发止盈 (>5%)
@@ -630,7 +634,7 @@ func TestActivationImmediateEntryLongShortAutoAndValidation(t *testing.T) {
 		Exits:    ExitRules{StopLoss: &PriceRule{Mode: "percent", Value: 3}},
 		Position: PositionConfig{Sizing: Sizing{Mode: "fixedUsdt", Value: 1000}},
 	}
-	candlesDown := flatCandles(8, 100)
+	candlesDown := flatCandlesAt(8, 100, 5)
 	candlesDown[3] = model.Candle{TS: candlesDown[3].TS, Open: 100, High: 100, Low: 94, Close: 94, Vol: 100}
 	for i := 4; i < 8; i++ {
 		candlesDown[i] = model.Candle{TS: candlesDown[i].TS, Open: 94, High: 94, Low: 92, Close: 92, Vol: 100}
@@ -692,7 +696,7 @@ func TestActivationSplitLongShortConditionsAndValidation(t *testing.T) {
 		t.Fatalf("compile split activation: %v", err)
 	}
 
-	candles := flatCandles(16, 100)
+	candles := flatCandlesAt(16, 100, 5)
 	// bar 2 涨幅 +4%（< 6%，不得开多也不得入池）
 	candles[2] = model.Candle{TS: candles[2].TS, Open: 100, High: 104, Low: 100, Close: 104, Vol: 10}
 	// bar 3 跌回 100（-3.85% <= -3%，命中 ShortWhen -> 入池并在 bar 4 开空，持仓 2 根到 bar 6 平空）

@@ -2,8 +2,10 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,7 @@ import (
 	"binance-trader/internal/config"
 	"binance-trader/internal/model"
 	"binance-trader/internal/store"
+	"binance-trader/internal/strategyx"
 )
 
 // MarketView 行情只读视图（避免 execution 直接依赖 market 包实现细节）。
@@ -39,6 +42,7 @@ type Manager struct {
 	onEvent   func(kind string, v any)
 
 	positions      map[string]*model.Position
+	spotDust       map[string]model.SpotResidual
 	closing        map[string]bool // 提交、查单、保护单处理期间独占对应币种
 	draining       int             // 紧急退出期间禁止人工恢复
 	ledger         *Ledger
@@ -50,6 +54,8 @@ type Manager struct {
 	lastReconcile time.Time
 	revision      uint64
 	unreadable    bool
+	unsaved       []settlementReport
+	nextSaveRetry time.Time
 	orderSeq      atomic.Int64
 	tradeSeq      atomic.Int64
 	auditSeq      atomic.Int64
@@ -67,7 +73,7 @@ func NewManager(cfg func() config.Config, mkt MarketView, broker Broker, st stor
 		risk:   DefaultRiskEngine(),
 	}
 	// 订单序号种子：以历史最大订单 ID 起步，避免进程重启后新订单 ID 与
-	// JSONL 历史订单重复（前端订单列表按 ID 作 key 会报 duplicate key）。
+	// 历史订单重复（前端订单列表按 ID 作 key 会报 duplicate key）。
 	if st != nil {
 		var maxID int64
 		for _, o := range st.LoadRecentOrders(0) {
@@ -112,6 +118,7 @@ func (m *Manager) restoreState(saved *model.RuntimeState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ledger.Restore(saved.Cash, saved.RealizedToday, saved.RealizedDay, saved.Fees)
+	m.spotDust = maps.Clone(saved.SpotDust)
 	m.accountKey, m.accountStart, m.accountPeak, m.imported = saved.AccountKey, saved.AccountStart, saved.AccountPeak, saved.Imported
 	if saved.Locks != nil {
 		m.locks = saved.Locks
@@ -125,7 +132,7 @@ func (m *Manager) restoreState(saved *model.RuntimeState) {
 			m.rememberOrder(r.Symbol, r.ClientID, 0)
 		}
 	}
-	if saved.DayStart > 0 {
+	if saved.DayStart != 0 {
 		m.dayStart = saved.DayStart
 	}
 	if saved.Peak > 0 {
@@ -153,12 +160,19 @@ func (m *Manager) restoreState(saved *model.RuntimeState) {
 	if saved.DayStart == 0 {
 		m.dayStart = m.equityLocked() - saved.RealizedToday
 	}
+	if !positive(m.dayStart) {
+		m.locks["daily"] = "日初权益无效，暂停新开仓"
+	}
 	m.rollDayLocked()
 	slog.Info("execution runtime state restored", "positions", len(m.positions), "cash", m.ledger.Cash(), "halted", m.blockedLocked(), "realizedToday", m.ledger.RealizedToday())
 }
 
-// persistStateLocked 须持 m.mu 调用：将持仓、账本、熔断状态原子写入 state.json。
+// persistStateLocked 须持 m.mu 调用，将持仓、账本、熔断状态写入快照。
 func (m *Manager) persistStateLocked() error {
+	return m.persistReportLocked(nil, nil, nil)
+}
+
+func (m *Manager) persistReportLocked(order *model.Order, trade *model.TradeRecord, entry *model.Signal) error {
 	if m.unreadable {
 		return fmt.Errorf("原始状态不可读")
 	}
@@ -173,6 +187,7 @@ func (m *Manager) persistStateLocked() error {
 	}
 	sort.Slice(positions, func(i, j int) bool { return positions[i].EntryTS.Before(positions[j].EntryTS) })
 	st := model.RuntimeState{
+		SpotDust:   maps.Clone(m.spotDust),
 		AccountKey: m.accountKey, AccountStart: m.accountStart, AccountPeak: m.accountPeak, Imported: m.imported,
 		Cash:          cash,
 		RealizedToday: realizedToday,
@@ -183,12 +198,77 @@ func (m *Manager) persistStateLocked() error {
 		Positions: positions,
 		UpdatedAt: time.Now(),
 	}
-	if err := ss.SaveState(st); err != nil {
+	var err error
+	journal, atomicReport := ss.(store.StateReportStore)
+	if gate, ok := ss.(entryStore); ok && entry != nil {
+		// Admission failure is not a storage fault. Do not leave a pending
+		// order or freeze unrelated exits when a strategy was disabled.
+		err = gate.SaveStateIf(st, checkEntry(*entry))
+		if errors.Is(err, strategyx.ErrInactiveStrategy) {
+			return err
+		}
+	} else if atomicReport && (order != nil || len(m.unsaved) > 0) {
+		err = m.saveJournalLocked(journal, st, order, trade)
+	} else {
+		err = ss.SaveState(st)
+	}
+	if err != nil {
 		m.locks["storage"] = "状态保存失败，需恢复存储并核对账户"
+		if atomicReport && order != nil {
+			st.Halted = true
+			st.Locks, st.Imported, st.Pending = maps.Clone(st.Locks), maps.Clone(st.Imported), maps.Clone(st.Pending)
+			r := settlementReport{state: st, order: *order}
+			if trade != nil {
+				cp := *trade
+				cp.EntryMetrics, cp.ExitMetrics = cloneMetrics(cp.EntryMetrics), cloneMetrics(cp.ExitMetrics)
+				r.trade = &cp
+			}
+			m.unsaved = append(m.unsaved, r)
+		}
+		if len(m.unsaved) > 0 {
+			m.nextSaveRetry = time.Now().Add(5 * time.Second)
+		}
 		slog.Error("save execution runtime state failed", "err", err)
 		return err
 	}
 	return nil
+}
+
+type settlementReport struct {
+	state model.RuntimeState
+	order model.Order
+	trade *model.TradeRecord
+}
+
+// A later protection or risk update must never overwrite a durable reservation
+// without its fill. Retry only the database writes, in settlement order. The
+// queue is limited to orders already in flight when storage became unavailable.
+func (m *Manager) saveJournalLocked(j store.StateReportStore, st model.RuntimeState, order *model.Order, trade *model.TradeRecord) error {
+	for len(m.unsaved) > 0 {
+		r := &m.unsaved[0]
+		// If a commit was acknowledged ambiguously, the published snapshot
+		// already includes its order and trade in that same transaction.
+		current, err := j.LoadState()
+		if err != nil {
+			return err
+		}
+		committed := false
+		if current != nil && current.UpdatedAt.Equal(r.state.UpdatedAt) {
+			last := m.st.LoadRecentOrders(1)
+			committed = len(last) == 1 && last[0].ID == r.order.ID && last[0].ClientID == r.order.ClientID
+		}
+		if !committed {
+			if err = j.SaveStateWithReport(r.state, &r.order, r.trade); err != nil {
+				return err
+			}
+		}
+		*r = settlementReport{}
+		m.unsaved = m.unsaved[1:]
+	}
+	if order != nil {
+		return j.SaveStateWithReport(st, order, trade)
+	}
+	return j.SaveState(st)
 }
 
 func (m *Manager) rollDayLocked() {
@@ -197,6 +277,9 @@ func (m *Manager) rollDayLocked() {
 		m.accountStart = 0
 		delete(m.locks, "accountDaily")
 		delete(m.locks, "daily")
+		if !positive(m.dayStart) {
+			m.locks["daily"] = "日初权益无效，暂停新开仓"
+		}
 		m.persistStateLocked()
 	}
 }
@@ -280,7 +363,7 @@ func computeMfeMae(pos model.Position) (mfePct, maePct float64) {
 	return mfePct, maePct
 }
 
-func (m *Manager) recordTradeAndAudit(pos model.Position, qty, exitPx, realized float64, exitReason, auditKind string, exitMetrics map[string]float64, now time.Time) {
+func (m *Manager) buildTrade(pos model.Position, qty, exitPx, realized float64, exitReason string, exitMetrics map[string]float64, now time.Time) *model.TradeRecord {
 	var gross float64
 	if pos.Side == "SHORT" {
 		gross = qty * (pos.EntryPrice - exitPx)
@@ -301,7 +384,7 @@ func (m *Manager) recordTradeAndAudit(pos model.Position, qty, exitPx, realized 
 	if holdSec < 0 {
 		holdSec = 0
 	}
-	tr := model.TradeRecord{
+	return &model.TradeRecord{
 		ID:              m.tradeSeq.Add(1),
 		Symbol:          pos.Symbol,
 		Side:            pos.Side,
@@ -327,25 +410,23 @@ func (m *Manager) recordTradeAndAudit(pos model.Position, qty, exitPx, realized 
 		EntryMetrics:    cloneMetrics(pos.EntryMetrics),
 		ExitMetrics:     cloneMetrics(exitMetrics),
 	}
-	if as, ok := m.st.(store.AuditStore); ok {
-		if err := as.AppendTrade(tr); err != nil {
-			m.storageFailure("平仓记录", err)
-		}
-	}
+}
+
+func (m *Manager) publishTrade(tr model.TradeRecord, auditKind string) {
 	m.emit("trade", tr)
 	m.RecordAudit(model.AuditEvent{
-		TS:         now,
+		TS:         tr.ExitTS,
 		Kind:       auditKind,
-		Symbol:     pos.Symbol,
-		Side:       pos.Side,
-		StrategyID: pos.StrategyID,
-		RuleID:     pos.RuleID,
-		Price:      exitPx,
-		Qty:        qty,
-		PnL:        realized,
-		Reason:     exitReason,
-		Detail:     fmt.Sprintf("入场 %.6g → 平仓 %.6g · 净盈亏 %+.2fU (%+.2f%%) · MFE %+.2f%% / MAE %.2f%%", pos.EntryPrice, exitPx, realized, pnlPct, mfe, mae),
-		Metrics:    cloneMetrics(exitMetrics),
+		Symbol:     tr.Symbol,
+		Side:       tr.Side,
+		StrategyID: tr.StrategyID,
+		RuleID:     tr.RuleID,
+		Price:      tr.ExitPrice,
+		Qty:        tr.Qty,
+		PnL:        tr.NetPnL,
+		Reason:     tr.ExitReason,
+		Detail:     fmt.Sprintf("入场 %.6g → 平仓 %.6g · 净盈亏 %+.2fU (%+.2f%%) · MFE %+.2f%% / MAE %.2f%%", tr.EntryPrice, tr.ExitPrice, tr.NetPnL, tr.PnLPct, tr.MfePct, tr.MaePct),
+		Metrics:    cloneMetrics(tr.ExitMetrics),
 	})
 }
 
@@ -365,16 +446,16 @@ func orderSideForOpen(sigSide string) string {
 // OpenFromSignal 风控校验后开仓，顺序：熔断状态→同币种重复持仓→持仓数上限→
 // 现货做空拒绝→精度与最小名义价值→通道市价下单→本地 TP/SL 价格计算落持仓。
 func (m *Manager) OpenFromSignal(ctx context.Context, sig model.Signal) (*model.Order, error) {
-	return m.openSignal(ctx, sig, m.cfg().Risk.MaxOrderUSDT)
+	return m.OpenFromSignalWithSize(ctx, sig, m.cfg().Risk.MaxOrderUSDT)
 }
 
 // OpenFromSignalWithSize 同 OpenFromSignal，但单笔金额以 usdtOverride 为准（仍受全局 MaxOrderUSDT 上限约束，
 // 由 openSignal 内部钳制）——策略系统按策略仓位规则 sizing 时使用。
 func (m *Manager) OpenFromSignalWithSize(ctx context.Context, sig model.Signal, usdtOverride float64) (*model.Order, error) {
-	return m.openSignal(ctx, sig, usdtOverride)
+	return m.openSignal(ctx, sig, usdtOverride, true)
 }
 
-func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride float64) (*model.Order, error) {
+func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride float64, automatic bool) (*model.Order, error) {
 	m.openMu.Lock()
 	defer m.openMu.Unlock()
 	m.channelMu.RLock()
@@ -395,6 +476,9 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 	}
 	if m.broker.Mode() == "off" {
 		return nil, fmt.Errorf("交易通道未启用")
+	}
+	if b, ok := m.broker.(*BinanceBroker); ok && automatic && (!b.auto || sig.StrategyID == "") {
+		return nil, fmt.Errorf("当前环境未授权策略交易")
 	}
 	if b, ok := m.broker.(*BinanceBroker); ok && b.cfg.Binance.LiveTrading {
 		if m.Halted() {
@@ -497,6 +581,7 @@ func (m *Manager) reserveEntry(rc RiskContext, available, bookQty float64) (mode
 		return model.OrderIntent{}, err
 	}
 	in := model.OrderIntent{Symbol: sig.Symbol, Kind: "OPEN", Qty: rc.ResolvedQty, RefPrice: rc.RefPrice, TickSize: rc.Meta.TickSize, Signal: sig, Side: orderSideForOpen(sig.Side), Reason: string(sig.Type)}
+	in.LimitPrice, in.StepSize = rc.LimitPrice, rc.Meta.StepSize
 	if err := m.reserveLocked(&in, rc.Cfg); err != nil {
 		return model.OrderIntent{}, err
 	}
@@ -614,6 +699,10 @@ func (m *Manager) MonitorTick(ctx context.Context) {
 
 	m.mu.Lock()
 	m.checkLimitsLocked(cfg)
+	// A full close may leave no future position updates to trigger a flush.
+	if len(m.unsaved) > 0 && !time.Now().Before(m.nextSaveRetry) {
+		m.persistStateLocked()
+	}
 	m.mu.Unlock()
 }
 
@@ -673,13 +762,18 @@ func (m *Manager) HasPositionMap() map[string]bool {
 func (m *Manager) DailyPnL() float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.rollDayLocked()
+	if m.ledger.realizedDay != todayKey() {
+		return 0
+	}
 	return m.equityLocked() - m.dayStart
 }
 func (m *Manager) Cash() float64   { m.mu.Lock(); defer m.mu.Unlock(); return m.ledger.Cash() }
 func (m *Manager) Equity() float64 { m.mu.Lock(); defer m.mu.Unlock(); return m.equityLocked() }
 func (m *Manager) equityLocked() float64 {
 	value := m.ledger.Cash()
+	for _, dust := range m.spotDust {
+		value += dust.Cost
+	}
 	for _, p := range m.positions {
 		value += p.Qty*p.EntryPrice + p.UnrealizedPnL
 		if p.Side == "SHORT" {
@@ -710,5 +804,5 @@ func (m *Manager) OpenManual(ctx context.Context, universe, symbol, side string,
 	}
 	sig := model.Signal{Universe: universe, Symbol: symbol, Type: model.SignalManual, Side: sigSide, Price: px, Reason: "手动下单"}
 	// 手动金额经 usdtOverride 传入（内部仍受 MaxOrderUSDT 上限约束）。
-	return m.openSignal(ctx, sig, usdt)
+	return m.openSignal(ctx, sig, usdt, false)
 }

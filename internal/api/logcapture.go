@@ -17,8 +17,7 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// 系统日志审查（工业级）：本文件在不改任何现有 slog 调用点的情况下，
-// 把进程内全部结构化日志捕获成 LogEntry 环形缓冲，两个出口：
+// 系统日志审查：把可在全部账户间共享的结构化日志捕获成 LogEntry 环形缓冲，两个出口：
 //   - GET /api/logs 拉取快照（页面打开抽屉时回填）
 //   - WS 事件 "log" 实时推送（前端 Footer 计数与抽屉 live tail）
 // 原 JSON stdout 输出保持不变（部署侧采集不受影响），捕获只是旁路镜像。
@@ -63,7 +62,28 @@ func (h *LogHub) Subscribe(fn func(LogEntry)) {
 	h.subs = append(h.subs, fn)
 }
 
+// 日志抽屉和 WS 广播都没有账户版本，切换后也会回放历史。账户日志只保留在
+// 原始日志中。行情监控明确使用空 account，仍向所有页面报告告警和恢复。
+func (e LogEntry) accountScoped() bool {
+	if id, ok := e.Fields["account"]; ok && id != "" {
+		return true
+	}
+	// 手工交易、策略、回测和账户管理的旧调用点没有记录 account。
+	if e.Source == "api" {
+		for _, key := range []string{"symbol", "closed", "strategy", "id", "from", "target"} {
+			if _, ok := e.Fields[key]; ok {
+				return true
+			}
+		}
+	}
+	_, seeded := e.Fields["maxId"]
+	return e.Source == "main" && seeded
+}
+
 func (h *LogHub) add(e LogEntry) {
+	if e.accountScoped() {
+		return
+	}
 	h.mu.Lock()
 	h.seq++
 	e.Seq = h.seq

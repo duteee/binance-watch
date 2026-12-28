@@ -233,6 +233,17 @@ func (r rangeKlinesStub) Klines(_ context.Context, _, _ string, limit int, endTi
 	return out, nil
 }
 
+func TestSingleBacktestRejectsInvalidCostsBeforeFetching(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	for _, field := range []string{`"slippageBps":-1`, `"slippageBps":10000`, `"feeRate":-2`, `"capital":-10`} {
+		resp := httptest.NewRecorder()
+		s.Echo().ServeHTTP(resp, commandRequest(t.Context(), "/api/backtests", `{"symbol":"BTCUSDT",`+field+"}"))
+		if resp.Code != 400 {
+			t.Fatal(field, resp.Code, resp.Body)
+		}
+	}
+}
+
 func TestBacktestRangeAndIncludeCandles(t *testing.T) {
 	srv, _, stratStore := newTestServer(t)
 	var base int64 = 1700000000

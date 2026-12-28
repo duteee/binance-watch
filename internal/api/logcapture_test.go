@@ -1,6 +1,54 @@
 package api
 
-import "testing"
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"sync/atomic"
+	"testing"
+)
+
+func TestLogHubExcludesPrivateEntriesFromSnapshotAndPush(t *testing.T) {
+	h := NewLogHub(16)
+	ws := NewHub()
+	client := &wsClient{send: make(chan []byte, 16)}
+	ws.clients[client] = struct{}{}
+	h.Subscribe(ws.broadcastLogEntry)
+	var stdout bytes.Buffer
+	log := slog.New(&captureHandler{
+		hub: h, next: slog.NewJSONHandler(&stdout, nil), depth: &atomic.Int32{},
+	})
+
+	log.With("account", "account-a").Info("strategy signal", "source", "main", "side", "buy")
+	log.Warn("监控提醒", "source", "monitoring", "account", "account-b", "check", "持仓数量", "value", 7)
+	log.Info("manual close done", "symbol", "BTCUSDT", "realizedPnlUsdt", 12)
+	log.Warn("close all executed from UI", "closed", 2)
+	log.With("strategy", "private-strategy").Info("backtest done")
+	log.Info("strategy updated", "id", "private-strategy", "enabled", true)
+	log.Info("账户管理操作完成", "target", "account-a", "active", "account-b")
+	log.Info("signal id sequence seeded from history", "source", "main", "maxId", 42)
+	log.Warn("监控提醒", "source", "monitoring", "account", "", "check", "行情延迟毫秒")
+	log.Warn("seed klines failed", "source", "market", "symbol", "ETHUSDT")
+
+	entries := h.Snapshot("", "", "", 0)
+	if len(entries) != 2 || entries[0].Fields["check"] != "行情延迟毫秒" || entries[1].Source != "market" {
+		t.Fatalf("列表只应包含全局监控和行情日志，得到 %+v", entries)
+	}
+	if len(client.send) != len(entries) {
+		t.Fatalf("推送 %d 条，列表 %d 条", len(client.send), len(entries))
+	}
+	for i, entry := range entries {
+		frame := <-client.send
+		want, err := json.Marshal(wsEvent{Type: "log", Data: entry})
+		if err != nil || !bytes.Equal(frame, want) || entry.Seq != int64(i+1) {
+			t.Fatalf("推送与列表不匹配，得到 %s，期望 %s，错误 %v", frame, want, err)
+		}
+	}
+	if bytes.Count(stdout.Bytes(), []byte{'\n'}) != 10 || !bytes.Contains(stdout.Bytes(), []byte("account-a")) ||
+		!bytes.Contains(stdout.Bytes(), []byte("realizedPnlUsdt")) {
+		t.Fatalf("原始日志应保留账户明细，得到 %s", stdout.String())
+	}
+}
 
 // TestLogHubSnapshot 验证环形捕获的过滤口径：级别/来源/关键字 + 条数上限尾截。
 func TestLogHubSnapshot(t *testing.T) {

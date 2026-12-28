@@ -58,6 +58,7 @@ func run() error {
 	engine, broker := market.NewEngine(), &execution.DisabledBroker{}
 	mgr := execution.NewManager(cfg.Get, engine, broker, st, nil, nil)
 	server := api.NewServer(cfg, engine, mgr, st, api.NewHub(), broker)
+	defer server.StopCommands()
 	server.SetFeed("offline", "offline")
 	server.SetStrategyStore(strategies)
 	server.Echo().Use(api.ControlAccess("", false))

@@ -38,8 +38,8 @@ func (c *wsClient) deliver(b []byte) {
 	}
 }
 
-func (c *wsClient) sendEvent(typ string, data any) {
-	b, err := json.Marshal(wsEvent{Type: typ, Data: data})
+func (c *wsClient) sendEvent(event wsEvent) {
+	b, err := json.Marshal(event)
 	if err == nil {
 		c.deliver(b)
 	}
@@ -68,6 +68,12 @@ type Hub struct {
 }
 
 func NewHub() *Hub { return &Hub{clients: map[*wsClient]struct{}{}} }
+
+func (h *Hub) hasClients() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.clients) > 0
+}
 
 // Register 登记新连接并启动其写协程，返回句柄供定向投递/注销。
 func (h *Hub) Register(conn *websocket.Conn) *wsClient {
@@ -107,10 +113,17 @@ func (h *Hub) Broadcast(v any) {
 }
 
 type wsEvent struct {
-	Type string `json:"type"`
-	Data any    `json:"data,omitempty"`
+	Type            string `json:"type"`
+	Data            any    `json:"data,omitempty"`
+	AccountRevision string `json:"accountRevision,omitempty"`
 }
 
 func (h *Hub) BroadcastEvent(typ string, data any) {
 	h.Broadcast(wsEvent{Type: typ, Data: data})
+}
+
+// Bind a market-independent account event to the selector that authorized it.
+// A late delivery after a foreground switch must not populate the next tab.
+func (h *Hub) BroadcastAccountEvent(revision, typ string, data any) {
+	h.Broadcast(wsEvent{Type: typ, Data: data, AccountRevision: revision})
 }

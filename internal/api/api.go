@@ -15,6 +15,7 @@ import (
 	"binance-trader/internal/execution"
 	"binance-trader/internal/hedge"
 	"binance-trader/internal/model"
+	"binance-trader/internal/portfolios"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
 )
@@ -35,7 +36,7 @@ type TradeManager interface {
 	Positions() []model.Position
 	HasPositionMap() map[string]bool
 	Cash() float64
-	SetHalted(halted bool, reason string)
+	PauseEntries(reason string) error
 	ExitPosition(ctx context.Context, exit execution.ExitRequest) (*model.Order, float64, error)
 	CloseAll(ctx context.Context, reason string) int
 	OpenManual(ctx context.Context, universe, symbol, side string, usdt float64) (*model.Order, error)
@@ -47,26 +48,44 @@ type KlinesFetcher interface {
 	Klines(ctx context.Context, symbol, interval string, limit int, endTimeMs int64) ([]model.Candle, error)
 }
 
+// PoolHistoryReader 返回与主周期收盘区间 [from,to] 相交的历史监控池记录，单位为 UTC 秒。
+type PoolHistoryReader interface {
+	Range(universe string, from, to int64) ([]strategyx.PoolSnapshot, error)
+}
+
+// 本地归档额外支持只查询首末时间，避免为显示提示加载整段成分历史。
+type poolHistoryInfo interface {
+	Info(universe string) (first, last int64, err error)
+}
+
 // Server REST + WS 门面（Echo）。仅做协议适配与路由编排，状态组装在 status.go。
 type brokerBox struct {
 	broker execution.Broker
 	bal    *balanceCache
 }
 type Server struct {
-	pair        *hedge.Service
-	pairAccount *account.Monitor
-	changeMu    sync.Mutex
-	cfg         *config.Manager
-	engine      MarketReader
-	mgr         TradeManager
-	store       store.Store
-	hub         *Hub
-	klinesVal   atomic.Value            // klinesBox，按需 K 线拉取（组合根注入当前行情源，原子替换防并发数据竞争）
-	stratStore  strategyx.StrategyStore // 策略定义存储（组合根注入；nil 时策略接口 503）
-	brokerVal   atomic.Value            // execution.Broker，SetBroker 运行时可换（市场切换）
-	e           *echo.Echo
-	feedMode    atomic.Value // string: binance (real market feed)
-	feedStatus  atomic.Value // connected | connecting | reconnecting
+	accounts      *portfolios.Manager
+	accountGate   sync.RWMutex
+	commands      commandScope
+	backtests     backtestJobs
+	accountJobs   sync.Map // account ID -> *backtestJobs, including jobs running during a switch
+	pair          *hedge.Service
+	pairAccount   *account.Monitor
+	changeMu      sync.Mutex
+	limitsVersion atomic.Uint64 // per-desk policy edits do not alter the shared market config
+	cfg           *config.Manager
+	engine        MarketReader
+	radar         *store.RadarLog
+	mgr           TradeManager
+	store         store.Store
+	hub           *Hub
+	klinesVal     atomic.Value            // klinesBox，按需 K 线拉取（组合根注入当前行情源，原子替换防并发数据竞争）
+	stratStore    strategyx.StrategyStore // 策略定义存储（组合根注入；nil 时策略接口 503）
+	poolHistory   PoolHistoryReader
+	brokerVal     atomic.Value // execution.Broker，SetBroker 运行时可换（市场切换）
+	e             *echo.Echo
+	feedMode      atomic.Value // string: binance (real market feed)
+	feedStatus    atomic.Value // connected | connecting | reconnecting
 	// weightUsed/weightLimit 由组合根经 SetWeightFuncs 注入（实例字段，原为包级全局变量，
 	// 多 Server/测试场景互相覆盖；atomic.Value 保证并发读写安全）。
 	weightUsed  atomic.Value // func() int
@@ -87,6 +106,7 @@ type Server struct {
 
 func NewServer(cfg *config.Manager, eng MarketReader, mgr TradeManager, st store.Store, hub *Hub, broker execution.Broker) *Server {
 	s := &Server{cfg: cfg, engine: eng, mgr: mgr, store: st, hub: hub}
+	s.commands.root, s.commands.cancel = context.WithCancel(context.Background())
 	s.SetBroker(broker)
 	s.feedMode.Store("binance")
 	s.feedStatus.Store("connecting")
@@ -97,6 +117,8 @@ func NewServer(cfg *config.Manager, eng MarketReader, mgr TradeManager, st store
 
 // Echo 返回已装配路由与中间件的 Echo 实例（组合根负责 Start/Shutdown）。
 func (s *Server) Echo() *echo.Echo { return s.e }
+
+func (s *Server) SetRadarLog(log *store.RadarLog) { s.radar = log }
 
 type klinesBox struct {
 	f KlinesFetcher
@@ -128,6 +150,9 @@ func (s *Server) marketKlines(universe string) (KlinesFetcher, error) {
 
 // SetStrategyStore 注入策略存储（组合根在装配时调用）。
 func (s *Server) SetStrategyStore(st strategyx.StrategyStore) { s.stratStore = st }
+
+// SetPoolHistory 由组合根在服务启动前注入。未注入时不能用当前池代替历史记录。
+func (s *Server) SetPoolHistory(reader PoolHistoryReader) { s.poolHistory = reader }
 
 // SetActiveTargetsFunc 注入活跃目标池查询函数（组合根从 liveRunner 注入）。
 func (s *Server) SetActiveTargetsFunc(fn func() []model.ActiveTarget) {
@@ -179,12 +204,26 @@ func (s *Server) buildEcho() *echo.Echo {
 	e.HideBanner = true
 	e.Use(middleware.Recover())
 	e.Use(sameOrigin)
+	e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			// A tab can outlive a restart into the original single-market
+			// service. Never interpret an account-bound write as legacy.
+			r := c.Request()
+			if s.accounts == nil && r.Method != http.MethodGet && r.Header.Get(revisionHeader) != "" {
+				return jsonErr(c, http.StatusConflict, "账户通道已变化，请刷新后重新确认")
+			}
+			return next(c)
+		}
+	})
 	s.riskRoutes(e)
-	e.GET("/api/risk", func(c echo.Context) error { return c.JSON(http.StatusOK, s.mgr.RiskSnapshot()) })
+	s.accountRoutes(e)
+	s.tradingRoutes(e)
+	e.GET("/api/risk", func(c echo.Context) error { return c.JSON(http.StatusOK, s.manager().RiskSnapshot()) })
 	e.GET("/api/health", s.handleHealth)
 	e.GET("/api/status", s.handleStatus)
 	e.GET("/api/snapshot", s.handleSnapshot)
 	e.GET("/api/symbols", s.handleSymbols)
+	e.GET("/api/radar", s.handleRadar)
 	e.GET("/api/symbols/:symbol/candles", s.handleCandles)
 	e.GET("/api/config", s.handleGetConfig)
 	e.PUT("/api/config", s.handlePutConfig)
@@ -208,7 +247,11 @@ func (s *Server) buildEcho() *echo.Echo {
 	e.POST("/api/strategies/:id/clone", s.handleCloneStrategy)
 	e.POST("/api/strategies/validate", s.handleValidateStrategy)
 	e.GET("/api/indicators", s.handleIndicators)
+	e.GET("/api/backtests/membership", s.handleBacktestMembership)
 	e.POST("/api/backtests", s.handleBacktest)
+	e.GET("/api/backtests/jobs", s.handleBacktestJobs)
+	e.GET("/api/backtests/jobs/:id", s.handleBacktestResult)
+	e.POST("/api/backtests/jobs/:id/cancel", s.handleCancelBacktest)
 	e.GET("/api/logs", s.handleLogs)
 	e.GET("/ws", s.handleWS)
 	return e
@@ -223,12 +266,27 @@ func (s *Server) StartSnapshotLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			ctx2, cancel := context.WithTimeout(ctx, 2*time.Second)
-			frame, ok := s.terminalSnapshot(ctx2)
-			cancel()
-			if ok {
-				s.hub.BroadcastEvent("snapshot", frame)
+			// 这里只构造界面推送。无订阅者时不扫描整张表，首帧由 handleWS 单发。
+			if !s.hub.hasClients() {
+				continue
 			}
+			s.broadcastSnapshot(ctx)
 		}
+	}
+}
+
+func (s *Server) broadcastSnapshot(ctx context.Context) {
+	// Preserve WS ordering through delivery. Otherwise a delayed snapshot
+	// could arrive after the new account's first status, reversing a switch.
+	if s.accounts != nil {
+		if !s.accountGate.TryRLock() {
+			return
+		}
+		defer s.accountGate.RUnlock()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if frame, ok := s.terminalSnapshot(ctx); ok {
+		s.hub.BroadcastEvent("snapshot", frame)
 	}
 }

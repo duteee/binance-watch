@@ -76,6 +76,18 @@ func RoundPrice(px, tick float64) float64 {
 	return snapStep(math.Floor(px/tick+1e-9)*tick, tick)
 }
 
+// IOCPrice is the limit used for both entry sizing and the wire request.
+func IOCPrice(ref, tick float64, slippageBps int, buy bool) float64 {
+	if !positive(ref) || !positive(tick) {
+		return 0
+	}
+	slip := float64(slippageBps) / 10000
+	if buy {
+		return RoundPrice(ref*(1+slip), tick)
+	}
+	return snapStep(math.Ceil(ref*(1-slip)/tick-1e-9)*tick, tick)
+}
+
 // ---------- DisabledBroker（实盘未启用时的空通道：只拒单，不撮合） ----------
 
 type DisabledBroker struct{}
@@ -104,6 +116,7 @@ type BinanceBroker struct {
 	apiKey  string
 	secret  string
 	enabled bool
+	auto    bool
 }
 
 // NewBinanceBroker 启用条件：liveTrading=true 且环境变量中的密钥齐备。
@@ -113,10 +126,12 @@ func NewBinanceBroker(cfg config.Config) *BinanceBroker {
 	sec := os.Getenv(cfg.Binance.APISecretEnv)
 	b := &BinanceBroker{cfg: cfg, client: &http.Client{Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, apiKey: key, secret: sec}
+	}, apiKey: key, secret: sec, auto: os.Getenv("BT_AUTO_TRADE") == "1"}
 	// 安全硬约束：未显式开启 liveTrading 或缺密钥时拒绝一切真实下单。
-	b.enabled = cfg.Binance.LiveTrading && key != "" && sec != "" && cfg.Execution.Mode == "live" &&
-		(cfg.Market.Universe == "spot" || cfg.Market.Universe == "futures")
+	base := strings.TrimRight(cfg.Binance.APIBase, "/")
+	official := cfg.Market.Universe == "spot" && base == "https://api.binance.com" ||
+		cfg.Market.Universe == "futures" && base == "https://fapi.binance.com"
+	b.enabled = cfg.Binance.LiveTrading && key != "" && sec != "" && cfg.Execution.Mode == "live" && official
 	return b
 }
 
@@ -241,17 +256,12 @@ func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model
 		if !positive(refPrice) || !positive(tickSize) {
 			return model.Order{}, fmt.Errorf("IOC 缺少有效的价格参数")
 		}
-		bps := float64(b.cfg.Execution.MaxSlippageBps) / 10000
-		limitPx := refPrice * (1 + bps)
-		if side == "SELL" {
-			limitPx = refPrice * (1 - bps)
-		}
-		if side == "SELL" {
-			limitPx = snapStep(math.Ceil(limitPx/tickSize-1e-9)*tickSize, tickSize)
-		} else {
-			limitPx = RoundPrice(limitPx, tickSize)
+		limitPx := IOCPrice(refPrice, tickSize, b.cfg.Execution.MaxSlippageBps, side == "BUY")
+		if in.LimitPrice != 0 && in.LimitPrice != limitPx {
+			return model.Order{}, fmt.Errorf("IOC 价格与预留不一致")
 		}
 		if positive(limitPx) {
+			in.LimitPrice = limitPx
 			p.Set("type", "LIMIT")
 			p.Set("timeInForce", "IOC")
 			p.Set("price", strconv.FormatFloat(limitPx, 'f', -1, 64))
@@ -273,7 +283,7 @@ func (b *BinanceBroker) Submit(ctx context.Context, in model.OrderIntent) (model
 		}
 		return model.Order{}, fmt.Errorf("%w，等待查单", errUnknown)
 	}
-	return parseExecution(body, in)
+	return b.executionReport(ctx, body, in)
 }
 
 // PlaceTPSL 提交现货 OCO 或合约只减仓条件单，失败交由管理器冻结新仓。
@@ -354,32 +364,6 @@ func (b *BinanceBroker) PlaceTPSL(ctx context.Context, pos model.Position) error
 // Never cancel other strategies' or manual orders by symbol.
 func (b *BinanceBroker) CancelOpenOrders(context.Context, string) error {
 	return fmt.Errorf("需要按持仓关联单号撤单")
-}
-
-func (b *BinanceBroker) cancelProtection(ctx context.Context, pos model.Position) error {
-	if pos.TPPrice <= 0 && pos.SLPrice <= 0 {
-		return nil
-	}
-	if pos.EntryClientID == "" {
-		return fmt.Errorf("历史保护单缺少关联编号，需核对")
-	}
-	if b.cfg.Market.Universe == "spot" {
-		if pos.TPPrice <= 0 || pos.SLPrice <= 0 {
-			return nil
-		}
-		_, err := b.signedDo(ctx, http.MethodDelete, "/api/v3/orderList", url.Values{"symbol": {pos.Symbol}, "listClientOrderId": {pos.EntryClientID + "-oco"}})
-		return err
-	}
-	for i, price := range []float64{pos.TPPrice, pos.SLPrice} {
-		if price <= 0 {
-			continue
-		}
-		_, err := b.signedDo(ctx, http.MethodDelete, "/fapi/v1/algoOrder", url.Values{"clientAlgoId": {fmt.Sprintf("%s-%d", pos.EntryClientID, i)}})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (b *BinanceBroker) BalanceUSDT(ctx context.Context) (float64, error) {
@@ -484,8 +468,8 @@ func (b *BinanceBroker) FetchPositions(ctx context.Context) ([]model.ExchangePos
 			}
 			free, e1 := strconv.ParseFloat(bal.Free, 64)
 			locked, e2 := strconv.ParseFloat(bal.Locked, 64)
-			qty := free + locked
-			if e1 != nil || e2 != nil || !positive(qty) && qty != 0 || bal.Asset == "" {
+			qty := addQty(free, locked)
+			if e1 != nil || e2 != nil || free < 0 || locked < 0 || !positive(qty) && qty != 0 || bal.Asset == "" {
 				return nil, fmt.Errorf("现货余额无效")
 			}
 			if qty <= 0 {

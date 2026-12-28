@@ -81,6 +81,32 @@ func (l *Ledger) OpenCharge(symbol string, qty, fillPx float64, isShort bool) fl
 	return fee
 }
 
+// The base commission is already included in the gross cash outflow.
+// Keep sub-lot coins at cost, separate from both cash and tradable quantity.
+func (m *Manager) chargeSpotBuy(symbol string, gross, fee, price, step float64) float64 {
+	net := remainingQty(gross, fee)
+	qty := RoundDown(net, step)
+	if qty > net {
+		qty = remainingQty(qty, step)
+	}
+	m.ledger.cash -= gross * price
+	if qty > 0 {
+		m.ledger.fees[symbol] = feeRec{amount: fee * price, qty: qty}
+	} else {
+		m.ledger.realizedToday -= fee * price
+	}
+	if rest := remainingQty(net, qty); rest > 0 {
+		if m.spotDust == nil {
+			m.spotDust = map[string]model.SpotResidual{}
+		}
+		dust := m.spotDust[symbol]
+		dust.Qty = addQty(dust.Qty, rest)
+		dust.Cost += rest * price
+		m.spotDust[symbol] = dust
+	}
+	return qty
+}
+
 // SettleClose 平仓结算：毛盈亏减双边手续费得已实现盈亏，现金按方向回流并清理开仓费。
 func (l *Ledger) SettleClose(symbol, side string, qty, entryPx, exitPx float64) float64 {
 	closeFee := qty * exitPx * feeRate
@@ -135,11 +161,15 @@ func (l *Ledger) SettlePartial(symbol, side string, qty, entryPx, exitPx float64
 // Exchange quantities are decimal strings. Keep 0.3 minus 0.1 equal to the
 // exchange's 0.2 without an epsilon that could erase a real small remainder.
 func remainingQty(before, fill float64) float64 {
-	a, okA := new(big.Rat).SetString(qtyStr(before))
-	b, okB := new(big.Rat).SetString(qtyStr(fill))
+	return addQty(before, -fill)
+}
+
+func addQty(x, y float64) float64 {
+	a, okA := new(big.Rat).SetString(qtyStr(x))
+	b, okB := new(big.Rat).SetString(qtyStr(y))
 	if !okA || !okB {
-		return before - fill
+		return x + y
 	}
-	n, _ := a.Sub(a, b).Float64()
+	n, _ := a.Add(a, b).Float64()
 	return n
 }

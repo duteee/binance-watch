@@ -9,25 +9,36 @@ import (
 
 	"binance-trader/internal/api"
 	"binance-trader/internal/config"
-	"binance-trader/internal/execution"
 	"binance-trader/internal/market"
 	"binance-trader/internal/model"
+	"binance-trader/internal/portfolios"
+	"binance-trader/internal/trading"
 )
+
+type poolRecorder interface {
+	Observe(cfg config.MarketConfig, metas []model.SymbolMeta, discovered bool)
+	Detach()
+}
 
 // feedRunner owns one discovery / seed / subscription cycle at a time.
 // Callbacks from a canceled cycle must pass the same identity check as ticks.
 type feedRunner struct {
-	cfg     *config.Manager
-	engine  *market.Engine
-	mgr     *execution.Manager
-	srv     *api.Server
-	refresh chan struct{}
-	mu      sync.RWMutex
-	current *market.BinanceFeed
-	cancel  context.CancelFunc
+	cfg         *config.Manager
+	engine      *market.Engine
+	mgr         strategyManager
+	running     func() []*portfolios.Session
+	srv         *api.Server
+	history     poolRecorder
+	recordRadar func(model.RadarEvent)
+	refresh     chan struct{}
+	mu          sync.RWMutex
+	current     *market.BinanceFeed
+	references  *sharedReferences
+	epoch       uint64 // Even A → B → A invalidates in-flight strategy data.
+	cancel      context.CancelFunc
 }
 
-func newFeedRunner(cfg *config.Manager, engine *market.Engine, mgr *execution.Manager, srv *api.Server) *feedRunner {
+func newFeedRunner(cfg *config.Manager, engine *market.Engine, mgr strategyManager, srv *api.Server) *feedRunner {
 	return &feedRunner{cfg: cfg, engine: engine, mgr: mgr, srv: srv, refresh: make(chan struct{}, 1)}
 }
 
@@ -41,7 +52,7 @@ func (r *feedRunner) requestRefresh() {
 			eligible = append(eligible, meta)
 		}
 	}
-	r.replacePool(eligible, r.cfg.Get())
+	r.installPool(eligible, r.cfg.Get(), false)
 	r.mu.Unlock()
 	select {
 	case r.refresh <- struct{}{}:
@@ -55,18 +66,37 @@ func (r *feedRunner) switchUniverse(u string) error {
 	if err := r.cfg.SetUniverseRuntime(u); err != nil {
 		return err
 	}
+	r.epoch++
 	r.detach()
 	r.engine.SetUniverse(nil)
 	r.srv.SetFeed("binance", "connecting")
 	return nil
 }
 
+// Capture the route and its public K-line adapter together. Never hold the
+// routing lock while reading history over the network.
+func (r *feedRunner) strategySource() (strategyRoute, api.KlinesFetcher) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	route := strategyRoute{universe: r.cfg.Get().Market.Universe, epoch: r.epoch}
+	if r.current == nil {
+		return route, nil
+	}
+	if r.references != nil {
+		return route, r.references
+	}
+	return route, r.current
+}
+
 // Caller holds mu. Invalidate the source before releasing the lock.
 func (r *feedRunner) detach() {
+	if r.history != nil {
+		r.history.Detach()
+	}
 	if r.cancel != nil {
 		r.cancel()
 	}
-	r.current, r.cancel = nil, nil
+	r.current, r.cancel, r.references = nil, nil, nil
 	r.srv.SetKlinesFetcher(nil)
 	r.srv.SetWeightFuncs(func() int { return 0 }, func() int { return r.cfg.Get().Binance.WeightLimitPerMin })
 }
@@ -87,6 +117,7 @@ func (r *feedRunner) run(ctx context.Context) {
 		child, cancel := context.WithCancel(ctx)
 		feed := market.NewBinanceFeed(r.cfg.Get())
 		r.current, r.cancel = feed, cancel
+		r.references = newSharedReferences(child, feed)
 		r.mu.Unlock()
 		r.serve(child, feed)
 		cancel()
@@ -271,8 +302,23 @@ func symbolsOf(metas []model.SymbolMeta) []string {
 // A new entry must see the new pool or already have an intent that keeps
 // its symbol subscribed. The ledger lock covers only this in-memory change.
 func (r *feedRunner) replacePool(all []model.SymbolMeta, cfg config.Config) []model.SymbolMeta {
+	return r.installPool(all, cfg, true)
+}
+
+func (r *feedRunner) installPool(all []model.SymbolMeta, cfg config.Config, discovered bool) []model.SymbolMeta {
 	eligible := market.FilterSmallCaps(all, cfg)
-	r.mgr.WithTrackedSymbols(func(ticks map[string]float64) {
+	var withTracked func(func(map[string]float64))
+	if r.running == nil {
+		withTracked = r.mgr.WithTrackedSymbols
+	} else {
+		sessions := r.running()
+		desks := make([]*trading.Desk, 0, len(sessions))
+		for _, session := range sessions {
+			desks = append(desks, session.Desk)
+		}
+		withTracked = func(apply func(map[string]float64)) { trading.WithTrackedDesks(desks, apply) }
+	}
+	withTracked(func(ticks map[string]float64) {
 		for _, meta := range eligible {
 			delete(ticks, meta.Symbol)
 		}
@@ -298,7 +344,14 @@ func (r *feedRunner) replacePool(all []model.SymbolMeta, cfg config.Config) []mo
 		if r.current != nil {
 			r.current.SetTrackedSymbols(eligible)
 		}
-		r.engine.SetUniverse(eligible)
+		r.engine.SetMonitoredUniverse(eligible, cfg.Market.Universe, cfg.Scanner, r.recordRadar)
 	})
+	// 完整成员替换已生效，记录时不持有账本锁。归档落盘由独立线程处理。
+	if r.running != nil {
+		portfolios.RetainSignals(r.running(), eligible, cfg.Market.Universe)
+	}
+	if r.history != nil {
+		r.history.Observe(cfg.Market, eligible, discovered)
+	}
 	return eligible
 }

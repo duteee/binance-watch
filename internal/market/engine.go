@@ -19,9 +19,11 @@ import (
 // Series 单币种环形序列（切片实现，最近 70 分钟点位；小盘池规模下内存可控）。
 // 点位按时间升序追加（SeedPoint 回填乱序时内部排序），窗口查询据此二分定位。
 type Series struct {
-	mu     sync.RWMutex
-	points []model.Point
-	maxAge time.Duration
+	mu                       sync.RWMutex
+	points                   []model.Point
+	maxAge                   time.Duration
+	radar                    radarState
+	radarMinute, radarWindow rollingVolume
 }
 
 func NewSeries() *Series { return &Series{maxAge: 70 * time.Minute} }
@@ -38,6 +40,8 @@ func (s *Series) trimLocked(cut time.Time) {
 	if i == 0 {
 		return
 	}
+	s.radarMinute.trim(s.points, i)
+	s.radarWindow.trim(s.points, i)
 	if i >= 1024 || i*2 >= len(s.points) {
 		s.points = append(s.points[:0], s.points[i:]...)
 	} else {
@@ -49,6 +53,10 @@ func (s *Series) trimLocked(cut time.Time) {
 func (s *Series) Add(p model.Point) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addLocked(p)
+}
+
+func (s *Series) addLocked(p model.Point) {
 	s.points = append(s.points, p)
 	s.trimLocked(p.TS.Add(-s.maxAge))
 }
@@ -57,6 +65,8 @@ func (s *Series) Add(p model.Point) {
 func (s *Series) AddSeed(p model.Point) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 回填可能重排下标，下次实时更新重新建立滚动量。
+	s.radarMinute, s.radarWindow = rollingVolume{}, rollingVolume{}
 	s.points = append(s.points, p)
 	s.trimLocked(p.TS.Add(-s.maxAge))
 	if n := len(s.points); n >= 2 && s.points[n-2].TS.After(p.TS) {
@@ -182,6 +192,7 @@ func (s *Series) volatilityLocked(now time.Time, d time.Duration) float64 {
 // seriesStats 一次扫描得到的窗口指标（单锁内单遍计算，替代原多遍重复扫描）。
 // changes 与入参 windows 一一对应（可配置涨跌幅窗口，见 config.Scanner）。
 type seriesStats struct {
+	radar       radarState
 	last        float64
 	changes     []float64
 	volume1m    float64
@@ -216,6 +227,7 @@ func (s *Series) stats(now time.Time, volWindowMin int, windows []time.Duration,
 	winIdx := s.firstIdxLocked(winStart)
 
 	var st seriesStats
+	st.radar = s.radar
 	st.last = s.lastLocked()
 	st.changes = make([]float64, len(windows))
 	for i, w := range windows {
@@ -301,7 +313,9 @@ func (s *Series) spanSeconds() int64 {
 // mu 只保护 map 结构本身；点位序列的读写在 Series 粒度上并行（见包注释）。
 type Engine struct {
 	mu            sync.RWMutex
-	poolSet       bool // 显式空池也拒绝市场全量推送
+	radar         radarConfig
+	quoteSeq      uint64 // ticker 和盘口并发到达，在更新报价时确定先后顺序
+	poolSet       bool   // 显式空池也拒绝市场全量推送
 	metas         map[string]model.SymbolMeta
 	series        map[string]*Series
 	bars          map[string]*barRing // 长窗口（>70min）1m K 线缓冲，与 tick 序列并行
@@ -325,6 +339,10 @@ func NewEngine() *Engine {
 func (e *Engine) SetUniverse(metas []model.SymbolMeta) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.setUniverseLocked(metas)
+}
+
+func (e *Engine) setUniverseLocked(metas []model.SymbolMeta) {
 	newMetas := map[string]model.SymbolMeta{}
 	for _, m := range metas {
 		newMetas[m.Symbol] = m
@@ -411,15 +429,22 @@ func (e *Engine) OnTick(t model.Tick) {
 	if t.Ask > 0 {
 		e.asks[t.Symbol] = t.Ask
 	}
-	if meta, ok := e.metas[t.Symbol]; ok && t.Price > 0 {
+	meta := e.metas[t.Symbol]
+	if t.Price > 0 {
 		meta.LastPrice = t.Price
 		e.metas[t.Symbol] = meta
 	}
+	e.quoteSeq++
+	cfg, quote := e.radar, radarQuote{e.quoteSeq, e.bids[t.Symbol], e.asks[t.Symbol]}
 	e.lastTick = t.TS
 	e.mu.Unlock()
 
-	s.Add(model.Point{TS: t.TS, Price: t.Price, Vol: t.VolDelta})
+	s.mu.Lock()
+	s.addLocked(model.Point{TS: t.TS, Price: t.Price, Vol: t.VolDelta})
+	event := s.updateRadarLocked(cfg.rules, meta, t.TS, quote, false)
+	s.mu.Unlock()
 	ring.addTick(t)
+	cfg.emit(event)
 }
 
 // barRingOf 取币种长窗口缓冲指针（map 锁下取指针，缓冲内部自锁）。
@@ -475,12 +500,22 @@ func (e *Engine) OnBook(symbol string, bid, ask float64) {
 		}
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.poolSet && e.series[symbol] == nil {
+	s := e.series[symbol]
+	if e.poolSet && s == nil {
+		e.mu.Unlock()
 		return
 	}
 	e.bids[symbol] = bid
 	e.asks[symbol] = ask
+	e.quoteSeq++
+	cfg, meta, quote := e.radar, e.metas[symbol], radarQuote{e.quoteSeq, bid, ask}
+	e.mu.Unlock()
+	if s != nil && cfg.rules.spread > 0 {
+		s.mu.Lock()
+		event := s.updateRadarLocked(cfg.rules, meta, time.Now(), quote, true)
+		s.mu.Unlock()
+		cfg.emit(event)
+	}
 }
 
 // PointCount 当前窗口内的点位数量（回填判重用）。
@@ -563,6 +598,7 @@ func (e *Engine) Snapshot(symbol string, now time.Time, volWindowMin int, window
 	bid, ask := e.bids[symbol], e.asks[symbol]
 	coolUntil := e.cooldownUntil[symbol]
 	lastSig := e.lastSignal[symbol]
+	rules := e.radar.rules
 	e.mu.RUnlock()
 	if !ok || s == nil {
 		return model.Snapshot{}, false
@@ -605,11 +641,7 @@ func (e *Engine) Snapshot(symbol string, now time.Time, volWindowMin int, window
 		}
 	}
 
-	spread := 0.0
-	mid := (bid + ask) / 2
-	if mid > 0 && bid > 0 && ask > 0 {
-		spread = (ask - bid) / mid * 100
-	}
+	spread, hasSpread := bookSpread(bid, ask)
 	cool := coolUntil.After(now)
 	var remain int64
 	if cool {
@@ -617,6 +649,8 @@ func (e *Engine) Snapshot(symbol string, now time.Time, volWindowMin int, window
 	}
 	return model.Snapshot{
 		Symbol: symbol, Price: st.last, ExitOnly: meta.ExitOnly,
+		Radar:               st.radar.current(rules, now),
+		VolumeAlert:         rules.volume > 0 && st.volumeRatio >= rules.volume,
 		Changes:             changes,
 		Change1mPct:         ch1m,
 		Change5mPct:         ch5m,
@@ -625,6 +659,9 @@ func (e *Engine) Snapshot(symbol string, now time.Time, volWindowMin int, window
 		Volume1m:            st.volume1m,
 		VolumeRatio:         st.volumeRatio,
 		SpreadPct:           spread,
+		HasSpread:           hasSpread,
+		HasQuoteVolume24h:   meta.HasQuoteVolume24h || meta.QuoteVolume24h > 0,
+		HasChange24h:        meta.HasChange24h || meta.PriceChange24h != 0,
 		QuoteVolume24h:      meta.QuoteVolume24h,
 		VolatilityPct:       st.volatility,
 		VolatilityWindowSec: int(volatilityWindow / time.Second),

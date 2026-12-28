@@ -63,7 +63,7 @@ func ResampleClosedBefore(candles []model.Candle, targetTf string, nowSec int64)
 	bucket := int64(mins) * 60
 	out := make([]model.Candle, 0, len(candles)/mins)
 	for i := 0; i < len(candles); {
-		ts := candles[i].TS / bucket * bucket
+		ts := MarketClosedAt(candles[i].TS, targetTf)
 		j := i + 1
 		for j < len(candles) && candles[j].TS < ts+bucket {
 			j++
@@ -81,6 +81,7 @@ func ResampleClosedBefore(candles []model.Candle, targetTf string, nowSec int64)
 				bar.Low = min(bar.Low, c.Low)
 				bar.Close = c.Close
 				bar.Vol += c.Vol
+				bar.FromTicks = bar.FromTicks || c.FromTicks
 				bar.QuoteVolume += c.QuoteVolume
 			}
 			if complete {

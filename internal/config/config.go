@@ -29,7 +29,7 @@ type Config struct {
 
 // ScannerConfig 扫描器指标窗口与雷达高亮阈值：
 // - ChangeWindowsSec/VolatilityWindowSec/VolumeSurgeWindowMin 控制市场快照与量比列计算；
-// - Alert* 仅用于前端行情表与异动雷达视觉高亮（实盘策略全部归策略库管理）。
+// - Alert* 由后端行情引擎检测并记录异动，不触发交易。
 type ScannerConfig struct {
 	ChangeWindowsSec     []int   `json:"changeWindowsSec"`
 	VolatilityWindowSec  int     `json:"volatilityWindowSec"`
@@ -158,6 +158,8 @@ type ExecutionConfig struct {
 }
 
 type BinanceConfig struct {
+	PortfolioMargin   bool   `json:"portfolioMargin,omitempty"`
+	MultiMarket       bool   `json:"multiMarket,omitempty"`
 	LiveTrading       bool   `json:"liveTrading"`
 	APIKeyEnv         string `json:"apiKeyEnv"`
 	APISecretEnv      string `json:"apiSecretEnv"`
@@ -397,6 +399,9 @@ func (m *Manager) SetUniverseRuntime(u string) error {
 }
 
 func (c Config) Validate() error {
+	if c.Binance.PortfolioMargin && (c.Execution.Mode == "demo" || c.Execution.Mode == "live" && !c.Binance.MultiMarket) {
+		return fmt.Errorf("组合保证金仅适用于本地模拟或多市场实盘")
+	}
 	if _, err := c.MarketProxy(); err != nil {
 		return err
 	}
@@ -452,9 +457,9 @@ func (c Config) Validate() error {
 
 func (e ExecutionConfig) Validate() error {
 	switch e.Mode {
-	case "", "live", "off":
+	case "", "live", "off", "paper", "demo":
 	default:
-		return fmt.Errorf("unsupported execution.mode %q (live|off)", e.Mode)
+		return fmt.Errorf("unsupported execution.mode %q (off|paper|demo|live)", e.Mode)
 	}
 	if e.OrderType != "" && e.OrderType != "MARKET" && e.OrderType != "LIMIT_IOC" {
 		return fmt.Errorf("unsupported execution.orderType %q (MARKET|LIMIT_IOC)", e.OrderType)

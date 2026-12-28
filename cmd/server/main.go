@@ -17,24 +17,42 @@ import (
 	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/market"
+	"binance-trader/internal/monitoring"
 	"binance-trader/internal/notify"
+	"binance-trader/internal/portfolios"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
+	"binance-trader/internal/trading"
+	"binance-trader/internal/universehistory"
 )
 
 func main() {
 	api.InstallLogCapture() // JSON->stdout 照旧 + 旁路捕获进内存中枢（前端系统日志审查）
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]...); err != nil && err != flag.ErrHelp {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	cfgPath := flag.String("config", envOr("BT_CONFIG", "configs/config.json"), "config file path")
-	pairFile := flag.String("pairs", "", "旧实盘账本的退出配置，仅与 -pair-live 同用，无法开仓")
-	pairLive := flag.Bool("pair-live", false, "只允许核对和退出既有真实配对持仓，无法开仓")
-	flag.Parse()
+func run(args ...string) error {
+	flags := flag.NewFlagSet("binance-trader", flag.ContinueOnError)
+	cfgPath := flags.String("config", envOr("BT_CONFIG", "configs/config.json"), "config file path")
+	pairFile := flags.String("pairs", "", "旧实盘账本的退出配置，仅与 -pair-live 同用，无法开仓")
+	pairLive := flags.Bool("pair-live", false, "只允许核对和退出既有真实配对持仓，无法开仓")
+	restorePath := flags.String("restore-db", "", "离线恢复已验证的 SQLite 备份，恢复完毕即退出")
+	migrateOnly := flags.Bool("migrate-only", false, "迁移现有文件并校验数据库，不启动网络和执行器")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("无效的启动参数，请使用 -help 查看用法")
+	}
+	if *restorePath != "" {
+		if *migrateOnly {
+			return fmt.Errorf("恢复和迁移需分别执行")
+		}
+		return store.RestoreSQLite("data", *restorePath)
+	}
 
 	if *pairFile != "" && !*pairLive {
 		return fmt.Errorf("配对预筛和模拟策略已移除，请移除旧 -pairs 参数")
@@ -64,11 +82,20 @@ func run() error {
 		return err
 	}
 	defer writer.Close()
-	st, err := store.NewFileStore("data")
+	multi := trading.Enabled(cfg) && !*pairLive
+	db, err := store.OpenSQLite("data")
 	if err != nil {
-		return err
+		return fmt.Errorf("打开 SQLite 账本失败，%w", err)
 	}
-	defer st.Close()
+	defer db.Close()
+	if !multi {
+		if err = portfolios.CheckOtherLive(db, ""); err != nil {
+			return err
+		}
+	}
+	var st store.Store
+	var accounts *portfolios.Manager
+	var stratStore *strategyx.SQLiteStore
 
 	eng := market.NewEngine()
 	hub := api.NewHub()
@@ -76,70 +103,116 @@ func run() error {
 
 	// 执行通道装配：按当前市场与密钥状态构建；市场切换时以 buildBroker 重建。
 	buildBroker := func() execution.Broker {
+		if multi || *pairLive || *migrateOnly {
+			return &execution.DisabledBroker{}
+		}
 		bb := execution.NewBinanceBroker(cfgMgr.Get())
 		if bb.Enabled() && os.Getenv("BT_CONTROL_TOKEN") != "" {
 			slog.Warn("LIVE TRADING ENABLED: real orders will be placed on Binance")
+			if os.Getenv("BT_AUTO_TRADE") != "1" {
+				slog.Warn("单市场自动开仓已关闭，手动交易和已有仓位的退出仍可执行")
+			}
 			return bb
 		}
-		slog.Error("实盘未启用（须启用 liveTrading、配置控制令牌和交易凭据且市场受支持）：信号只记录不下单")
+		slog.Error("单市场实盘未启用，请检查 liveTrading、控制令牌、交易凭据和与市场对应的官方 API 地址")
 		return &execution.DisabledBroker{}
 	}
 	broker := buildBroker()
 
-	var runnerRef *liveRunner
-	mgr := execution.NewManager(cfgMgr.Get, eng, broker, st, nt, func(kind string, v any) {
-		switch kind {
-		case "order":
-			hub.BroadcastEvent("order", v)
-		case "position":
-			hub.BroadcastEvent("positions", v)
-		case "trade":
-			hub.BroadcastEvent("trade", v)
-		case "audit":
-			hub.BroadcastEvent("audit", v)
-		case "positionClosed":
-			if runnerRef != nil {
-				if sym, ok := v.(string); ok {
-					runnerRef.OnPositionClosed(sym)
-				}
-			}
-		case "status":
-			hub.BroadcastEvent("statusPing", nil)
+	runners := &accountRunners{hub: hub}
+	var mgr strategyManager
+	var legacy *execution.Manager
+	if multi {
+		if *migrateOnly {
+			accounts, err = portfolios.OpenForMigration(db, "data", "configs/strategies", cfgMgr.Get)
+		} else {
+			accounts, err = portfolios.Open(db, "data", "configs/strategies", cfgMgr.Get, nil, func(symbol string) bool {
+				meta, ok := eng.Meta(symbol)
+				return ok && !meta.ExitOnly
+			})
 		}
-	})
-
+		if err != nil {
+			return err
+		}
+		runners.accounts = accounts
+		accounts.SetEmitter(runners.emit)
+		session := accounts.Active()
+		// Resolve desks/journals from the running set. Never retain the first
+		// account's signed adapter in a long-lived legacy fallback.
+		stratStore = session.Strategies
+		slog.Info("多市场交易通道", "mode", session.Mode, "account", session.ID)
+	} else {
+		st = db.Account("legacy")
+		stratStore, err = strategyx.NewSQLiteStore(db.SQL(), "configs/strategies", "legacy")
+		if err != nil {
+			return err
+		}
+		legacy = execution.NewManager(cfgMgr.Get, eng, broker, st, nt, func(kind string, data any) { runners.emit("legacy", kind, data) })
+		mgr = legacy
+	}
+	if empty, err := stratStore.EmptyHistory(); err != nil {
+		return err
+	} else if empty {
+		starter := strategyx.DefaultStrategy(cfg)
+		starter.Enabled = false
+		if err = stratStore.Create(starter); err != nil {
+			return err
+		}
+	}
+	// Public history is shared by all accounts. Import the old per-mode
+	// archives before the first backup and before any live subscription.
+	radarLog, err := store.NewSQLiteRadarLog(db.SQL(), "data")
+	if err != nil {
+		return fmt.Errorf("雷达历史初始化失败，%w", err)
+	}
+	defer radarLog.Close()
+	poolHistory, err := universehistory.NewSQLite(db.SQL(), "data")
+	if err != nil {
+		return fmt.Errorf("监控池历史初始化失败，%w", err)
+	}
+	defer poolHistory.Close()
 	srv := api.NewServer(cfgMgr, eng, mgr, st, hub, broker)
-	srv.Echo().Use(api.ControlAccess(os.Getenv("BT_CONTROL_TOKEN"), cfg.Binance.LiveTrading || *pairLive))
+	srv.Echo().Use(api.ControlAccess(os.Getenv("BT_CONTROL_TOKEN"), cfg.Binance.LiveTrading || cfg.Execution.Mode == trading.Demo || *pairLive))
 	cfgMgr.SetRuntime("binance")
 
-	// 只在策略目录读取成功且没有定义时播种。损坏的文件留待人工检查。
-	stratStore, err := strategyx.NewFileStore("configs/strategies")
-	if err != nil {
-		return err
-	}
-	if existing, err := stratStore.List(); err != nil {
-		slog.Warn("strategy files need attention", "err", err)
-	} else if len(existing) == 0 {
-		if err := stratStore.Create(strategyx.DefaultStrategy(cfg)); err != nil {
-			slog.Warn("seed builtin strategy failed", "err", err)
-		} else {
-			slog.Info("builtin strategy seeded", "id", strategyx.DefaultStrategyID)
+	if multi {
+		if err = srv.SetAccounts(accounts); err != nil {
+			return err
+		}
+	} else {
+		srv.SetStrategyStore(stratStore)
+		if err = srv.SetLegacyBacktests(db.SQL()); err != nil {
+			return err
 		}
 	}
-	srv.SetStrategyStore(stratStore)
-	runnerRef = newLiveRunner(eng, mgr, st, hub, nt, cfgMgr, stratStore)
-	srv.SetActiveTargetsFunc(runnerRef.ActiveTargets)
+	if *migrateOnly {
+		srv.StopCommands()
+		path, err := db.Backup()
+		if err != nil {
+			return err
+		}
+		slog.Info("数据迁移与校验备份完成，未启动交易服务", "backup", path)
+		return nil
+	}
+	srv.SetActiveTargetsFunc(runners.currentTargets)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var wallet watcher
-	wallet.replace(ctx, mgr, cfgMgr.Get(), broker)
+	if !multi {
+		wallet.replace(ctx, legacy, cfgMgr.Get(), broker)
+	}
 	defer wallet.stop()
-	stopPairs, err := startPairs(ctx, *pairFile, *pairLive, cfgMgr.Get(), mgr, srv)
+	stopPairs, err := startPairs(ctx, *pairFile, *pairLive, cfgMgr.Get(), legacy, srv)
 	if err != nil {
 		return err
 	}
 	defer stopPairs()
+	if !multi {
+		if err = portfolios.RecordLegacyStartup(db); err != nil {
+			return err
+		}
+	}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
@@ -154,9 +227,20 @@ func run() error {
 	}()
 
 	feeds := newFeedRunner(cfgMgr, eng, mgr, srv)
+	if multi {
+		feeds.running = accounts.Running
+	}
+	feeds.recordRadar = radarLog.Record
+	srv.SetRadarLog(radarLog)
+	feeds.history = poolHistory
+	srv.SetPoolHistory(poolHistory)
+
 	rebuildBroker := func() {
+		if multi {
+			return
+		}
 		nb := buildBroker()
-		wallet.replace(ctx, mgr, cfgMgr.Get(), nb)
+		wallet.replace(ctx, legacy, cfgMgr.Get(), nb)
 		srv.SetBroker(nb)
 	}
 	srv.OnUniverseSwitch = func(u string) error {
@@ -171,6 +255,22 @@ func run() error {
 	srv.OnExecutionSwitch = rebuildBroker
 
 	var writers sync.WaitGroup
+	writers.Add(1)
+	go func() {
+		defer writers.Done()
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			if err := db.BackupDaily(); err != nil {
+				slog.Error("SQLite 每日备份失败", "err", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 	var redisPub *store.RedisPublisher
 	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
 		redisPub = store.NewRedisPublisher(addr)
@@ -189,7 +289,13 @@ func run() error {
 					return
 				case <-t.C:
 					cur := cfgMgr.Get()
-					payload, err := json.Marshal(eng.Snapshots(time.Now(), cur.Scanner.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), mgr.HasPositionMap()))
+					// Redis has no terminal selector or account revision. Do not
+					// send account positions or private signal marks to this feed.
+					var held map[string]bool
+					if !multi {
+						held = mgr.HasPositionMap()
+					}
+					payload, err := json.Marshal(eng.Snapshots(time.Now(), cur.Scanner.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), held))
 					if err == nil {
 						redisPub.Publish(ctx, payload)
 					}
@@ -200,48 +306,69 @@ func run() error {
 
 	// 策略运行器：装载已启用策略在已收盘 bar 上评估（回测/实盘共用 strategyx 状态机），
 	// 取代旧内联规则循环；内置默认策略行为与改造前等价。
-	writers.Add(4)
+	writers.Add(1)
 	go func() { defer writers.Done(); feeds.run(ctx) }()
-	go func() { defer writers.Done(); runnerRef.run(ctx) }()
+	if multi {
+		accounts.Start(func(session *portfolios.Session) func() {
+			r := newLiveRunner(eng, session.Desk, session.Journal, hub, nt, cfgMgr, session.Strategies)
+			r.marketSource = feeds.strategySource
+			return runners.start(ctx, session, r)
+		})
+	} else {
+		r := newLiveRunner(eng, mgr, st, hub, nt, cfgMgr, stratStore)
+		r.marketSource = feeds.strategySource
+		runners.byID.Store("legacy", r)
+		writers.Add(3)
+		go func() { defer writers.Done(); r.run(ctx) }()
+		go func() {
+			defer writers.Done()
+			t := time.NewTicker(300 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					legacy.MonitorTick(ctx)
+				}
+			}
+		}()
 
+		// 启动和定时对账，未知状态一律保留
+		go func() {
+			defer writers.Done()
+			startup, done := context.WithTimeout(ctx, 10*time.Second)
+			legacy.Reconcile(startup)
+			done()
+			t := time.NewTicker(30 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+					legacy.Reconcile(rctx)
+					rcancel()
+				}
+			}
+		}()
+
+	}
+	writers.Add(1)
 	go func() {
 		defer writers.Done()
-		t := time.NewTicker(300 * time.Millisecond)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				mgr.MonitorTick(ctx)
-			}
-		}
+		monitoring.RunAll(ctx, srv.MonitoringAccounts)
 	}()
-
-	// 启动和定时对账，未知状态一律保留
-	go func() {
-		defer writers.Done()
-		startup, done := context.WithTimeout(ctx, 10*time.Second)
-		mgr.Reconcile(startup)
-		done()
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
-				mgr.Reconcile(rctx)
-				rcancel()
-			}
-		}
-	}()
-
-	go srv.StartSnapshotLoop(ctx)
+	writers.Add(1)
+	go func() { defer writers.Done(); srv.StartSnapshotLoop(ctx) }()
 
 	go func() {
-		slog.Info("api server listening (echo)", "addr", cfg.Server.Addr, "feed", "binance(real)", "execMode", broker.Mode())
+		mode := broker.Mode()
+		if multi {
+			mode = accounts.Active().Mode
+		}
+		slog.Info("api server listening (echo)", "addr", cfg.Server.Addr, "feed", "binance(real)", "execMode", mode)
 		if err := srv.Echo().Start(cfg.Server.Addr); err != nil && err != http.ErrServerClosed {
 			slog.Error("echo server failed", "err", err)
 			cancel()
@@ -253,6 +380,10 @@ func run() error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = srv.Echo().Shutdown(shutdownCtx)
+	srv.StopCommands()
+	if multi {
+		accounts.Close()
+	}
 	writers.Wait()
 	slog.Info("server stopped")
 	return nil

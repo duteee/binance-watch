@@ -4,7 +4,19 @@ info:
   version: 2.0.0
   description: |
     终端 API，HTTP 与 WebSocket 都校验浏览器来源。
-    除健康检查外，非回环请求必须携带控制令牌。本地启用实盘或设置令牌后，非 GET 请求同样需要令牌。
+    除健康检查外，非回环请求都需在 Authorization 请求头携带 Bearer 控制令牌。
+    本机设置 BT_CONTROL_TOKEN、启用实盘、以官方模拟启动或启用存量实盘退出时，
+    所有非 GET 请求和读取 /api/backtests/jobs 下的记录及结果也需要令牌。
+    仅本机未开启这些选项时允许无令牌控制。缺少授权或来源不符返回 403。
+
+    多账户模式下，先从 GET /api/status 取得当前前台账户的 accountId、accountName 和 accountRevision。
+    前台账户始终运行。其他账户可显式开启后台运行，与前台账户共享行情并分别管理策略、风控和委托。
+    持仓、委托、风控及交易接口仅操作前台账户。后台账户可从账户目录中查看并按 ID 暂停新开仓。
+    除策略校验外，所有写请求须在 X-Account-Revision 发送用户确认操作时的账户版本。
+    账户切换或服务重启都会更换版本，即使账户 ID 与上次相同。版本缺失或不匹配返回 409。
+    响应头或 WebSocket 状态的版本改变后应丢弃旧缓存和待确认操作，重新读取并确认，禁止自动重发。
+    未启用多账户的旧通道省略账户字段，写请求仍带非空账户版本时返回 409，避免重启前的指令落入旧通道。
+    多账户服务在获取账户操作锁前读取请求体。账户管理和交易中心上限为 8 KiB，其余由该锁保护的操作上限为 8 MiB。
     手动开仓须携带确认时的市场。单仓平仓须原样传回持仓的 entryTs。
 servers:
   - url: /
@@ -12,32 +24,439 @@ security:
   - bearer: []
   - {}
 paths:
+  /api/accounts:
+    get:
+      summary: 读取当前账户、运行权限和全部账户元数据
+      description: |
+        返回默认账户、新建账户及已归档记录。不会返回 API 密钥、密文或控制令牌。
+        默认本地模拟使用服务端初始金额。默认官方模拟及实盘账户从对应环境变量读取密钥。
+      responses:
+        '200':
+          description: activeId 标识前台账户。按各行 running 判断实际运行情况，background 表示切走后是否继续运行。
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountDirectory' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '500':
+          description: 账户目录读取失败
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/APIError' }
+    post:
+      summary: 添加独立账本的账户，保持当前账户不变
+      description: |
+        新账户的策略扫描默认关闭。本地模拟须提供正数本金，不提交 API 凭据。
+        官方模拟和实盘需设置 BT_CONTROL_TOKEN，提交互不相同且未被占用的 API Key 和 Secret。
+        凭据仅允许经 HTTPS 或本机回环连接提交，后端加密保存。实盘还须 liveAllowed 为真并确认 live-create。
+        所有账户管理命令须提交单个 JSON 对象，最多 8192 字节。受理后断开连接不会撤销命令。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccountCreate' }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/accounts/{id}/rename:
+    post:
+      summary: 重命名未归档的账户，包括默认账户
+      description: 修改显示名称不会更换账户 ID 或运行版本。
+      parameters:
+        - { $ref: '#/components/parameters/AccountID' }
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/AccountName' }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/accounts/{id}/test:
+    post:
+      summary: 只读测试目标账户，不切换账户或提交订单
+      description: |
+        本地模拟检查数据库连接。官方模拟和实盘签名读取现货 UID 和当前市场账户信息，检查已有绑定。测试不占用 UID。
+        要求控制令牌，实盘还须 liveAllowed 为真。成功仅说明读取通过，不能证明具备下单权限。
+      parameters:
+        - { $ref: '#/components/parameters/AccountID' }
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody: { $ref: '#/components/requestBodies/EmptyAccountCommand' }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/accounts/{id}/activate:
+    post:
+      summary: 切换前台操作账户，其他后台账户保持运行
+      description: |
+        影响连接此服务的全部客户端。路径 id 为目标账户，请求头和请求体的版本均取自当前账户。
+        confirm 按目标环境填写。官方模拟和实盘要求控制令牌，实盘还须 liveAllowed 为真。
+        从已开启后台的实盘账户切换到其他账户时，必须明确提交 keepLive=true。其余情况省略或填 false。
+        原账户开启后台后切走仍会运行，允许保留持仓和未决委托。未开启后台时切走会停止原账户，
+        此时持仓、未决委托、待核对资产或存储故障等会阻止切换。目标账户原有后台设置保持不变。
+        切换成功后响应头为目标版本，并广播 status 及当前账户的 activeTargets。
+        再次激活当前账户时版本不变。普通重启恢复上次选择，显式切换启动环境可能选用对应默认账户。
+      parameters:
+        - { $ref: '#/components/parameters/AccountID' }
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, confirm]
+              properties:
+                revision: { $ref: '#/components/schemas/AccountRevision' }
+                confirm: { type: string, enum: [activate-paper, activate-demo, activate-live] }
+                keepLive: { type: boolean, default: false, description: 确认切走后原实盘账户仍会在后台运行。与当前状态不符时返回 409 }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/accounts/{id}/background:
+    post:
+      summary: 启用或关闭指定账户的后台运行
+      description: |
+        路径 id 为目标账户。请求头和请求体均提供当前前台账户版本，confirm 同时匹配目标环境与 enabled。
+        启用后，即使切走或关闭页面也会继续管理该账户的持仓、未决委托和已启用策略。
+        非前台账户立即运行。服务启动时按保存的选择恢复，需保持有效的授权、密钥和账本。
+        官方模拟和实盘启用时要求控制令牌，实盘还须 liveAllowed 为真。实盘可能使用真实资金交易。
+        关闭前台账户的后台标记不会立即停止它，切走前须结清。关闭其他账户的后台运行须先结清，
+        服务端会检查持仓、未决委托和待核查资产。此命令不切换前台账户，也不改变其版本。
+      parameters:
+        - { $ref: '#/components/parameters/AccountID' }
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled, revision, confirm]
+              properties:
+                enabled: { type: boolean }
+                revision: { $ref: '#/components/schemas/AccountRevision' }
+                confirm: { type: string }
+              oneOf:
+                - properties:
+                    enabled: { type: boolean, enum: [true] }
+                    confirm: { type: string, enum: [background-on-paper, background-on-demo, background-on-live] }
+                - properties:
+                    enabled: { type: boolean, enum: [false] }
+                    confirm: { type: string, enum: [background-off-paper, background-off-demo, background-off-live] }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/accounts/{id}/pause:
+    post:
+      summary: 暂停指定运行中账户的新开仓
+      description: |
+        可指定前台或后台账户。请求头和请求体的版本都取自当前前台账户，confirm 按目标环境填写。
+        仅暂停目标账户的新开仓，继续管理已有持仓与未决委托，不平仓，不切换前台，不改变前台账户版本。
+        后台尝试撤销策略开仓余单，保留人工委托和退出委托。暂停成功不代表交易所已完成撤单。
+        恢复前须先将目标切为前台，再通过风控流程核对并恢复。
+      parameters:
+        - { $ref: '#/components/parameters/AccountID' }
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, confirm]
+              properties:
+                revision: { $ref: '#/components/schemas/AccountRevision' }
+                confirm: { type: string, enum: [pause-paper, pause-demo, pause-live] }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/accounts/{id}/archive:
+    post:
+      summary: 归档非默认且未选中的账户
+      description: 有未结清记录或已开启后台运行时禁止归档。归档不可撤销，保留历史账本、账户名称和密钥占用，禁止重新激活。
+      parameters:
+        - { $ref: '#/components/parameters/AccountID' }
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirm]
+              properties:
+                confirm: { type: string, enum: [archive] }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/accounts/backup:
+    post:
+      summary: 在服务端生成并校验整库 SQLite 备份
+      description: 备份覆盖全部账户，保存在服务端 data/backups，不返回文件。凭据解密所需的主密钥须另行保管。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody: { $ref: '#/components/requestBodies/EmptyAccountCommand' }
+      responses:
+        '200': { $ref: '#/components/responses/AccountCommand' }
+        '400': { $ref: '#/components/responses/InvalidAccountRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/Disconnected' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '503': { $ref: '#/components/responses/Stopping' }
+  /api/trading:
+    get:
+      summary: 多市场执行环境、授权、风险、委托、闪兑与交割记录
+      responses:
+        '200':
+          description: 通道未启用时返回 mode=off 与空 markets。启用后 portfolio 表示组合保证金风险快照，expiries 记录持仓到期毫秒时间，settlements 返回最近结算，p2pAgent 和 p2pMerchant 标记已授权的 P2P 功能
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/trading/p2p:
+    post:
+      summary: P2P 本地模拟、实盘历史、授权广告及订单查询
+      description: PLACE、PAY、RELEASE、CANCEL 仅限本地模拟。实盘广告写入需要独立商家权限、唯一 requestId 和 live- 加操作名的 confirm。实盘交易转到币安完成。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/P2PRequest' }
+      responses:
+        '200':
+          description: 返回 orders、ads、more、模拟钱包 wallet 与 locked、支付方式 methods 或操作回执 message
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 缺少权限、业务拒绝或需核查原广告。未提供有效账户版本也会返回此错误 }
+  /api/trading/book:
+    get:
+      summary: 当前交易环境的买卖一价和合约规则
+      parameters:
+        - { name: universe, in: query, required: true, schema: { $ref: '#/components/schemas/Universe' } }
+        - { name: symbol, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 盘口、精度、合约单位及到期时间
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 标的无效或交易所数据不可用 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 当前交易通道未启用 }
+  /api/trading/orders:
+    post:
+      summary: 提交委托，requestId 为每次人工确认生成的唯一编号
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Ticket' }
+      responses:
+        '200':
+          description: 请求已处理，请核实返回状态及实际成交数量
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 请求被拒绝或状态未知，未知时须查询原编号。未提供有效账户版本也会返回此错误 }
+  /api/trading/query:
+    post:
+      summary: 按客户端编号查询并核对原单
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderRef' }
+      responses:
+        '200':
+          description: 请求已处理，请核实返回状态及实际成交数量
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 请求被拒绝或状态未知，未知时须查询原编号。未提供有效账户版本也会返回此错误 }
+  /api/trading/reconcile:
+    post:
+      summary: 人工确认未送达的委托，复查原编号、订单和成交历史后保留手动暂停
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode, clientOrderId, confirm]
+              additionalProperties: false
+              properties:
+                mode: { type: string, enum: [demo, live] }
+                clientOrderId: { type: string }
+                confirm: { type: string, description: 当前模式加 -MISSING- 再加完整原委托编号 }
+      responses:
+        '200':
+          description: 已将本地未送达委托标为 EXPIRED，未向交易所发出写请求
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 仍无法排除委托已受理或成交。未提供有效账户版本也会返回此错误 }
+  /api/trading/cancel:
+    post:
+      summary: 撤销本环境未决委托
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderRef' }
+      responses:
+        '200':
+          description: 请求已处理，请核实返回状态及实际成交数量
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 请求被拒绝或状态未知，未知时须查询原编号。未提供有效账户版本也会返回此错误 }
+  /api/trading/convert/quote:
+    post:
+      summary: 闪兑询价，不执行兑换
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuoteRequest' }
+      responses:
+        '200':
+          description: 请求已处理，请核实返回状态及实际成交数量
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 请求被拒绝或状态未知，未知时须查询原编号。未提供有效账户版本也会返回此错误 }
+  /api/trading/convert/accept:
+    post:
+      summary: 按本环境有效报价执行闪兑
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuoteRef' }
+      responses:
+        '200':
+          description: 请求已处理，请核实返回状态及实际成交数量
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 请求被拒绝或状态未知，未知时须查询原编号。未提供有效账户版本也会返回此错误 }
+  /api/trading/leverage:
+    post:
+      summary: 空仓后调整合约杠杆倍数，需服务端独立授权
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LeverageRequest' }
+      responses:
+        '200':
+          description: 请求已处理，请核实返回状态及实际成交数量
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '400': { description: 参数格式有误 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 请求被拒绝或状态未知，未知时须查询原编号。未提供有效账户版本也会返回此错误 }
   /api/health:
     get:
       summary: 健康检查
       security: []
       responses:
         '200': { description: 成功 }
+        '403': { description: 浏览器请求来源不匹配 }
   /api/status:
     get:
       summary: 当前市场、执行通道、连接和余额来源
       responses:
-        '200': { description: 成功 }
+        '200': { $ref: '#/components/responses/Status' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/snapshot:
     get:
       summary: 终端全量快照，与 WebSocket 的 snapshot.data 共用格式
       responses:
         '200':
           description: 终端快照
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/TerminalFrame' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { description: 当前状态、市场或版本与请求冲突 }
   /api/symbols:
     get:
       summary: 监控池行情，exitOnly 为真表示只跟踪退出
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/symbols/{symbol}/candles:
     get:
       summary: 本地一分钟 K 线
@@ -45,7 +464,11 @@ paths:
         - { name: symbol, in: path, required: true, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 60, maximum: 300 } }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/symbols/{symbol}/klines:
     get:
       summary: 以当前行情源查询历史 K 线，endTime 单位为毫秒
@@ -57,6 +480,7 @@ paths:
         - { name: endTime, in: query, schema: { type: integer, format: int64 } }
       responses:
         '200': { description: 成功 }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { description: 当前状态、市场或版本与请求冲突 }
         '503': { description: 依赖尚未就绪 }
         '502': { description: 上游行情查询失败 }
@@ -64,66 +488,122 @@ paths:
     get:
       summary: 读取生效配置，隐藏通知与代理地址
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 多账户模式返回前台账户的风控及委托参数和全局行情设置，execution.mode 为当前账户的执行环境
+          headers:
+            ETag: { description: 当前账户完整配置表单的版本，保存时以 If-Match 原样回传, schema: { type: string } }
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Config' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     put:
       summary: 提交完整的风险、筛选、扫描和执行设置
+      description: |
+        多账户模式下，risk、execution.orderType、execution.maxSlippageBps 仅影响当前前台账户。
+        market 和 scanner 全局共享，修改行情池及雷达阈值同时影响所有后台账户。
+        原样传回当前账户的 execution.mode，此接口不用于切换账户或修改启动模式。
+        从 GET 响应获取 ETag，编辑期间保留初始值，保存时通过 If-Match 提交。冲突后需重新读取并人工核对。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+        - { name: If-Match, in: header, required: false, schema: { type: string } }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Config' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 更新后的公开配置
+          headers:
+            ETag: { description: 保存后配置版本, schema: { type: string } }
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Config' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
+        '412': { description: 完整表单版本过期，未修改配置 }
   /api/universe:
     post:
-      summary: 切换行情市场和执行通道，持仓或待查委托会阻止切换
+      summary: 切换行情市场，不改变当前交易账户
+      description: 所有运行中账户共用行情市场。多市场通道继续管理原市场的持仓与未决委托。旧通道有持仓或待查委托时无法切换市场。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/MarketChange' }
       responses:
-        '200': { description: 成功 }
+        '200': { $ref: '#/components/responses/Status' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
   /api/killswitch:
     post:
-      summary: 暂停新仓或在复核后恢复
+      summary: 暂停前台账户的新仓或在复核后恢复
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Halt' }
       responses:
-        '200': { description: 成功 }
+        '200': { $ref: '#/components/responses/Status' }
         '400': { description: 参数或业务校验失败 }
-        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 当前状态、市场或版本冲突，或人工暂停在内存中生效但未能持久化。请核对账本后再恢复 }
   /api/risk:
     get:
       summary: 读取账本、锁、待查委托与账户状态
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 只读快照，风控锁及权益基准由后台推进
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  canResume: { type: boolean, description: 是否允许人工恢复 }
+                  budgetWarning: { type: string, description: 资金上限配置提示 }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/risk/review:
     post:
       summary: 账户复核，confirm 必须等于 account- 加 action
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/AccountControl' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { description: 当前状态、市场或版本与请求冲突 }
   /api/positions:
     get:
       summary: 当前持仓，保留 entryTs 原始精度以便确认平仓
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/positions/{symbol}/close:
     post:
       summary: 退出指定持仓，返回 order 和 realizedPnlUsdt
       parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
         - { name: symbol, in: path, required: true, schema: { type: string } }
       requestBody:
         required: true
@@ -131,53 +611,121 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/ClosePosition' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
   /api/positions/close-all:
     post:
-      summary: 锁定新仓并尝试紧急全平，返回 closed 和 risk
+      summary: 锁定前台账户新仓并尝试紧急全平，返回 closed 和 risk
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+      requestBody:
+        description: 多市场通道必须传入确认时的交易环境
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode: { $ref: '#/components/schemas/TradingMode' }
       responses:
-        '200': { description: 成功 }
-        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 当前状态、市场或版本冲突。若响应含 closed 和 risk，表示已尝试退出但存在存储故障，必须核对成交和剩余持仓，禁止自动重试 }
   /api/orders/manual:
     post:
       summary: 按确认市场与金额提交手动订单
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/ManualOrder' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AccountConflict' }
   /api/orders:
     get:
       summary: 最近订单，最新在前
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 100, maximum: 1000 } }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/radar:
+    get:
+      summary: 当前市场的后端异动历史，最新在前，同一条件持续命中只记录一次
+      parameters:
+        - { name: universe, in: query, schema: { $ref: '#/components/schemas/Universe' } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 200, maximum: 1000 } }
+      responses:
+        '200':
+          description: 包含页面离线时段的异动记录
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [universe, events, storageError]
+                properties:
+                  universe: { $ref: '#/components/schemas/Universe' }
+                  storageError: { type: boolean, description: 最近一次读写异动历史失败 }
+                  events:
+                    type: array
+                    items: { $ref: '#/components/schemas/RadarEvent' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 当前市场已切换 }
+        '503': { description: 异动历史未启用 }
   /api/signals:
     get:
       summary: 最近信号，最新在前
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 100, maximum: 1000 } }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/trades:
     get:
       summary: 平仓与分批成交流水
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 200, maximum: 1000 } }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/audit:
     get:
       summary: 决策与操作审计
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 300, maximum: 1000 } }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/logs:
     get:
       summary: 内存系统日志
@@ -188,63 +736,140 @@ paths:
         - { name: q, in: query, schema: { type: string } }
       responses:
         '200': { description: 成功 }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/strategies:
     get:
-      summary: 策略定义列表
+      summary: 共享策略定义及当前账户的扫描开关
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 策略定义在账户间共享，新账户的策略默认停用
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Strategy' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { description: 读取策略列表失败 }
         '503': { description: 依赖尚未就绪 }
     post:
-      summary: 创建策略，已存在的 ID 不可覆盖
+      summary: 创建共享策略，已存在的 ID 不可覆盖
+      description: SQLite 中删除后重新创建相同 ID 时版本继续递增，其他账户不会继承旧版本的开关。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Strategy' }
       responses:
-        '201': { description: 已创建 }
+        '201':
+          description: 已创建
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Strategy' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { description: 当前状态、市场或版本与请求冲突 }
         '503': { description: 依赖尚未就绪 }
   /api/strategies/active:
     get:
       summary: 已激活、观察中和持仓中的目标
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/strategies/{id}:
     get:
-      summary: 读取指定策略
+      summary: 读取指定策略及当前账户的扫描开关
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 指定策略
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Strategy' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { description: 记录不存在 }
         '503': { description: 依赖尚未就绪 }
     put:
       summary: 按路径 ID 保存策略，存储层维护版本
+      description: |
+        SQLite 要求提交读取时的 version 和当前账户的 enabled，迁移记录的版本可以是 0。
+        客户端应通过 expectedEnabled 回传打开草稿时的开关，同时原样传回 switchRevision。开关或序号已变更时返回 409。
+        重新启用须匹配当前启停序号。修改内容同时由停用转为启用时必须显式回传 expectedEnabled=false。
+        仅修改 enabled 时只改变当前账户的扫描开关。切换开关或提交相同定义不会提升版本。
+        停用、换版或删除后，后台尝试撤销已失效策略的开仓余单，继续核对在途成交及已有持仓。
+        其他账户正在启用时禁止修改共享定义，请先克隆另存或让其他账户停用。
+        修改定义会生成新版本。遇到冲突请保留草稿并刷新列表，禁止自动覆盖。
       parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/Strategy' }
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/Strategy' }
+                - type: object
+                  required: [version, enabled]
+                  properties:
+                    expectedEnabled: { type: boolean, description: 开始编辑时当前账户的策略启用状态 }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 保存后的策略及版本
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Strategy' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: 策略不存在或已删除 }
+        '409': { $ref: '#/components/responses/StrategyConflict' }
         '503': { description: 依赖尚未就绪 }
     delete:
-      summary: 删除定义，已持仓保留开仓时冻结的退出规则
+      summary: 删除所有账户共享的定义，已持仓保留开仓时冻结的退出规则
+      description: SQLite 要求传入已确认的策略版本。其他账户已启用该策略时拒绝删除。
       parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
         - { name: id, in: path, required: true, schema: { type: string } }
+        - name: version
+          in: query
+          required: true
+          description: 已确认删除的策略定义版本，须恰好提供一次。旧文件存储可省略。
+          schema: { type: integer, minimum: 0 }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean, enum: [true] }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: 策略不存在或已删除 }
+        '409': { $ref: '#/components/responses/StrategyConflict' }
         '503': { description: 依赖尚未就绪 }
   /api/strategies/{id}/clone:
     post:
       summary: 复制策略，新副本默认禁用
       parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
         required: false
@@ -252,80 +877,530 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/Clone' }
       responses:
-        '201': { description: 已创建 }
+        '201':
+          description: 已创建
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Strategy' }
+        '400': { description: 策略校验或存储失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { description: 记录不存在 }
         '409': { description: 当前状态、市场或版本与请求冲突 }
         '503': { description: 依赖尚未就绪 }
   /api/strategies/validate:
     post:
       summary: 校验定义与启用条件，HTTP 200 的 ok 字段表示校验结果
+      description: 不保存定义或变更账户开关，仍需遵循控制令牌规则，无需账户版本头。
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Strategy' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 校验结果，窗口提示不阻止保存
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+                  error: { type: string }
+                  warnings: { type: array, items: { type: string } }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/indicators:
     get:
-      summary: 指标定义及可用输出
+      summary: 指标与参数目录，exprNames 与 outputs 按下标对应
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 注册指标列表
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    label: { type: string }
+                    params: { type: array, items: { type: object } }
+                    outputs: { type: array, items: { type: string } }
+                    exprNames: { type: array, items: { type: string } }
+                    liveOnly: { type: boolean }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/backtests/membership:
+    get:
+      summary: 查询当前市场的本地监控池记录范围
+      description: 监控池成分按行情市场记录并在账户间共享，账户切换不重置历史。
+      parameters:
+        - in: query
+          name: universe
+          schema: { $ref: '#/components/schemas/Universe' }
+      responses:
+        '200':
+          description: 首尾为含两端的 Unix 秒，区间内可能有缺口。无记录时两个时间均为零。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [universe, enabled, available, firstAt, lastAt]
+                properties:
+                  universe: { $ref: '#/components/schemas/Universe' }
+                  enabled: { type: boolean }
+                  available: { type: boolean }
+                  firstAt: { type: integer, format: int64 }
+                  lastAt: { type: integer, format: int64 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 当前市场与请求冲突 }
+        '500': { description: 读取监控池记录失败 }
   /api/backtests:
     post:
-      summary: 使用历史 K 线回测，startTime 和 endTime 单位为秒
+      summary: 使用已收盘 K 线进行单标的或共享资金组合回测
+      description: |
+        传 portfolio 时对同一策略使用一个组合账户，忽略 symbol，不支持 includeCandles。
+        组合默认固定名单。membership 可为单标的和组合指定主周期收盘时的历史成分。
+        省略两者兼容旧单标的行为，使用当前池进行历史排名时提示偏差。
+        组合或成分回放最多 15000 根主图、128 组交易对与周期、512 页行情，含预热。
+        不带 X-Backtest-Id 的请求随客户端连接结束，不写入任务记录。
+        带 X-Backtest-Id 的任务受理后独立于客户端执行，最长 30 分钟。原请求仍同步返回结果。
+        两种请求都校验账户版本。受理后的任务绑定提交账户，期间切换账户不改变归属。
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+        - name: X-Backtest-Id
+          in: header
+          required: false
+          description: 每次提交生成新编号，同一账户记录中已有该编号时返回 409，可查已有任务。
+          schema: { $ref: '#/components/schemas/BacktestID' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Backtest' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 已收盘 K 线的历史回测结果，内联试跑不保存策略
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SingleBacktestResult'
+                  - $ref: '#/components/schemas/PortfolioResult'
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { description: 记录不存在 }
-        '409': { description: 当前状态、市场或版本与请求冲突 }
+        '409':
+          description: 账户版本缺失或已更改、任务编号重复，或当前市场与请求冲突
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/APIError'
+                  - $ref: '#/components/schemas/HTTPError'
         '502': { description: 上游行情查询失败 }
-        '503': { description: 依赖尚未就绪 }
+        '503': { description: 依赖尚未就绪、任务记录无法保存，或服务正在关闭 }
+        '408': { description: 任务已取消或超时 }
+        '429': { description: 当前账户已有两项后台回测运行中 }
+  /api/backtests/jobs:
+    get:
+      summary: 读取当前账户的后台回测记录
+      description: |
+        读取记录和结果需要与提交回测相同的控制权限。每个账户最多同时运行两项后台回测。
+        多账户模式按账户在 SQLite 中保存任务元数据和结果，不保存提交的草稿。
+        重启后可读取已保存结果，异常中断且仍标为 running 的任务恢复为 failed，不自动重跑。
+        结果落库失败时仅在本进程保留。未绑定数据库的旧通道使用内存记录，重启后清空。
+      responses:
+        '200':
+          description: 运行中的任务和最近至多八项已结束任务。每个账户按未压缩结果大小计，累计上限 64 MiB。
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/BacktestJob' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/backtests/jobs/{id}:
+    get:
+      summary: 取回当前账户已完成且仍在缓存内的回测结果
+      parameters:
+        - { $ref: '#/components/parameters/BacktestID' }
+      responses:
+        '200':
+          description: 与原回测返回相同
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SingleBacktestResult'
+                  - $ref: '#/components/schemas/PortfolioResult'
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: 当前账户下无可用结果，任务未完成、未缓存或已被清理 }
+        '503': { description: 已保存的回测结果读取失败 }
+  /api/backtests/jobs/{id}/cancel:
+    post:
+      summary: 取消当前账户正在运行的后台回测
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+        - { $ref: '#/components/parameters/BacktestID' }
+      responses:
+        '202':
+          description: 已请求取消，最终状态可从任务记录查询
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 当前账户版本错误、未受理或任务已结束 }
   /api/pairs/worker:
     get:
       summary: 存量配对退出服务与账户状态
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '503': { description: 依赖尚未就绪 }
   /api/pairs/command:
     post:
       summary: 向已加载的存量账本提交退出或核对指令
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/PairControl' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { description: 当前状态、市场或版本与请求冲突 }
         '410': { description: 指令已退役 }
   /api/pairs/drill:
     post:
       summary: 使用隔离数据执行退出故障演练
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Drill' }
       responses:
-        '200': { description: 成功 }
+        '200':
+          description: 成功
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
         '400': { description: 参数或业务校验失败 }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '422': { description: 未知演练场景 }
+        '409': { $ref: '#/components/responses/AccountConflict' }
   /ws:
     get:
       summary: WebSocket 升级，推送 snapshot、positions、status、activeTargets、signal、order、trade、audit 和 log 等事件
+      description: |
+        消息包含 type 和 data。status.data 与 GET /api/status 共用 Status 结构，
+        snapshot.data 与 GET /api/snapshot 共用 TerminalFrame 结构。
+        按这两类消息的内容核对账户 ID 和 accountRevision，变更后清除旧账户数据并重新读取快照。
+        order、trade、signal、audit 和 activeTargets 等增量事件可带外层 accountRevision。
+        有版本的增量仅在与当前已确认的账户版本一致时接收，丢弃旧版本或其他账户的事件。
+        增量通知不能建立或切换账户身份。未带版本的消息兼容旧通道。
       responses:
         '101': { description: Switching Protocols }
+        '403': { $ref: '#/components/responses/Forbidden' }
 components:
   securitySchemes:
-    bearer: { type: http, scheme: bearer }
+    bearer:
+      type: http
+      scheme: bearer
+      description: 服务端 BT_CONTROL_TOKEN，仅通过 Authorization 请求头发送，与交易所 API Key 分开管理。
+  parameters:
+    AccountID:
+      name: id
+      in: path
+      required: true
+      description: 从账户目录读取的目标账户 ID
+      schema: { $ref: '#/components/schemas/AccountID' }
+    AccountRevision:
+      name: X-Account-Revision
+      in: header
+      required: true
+      description: 多账户模式必填，取确认操作时的 accountRevision 或账户目录 revision。未启用多账户的旧通道可省略。
+      schema: { $ref: '#/components/schemas/AccountRevision' }
+    BacktestID:
+      name: id
+      in: path
+      required: true
+      description: 当前账户受理任务时的 X-Backtest-Id
+      schema: { $ref: '#/components/schemas/BacktestID' }
+  headers:
+    AccountRevision:
+      description: 多账户模式下处理本次请求的账户版本，激活成功时返回切换后的版本。
+      schema: { $ref: '#/components/schemas/AccountRevision' }
+    NoStore:
+      schema: { type: string, enum: [no-store] }
+  requestBodies:
+    EmptyAccountCommand:
+      required: true
+      description: 提交空 JSON 对象
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: false }
+          example: {}
+  responses:
+    AccountCommand:
+      description: 命令执行成功。测试、暂停和备份返回说明，其他操作的 message 可为空字符串。
+      headers:
+        X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+        Cache-Control: { $ref: '#/components/headers/NoStore' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, message]
+            properties:
+              ok: { type: boolean, enum: [true] }
+              message: { type: string }
+    InvalidAccountRequest:
+      description: JSON 无效、请求过大、存在未知字段、缺少后台开关或创建实盘、归档、暂停的确认无效
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    Forbidden:
+      description: 请求来源不匹配、控制令牌缺失或无效，或提交交易所凭据的操作和连接不符合要求
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    AccountConflict:
+      description: 账户管理未启用、版本缺失或过期、账户不可用、操作不符合当前账户状态或命令执行失败。请核对错误详情，勿自动重试。
+      headers:
+        X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    StrategyConflict:
+      description: 账户版本缺失或过期、策略版本过期，或其他账户正在使用该策略。请刷新列表并重新核对。
+      headers:
+        X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/APIError' }
+    Disconnected:
+      description: 客户端在指令受理前断开连接
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/HTTPError' }
+    Stopping:
+      description: 服务正在关闭，未受理指令
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/HTTPError' }
+    Status:
+      description: 当前交易账户与市场的状态
+      headers:
+        X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Status' }
   schemas:
+    APIError:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { type: boolean, enum: [false] }
+        error: { type: string }
+    HTTPError:
+      type: object
+      required: [message]
+      properties:
+        message: { type: string }
+    AccountID:
+      type: string
+      pattern: '^(default-(paper|demo|live)|acct-[a-f0-9]{32})$'
+      example: default-paper
+    AccountName:
+      type: string
+      minLength: 1
+      maxLength: 64
+      description: 去除首尾空白后按 Unicode 字符计数，禁止控制字符。名称唯一，ASCII 字母不区分大小写，归档名称仍保留。
+    AccountRevision:
+      type: string
+      pattern: '^[a-f0-9]{32}$'
+      description: 不透明的账户运行版本。服务重启和实际切换账户时重新生成，独立于 configVersion 和策略版本。
+    AccountDirectory:
+      type: object
+      required: [activeId, revision, accounts, liveAllowed, controlled, autoTrade]
+      properties:
+        activeId: { $ref: '#/components/schemas/AccountID' }
+        revision: { $ref: '#/components/schemas/AccountRevision' }
+        accounts:
+          type: array
+          items: { $ref: '#/components/schemas/AccountProfile' }
+        liveAllowed: { type: boolean, description: 服务端已启用 multiMarket 和 liveTrading 并设置控制令牌 }
+        controlled: { type: boolean, description: 服务端已设置控制令牌，不表示本次请求已经授权 }
+        autoTrade: { type: boolean, description: 服务端是否设置 BT_AUTO_TRADE=1，控制官方模拟及实盘的策略自动开仓授权。此开关不影响本地模拟。 }
+    AccountProfile:
+      type: object
+      required: [id, name, mode, capital, default, archived, background, available, running, halted, manuallyPaused, openPositions, pendingOrders, activeStrategies]
+      properties:
+        id: { $ref: '#/components/schemas/AccountID' }
+        name: { $ref: '#/components/schemas/AccountName' }
+        mode: { $ref: '#/components/schemas/TradingMode' }
+        capital: { type: number, minimum: 0, description: 账本初始资金（USDT），零表示使用服务端配置，与当前余额无关 }
+        default: { type: boolean, description: 由系统预置的账户，不能归档 }
+        archived: { type: boolean }
+        background: { type: boolean, description: 启用后台运行，切走后继续运行。此设置在服务重启后保留。 }
+        available: { type: boolean, description: 本地权限及凭据检查通过。交易所连通性需另行测试。 }
+        reason: { type: string, description: 账户不可用时的说明 }
+        running: { type: boolean, description: 账户当前正在运行。后台已开启但未运行时请检查 reason。 }
+        halted: { type: boolean, description: 当前禁止新开仓，含可能自行解除的临时风控限制 }
+        manuallyPaused: { type: boolean, description: 已设置人工暂停，需在该账户核对并手动恢复 }
+        emergencyHalted: { type: boolean, description: 紧急退出锁仍在，需在该账户核对并手动恢复 }
+        identityIssue: { type: string, description: 签名账户 UID 核验中或未通过的原因。此时禁止新增风险并继续原有退出与核账 }
+        openPositions: { type: integer, minimum: 0, description: 运行中账户的受管持仓数 }
+        pendingOrders: { type: integer, minimum: 0, description: 运行中账户的未决委托数 }
+        activeStrategies: { type: integer, minimum: 0, description: 该账户已启用的当前版本策略数，不代表已获自动下单授权 }
+    AccountCredential:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 1
+      maxLength: 512
+      pattern: '^[!-~]+$'
+      description: 不含空格的可打印 ASCII 字符。Key 与 Secret 须不同，均不能用作账户名称。
+    SignedCapital:
+      type: number
+      minimum: 0
+      default: 0
+      description: 账本初始金额（USDT），省略或为零时沿用服务端配置，不触发交易所转账。
+    AccountCreate:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [name, mode, capital]
+          properties:
+            name: { $ref: '#/components/schemas/AccountName' }
+            mode: { type: string, enum: [paper] }
+            capital: { type: number, minimum: 0, exclusiveMinimum: true, description: 本地模拟的初始资金（USDT） }
+        - type: object
+          additionalProperties: false
+          required: [name, mode, apiKey, apiSecret]
+          properties:
+            name: { $ref: '#/components/schemas/AccountName' }
+            mode: { type: string, enum: [demo] }
+            capital: { $ref: '#/components/schemas/SignedCapital' }
+            apiKey: { $ref: '#/components/schemas/AccountCredential' }
+            apiSecret: { $ref: '#/components/schemas/AccountCredential' }
+        - type: object
+          additionalProperties: false
+          required: [name, mode, apiKey, apiSecret, confirm]
+          properties:
+            name: { $ref: '#/components/schemas/AccountName' }
+            mode: { type: string, enum: [live] }
+            capital: { $ref: '#/components/schemas/SignedCapital' }
+            apiKey: { $ref: '#/components/schemas/AccountCredential' }
+            apiSecret: { $ref: '#/components/schemas/AccountCredential' }
+            confirm: { type: string, enum: [live-create] }
+    TradingMode: { type: string, enum: [paper, demo, live] }
+    P2PRequest:
+      type: object
+      additionalProperties: false
+      required: [mode, action]
+      properties:
+        mode: { type: string, enum: [paper, live] }
+        action: { type: string, enum: [HISTORY, SEARCH, PLACE, PAY, RELEASE, CANCEL, ORDERS, DETAIL, MY_ADS, METHODS, CREATE_AD, REPRICE, ONLINE, OFFLINE, CLOSE_AD, REVIEW] }
+        requestId: { type: string, pattern: '^[a-zA-Z0-9_-]{8,30}$' }
+        id: { type: string, description: 原广告、订单编号或待核实操作编号 }
+        confirm: { type: string }
+        asset: { type: string }
+        fiat: { type: string }
+        side: { type: string, enum: [BUY, SELL] }
+        method: { type: string }
+        methods: { type: array, items: { type: string }, description: 改价或上线时传入原广告显示的付款方式 }
+        methodIds: { type: array, items: { type: string }, minItems: 1, description: 改价或上线时按原顺序传回我的广告中的付款方式标识 }
+        newPrice: { type: number, description: REPRICE 的目标固定单价，price 仍传原价 }
+        amount: { type: number, description: 搜索时为法币金额，模拟下单或广告操作时为数字币数量 }
+        price: { type: number }
+        minimum: { type: number }
+        maximum: { type: number }
+        page: { type: integer, minimum: 1, maximum: 10000 }
+        startTimestamp: { type: integer, format: int64 }
+        endTimestamp: { type: integer, format: int64 }
+    Ticket:
+      type: object
+      additionalProperties: false
+      required: [mode, requestId, universe, symbol, action, side, type]
+      description: 开仓仅传 qty 或 usdt 之一，平仓传 qty、expectedQty 与 entryClientId。期权仅限价。OCO 对现货和杠杆使用交易所订单列表，合约使用本地双触发平仓。price 为止盈价。
+      properties:
+        mode: { $ref: '#/components/schemas/TradingMode' }
+        requestId: { type: string, pattern: '^[a-zA-Z0-9_-]{8,30}$' }
+        universe: { $ref: '#/components/schemas/Universe' }
+        symbol: { type: string }
+        side: { type: string, enum: [LONG, SHORT] }
+        action: { type: string, enum: [OPEN, CLOSE] }
+        type: { type: string, enum: [MARKET, LIMIT, STOP, STOP_LIMIT, TAKE_PROFIT, TAKE_PROFIT_LIMIT, TRAILING_STOP, OCO] }
+        timeInForce: { type: string, enum: [GTC, IOC, FOK] }
+        marginMode: { type: string, enum: [cross, isolated] }
+        portfolio: { type: boolean, description: 使用组合保证金时，合约与全仓杠杆委托须为 true }
+        borrow: { type: boolean, default: false }
+        entryClientId: { type: string }
+        expectedQty: { type: number, description: 确认时的持仓总量 }
+        qty: { type: number }
+        usdt: { type: number }
+        price: { type: number }
+        trigger: { type: number }
+        trailPct: { type: number, minimum: 0.1, maximum: 10 }
+    OrderRef:
+      type: object
+      required: [mode, clientOrderId]
+      properties:
+        mode: { $ref: '#/components/schemas/TradingMode' }
+        clientOrderId: { type: string }
+    QuoteRequest:
+      type: object
+      required: [mode, fromAsset, toAsset, fromAmount]
+      properties:
+        mode: { $ref: '#/components/schemas/TradingMode' }
+        fromAsset: { type: string }
+        toAsset: { type: string }
+        fromAmount: { type: number }
+    QuoteRef:
+      type: object
+      required: [mode, quoteId]
+      properties:
+        mode: { $ref: '#/components/schemas/TradingMode' }
+        quoteId: { type: string }
+    LeverageRequest:
+      type: object
+      required: [mode, universe, symbol, leverage]
+      properties:
+        mode: { $ref: '#/components/schemas/TradingMode' }
+        universe: { type: string, enum: [futures, coinm] }
+        symbol: { type: string }
+        leverage: { type: integer, minimum: 1, maximum: 125 }
+        portfolio: { type: boolean, description: 须与服务器保证金模式一致 }
     Universe:
       type: string
       enum: [spot, futures, coinm, options, margin]
@@ -339,6 +1414,7 @@ components:
       required: [halted]
       properties:
         halted: { type: boolean }
+        mode: { type: string, description: 多市场恢复交易时必填 }
     ManualOrder:
       type: object
       required: [universe, symbol, side, usdt]
@@ -353,17 +1429,97 @@ components:
       properties:
         entryTs: { type: string, format: date-time, description: 从持仓原样复制，勿截断小数秒 }
         entryClientId: { type: string, description: 持仓有开仓编号时一并传入 }
+        expectedQty: { type: number, description: 多市场平仓必须提供确认时的持仓总量 }
         reason: { type: string }
+    RadarReading:
+      type: object
+      required: [tags, ts, change1mPct, change5mPct, volumeRatio, spreadPct]
+      properties:
+        tags:
+          type: array
+          items: { type: string, enum: [1m急涨, 5m急跌, 量价齐升, 价差异动] }
+        ts: { type: string, format: date-time }
+        change1mPct: { type: number }
+        change5mPct: { type: number }
+        volumeRatio: { type: number }
+        spreadPct: { type: number }
+    RadarEvent:
+      allOf:
+        - { $ref: '#/components/schemas/RadarReading' }
+        - type: object
+          required: [universe, symbol, price, tickSize]
+          properties:
+            universe: { $ref: '#/components/schemas/Universe' }
+            symbol: { type: string }
+            price: { type: number }
+            tickSize: { type: number }
+    Status:
+      type: object
+      required:
+        - health
+        - maxOpenPositions
+        - balanceSource
+        - running
+        - halted
+        - feedMode
+        - feedStatus
+        - lastTickAgeMs
+        - weightPerMin
+        - weightLimitPerMin
+        - balanceUsdt
+        - equityUsdt
+        - dailyPnlUsdt
+        - dailyLossLimitUsdt
+        - openPositions
+        - activeStrategies
+        - monitoredSymbols
+        - universe
+        - execMode
+        - configVersion
+        - ts
+      properties:
+        accountId: { $ref: '#/components/schemas/AccountID' }
+        accountName: { $ref: '#/components/schemas/AccountName' }
+        accountRevision: { $ref: '#/components/schemas/AccountRevision' }
+        multiMarket: { type: boolean, description: 多市场交易通道启用时为真 }
+        pairMode: { type: string, description: 存量配对退出通道的模式 }
+        universe: { $ref: '#/components/schemas/Universe' }
+        execMode: { type: string, enum: ['off', paper, demo, live], description: 当前账户实际执行环境 }
+        running: { type: boolean }
+        halted: { type: boolean, description: 是否暂停新开仓 }
+        manuallyPaused: { type: boolean, description: 是否存在人工暂停锁 }
+        emergencyHalted: { type: boolean, description: 是否存在紧急退出锁 }
+        feedMode: { type: string }
+        feedStatus: { type: string }
+        lastTickAgeMs: { type: integer, format: int64 }
+        weightPerMin: { type: integer }
+        weightLimitPerMin: { type: integer }
+        balanceSource: { type: string, enum: [paper, shadow, exchange_available, unknown] }
+        balanceUsdt: { type: number, description: 多市场账户为账本现金减预留金额，需结合 balanceSource 判断 }
+        equityUsdt: { type: number }
+        dailyPnlUsdt: { type: number }
+        dailyLossLimitUsdt: { type: number }
+        openPositions: { type: integer }
+        maxOpenPositions: { type: integer }
+        activeStrategies: { type: integer, description: 当前账户启用且支持实时扫描的策略数量 }
+        monitoredSymbols: { type: integer }
+        configVersion: { type: integer }
+        ts: { type: string, format: date-time }
+        budgetWarning: { type: string }
+        health:
+          type: object
+          required: [tick, weight, positions, dailyLoss]
+          description: 后台检测等级，正常为空，异常时返回 warning 或 critical
+          properties:
+            tick: { type: string }
+            weight: { type: string }
+            positions: { type: string }
+            dailyLoss: { type: string }
     TerminalFrame:
       type: object
       required: [status, symbols, positions]
       properties:
-        status:
-          type: object
-          properties:
-            universe: { $ref: '#/components/schemas/Universe' }
-            ts: { type: string, format: date-time }
-            configVersion: { type: integer }
+        status: { $ref: '#/components/schemas/Status' }
         symbols:
           type: array
           items:
@@ -371,6 +1527,8 @@ components:
             properties:
               symbol: { type: string }
               exitOnly: { type: boolean }
+              radar: { $ref: '#/components/schemas/RadarReading' }
+              volumeAlert: { type: boolean }
         positions:
           type: array
           items:
@@ -426,40 +1584,413 @@ components:
           type: object
           required: [mode, orderType, maxSlippageBps]
           properties:
-            mode: { type: string }
+            mode: { type: string, enum: ['off', paper, demo, live], description: 多账户模式必须与当前账户一致，切换环境请用账户激活接口 }
             orderType: { type: string }
             maxSlippageBps: { type: integer }
+    MarketInterval:
+      type: string
+      description: 省略或留空跟随策略主周期
+      enum: ['', 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 6h, 12h, 1d, 1w]
+    MarketSource:
+      type: object
+      additionalProperties: false
+      required: [expr]
+      properties:
+        symbol: { type: string, description: 留空使用当前标的 }
+        timeframe: { $ref: '#/components/schemas/MarketInterval' }
+        expr: { type: string, minLength: 1, description: 在引用序列上计算数值或布尔值 }
+    Ranking:
+      type: object
+      additionalProperties: false
+      required: [expr]
+      properties:
+        symbols:
+          type: array
+          maxItems: 128
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
+          description: 省略时按作用域和该收盘时刻的监控池取成员，显式提供时为固定比较组
+        timeframe: { $ref: '#/components/schemas/MarketInterval' }
+        expr: { type: string, minLength: 1, description: 在每个成员上计算的数值评分公式 }
+        order: { type: string, enum: [asc, desc], default: desc, description: 同分按交易对名称升序打破平局 }
+        minMembers: { type: integer, minimum: 0, default: 0, description: 默认要求全部符合条件的成员可评分，正数为允许部分缺失时的最低人数 }
+    MarketSnapshot:
+      type: object
+      required: [asOf, sources, rankings]
+      properties:
+        asOf: { type: integer, format: int64, description: 主图末根收盘的 Unix 秒时间戳 }
+        sources:
+          type: array
+          items:
+            type: object
+            required: [name, symbol, timeframe, closedAt]
+            properties:
+              name: { type: string }
+              symbol: { type: string }
+              timeframe: { type: string }
+              closedAt: { type: integer, format: int64, description: 预期收盘时间，单位为秒 }
+              value:
+                oneOf:
+                  - { type: number }
+                  - { type: boolean }
+              error: { type: string }
+        rankings:
+          type: array
+          items:
+            type: object
+            required: [name, timeframe, closedAt, order, rows]
+            properties:
+              name: { type: string }
+              timeframe: { type: string }
+              closedAt: { type: integer, format: int64, description: 比较组的共同收盘时间，单位为秒 }
+              order: { type: string, enum: [asc, desc] }
+              rows:
+                type: array
+                items:
+                  type: object
+                  required: [symbol, rank, score]
+                  properties:
+                    symbol: { type: string }
+                    rank: { type: integer, minimum: 1 }
+                    score: { type: number }
+              missing: { type: array, items: { type: string } }
+              excluded: { type: array, items: { type: string } }
+              error: { type: string }
     Strategy:
       type: object
       properties:
         id: { type: string }
-        enabled: { type: boolean }
+        name: { type: string }
+        version: { type: integer, minimum: 0, description: 共享定义的版本，与账户版本相互独立 }
+        enabled: { type: boolean, description: 当前账户是否启用此版本 }
+        switchRevision: { type: integer, format: int64, minimum: 0, default: 0, description: 当前账户在此策略版本上的启停序号，保存时原样回传 }
         timeframe: { type: string, description: 1w 只能停用保存或用于历史回测 }
-        entryRules: { type: array, items: { type: object } }
-        exits: { type: object }
+        scope:
+          type: object
+          properties:
+            type: { type: string, enum: [universe, symbol] }
+            symbols: { type: array, items: { type: string }, description: 指定交易对时至少一项 }
+        params: { type: object, additionalProperties: { type: number }, description: 用 $名称 引用数值 }
+        variables: { type: object, maxProperties: 64, additionalProperties: { type: string }, description: 按名称复用数值或布尔公式 }
+        sources:
+          type: object
+          maxProperties: 32
+          additionalProperties: { $ref: '#/components/schemas/MarketSource' }
+          description: 命名行情与排名合计最多 32 个，同一市场内按已收盘行情求值
+        rankings:
+          type: object
+          maxProperties: 32
+          additionalProperties: { $ref: '#/components/schemas/Ranking' }
+          description: 在表达式中直接以名称引用当前标的的名次，从 1 开始
+        activation:
+          type: object
+          properties:
+            holdBars: { type: integer, minimum: 1 }
+            entrySide: { type: string, enum: [NONE, AUTO, LONG, SHORT] }
+            when: { $ref: '#/components/schemas/Condition' }
+            whenExpr: { type: string }
+            longWhen: { $ref: '#/components/schemas/Condition' }
+            longWhenExpr: { type: string }
+            shortWhen: { $ref: '#/components/schemas/Condition' }
+            shortWhenExpr: { type: string }
+        filters:
+          type: object
+          properties:
+            excludeSymbols: { type: array, items: { type: string } }
+            minQuoteVolume24h: { type: number, minimum: 0 }
+        entryRules:
+          type: array
+          items:
+            type: object
+            required: [id, side]
+            oneOf:
+              - required: [when]
+              - required: [whenExpr]
+            properties:
+              id: { type: string, minLength: 1, description: 策略内唯一 }
+              name: { type: string }
+              side: { type: string, enum: [LONG, SHORT] }
+              priority: { type: integer }
+              cooldownMin: { type: integer, minimum: 0 }
+              when: { $ref: '#/components/schemas/Condition' }
+              whenExpr: { type: string }
+              confirm: { $ref: '#/components/schemas/Condition' }
+              confirmExpr: { type: string }
+              confirmWithinBars: { type: integer, description: 有二次确认时至少为 1 }
+              stages:
+                type: array
+                description: 在可选的二次确认后按顺序等待
+                items:
+                  type: object
+                  required: [withinBars]
+                  oneOf:
+                    - required: [when]
+                    - required: [whenExpr]
+                  properties:
+                    name: { type: string }
+                    withinBars: { type: integer, minimum: 1 }
+                    when: { $ref: '#/components/schemas/Condition' }
+                    whenExpr: { type: string }
+        exits:
+          type: object
+          properties:
+            onSignal: { $ref: '#/components/schemas/Condition' }
+            onSignalExpr: { type: string, description: 可读取已成交的持仓事实 }
+            scaleOut: { type: array, items: { type: object } }
+            stopLoss: { type: object }
+            takeProfit: { type: object }
+            trailing: { type: object }
+            timeStop: { type: object }
+        position:
+          type: object
+          properties:
+            sizing: { type: object }
+            reverseOnOpposite: { type: boolean, description: 反向规则通过全部确认后判定反手资格 }
+    Condition:
+      type: object
+      oneOf:
+        - required: [all]
+        - required: [any]
+        - required: [not]
+        - required: [atom]
+        - required: [expr]
+      properties:
+        all: { type: array, minItems: 1, items: { $ref: '#/components/schemas/Condition' } }
+        any: { type: array, minItems: 1, items: { $ref: '#/components/schemas/Condition' } }
+        not: { $ref: '#/components/schemas/Condition' }
+        expr: { type: string, minLength: 1, description: 布尔公式 }
+        atom:
+          type: object
+          required: [indicator, op, value]
+          properties:
+            indicator: { type: string }
+            params: { type: object }
+            output: { type: string }
+            op: { type: string, enum: [gt, ge, lt, le, eq, ne, crossUp, crossDown] }
+            barsAgo: { type: integer, minimum: 0, description: 同时偏移左右两侧 }
+            leftBarsAgo: { type: integer, minimum: 0 }
+            rightBarsAgo: { type: integer, minimum: 0, description: 只适用于右侧指标 }
+            value:
+              type: object
+              oneOf:
+                - required: [const]
+                - required: [param]
+                - required: [indicator]
+              properties:
+                const: { type: number }
+                param: { type: string }
+                indicator: { type: object }
     Clone:
       type: object
       properties:
         id: { type: string }
         name: { type: string }
+    BacktestID:
+      type: string
+      pattern: '^[a-f0-9]{32}$'
+    BacktestJob:
+      type: object
+      required: [id, name, universe, portfolio, interval, startedAt, state]
+      properties:
+        id: { $ref: '#/components/schemas/BacktestID' }
+        name: { type: string }
+        universe: { $ref: '#/components/schemas/Universe' }
+        portfolio: { type: boolean }
+        symbol: { type: string }
+        interval: { type: string }
+        startedAt: { type: integer, format: int64, description: 开始时间，Unix 毫秒 }
+        state:
+          type: string
+          enum: [running, completed, failed, cancelled, uncached]
+          description: 仅 completed 可取回结果。uncached 表示单项结果超过 64 MiB，仅原请求返回结果。
+        error: { type: string, description: 失败、中断或取消的原因 }
     Backtest:
       type: object
-      required: [symbol]
+      allOf:
+        - anyOf:
+            - required: [symbol]
+            - required: [portfolio]
+        - not:
+            required: [portfolio, includeCandles]
+            properties:
+              includeCandles: { enum: [true] }
       anyOf:
         - required: [strategyId]
         - required: [strategy]
       properties:
         universe: { $ref: '#/components/schemas/Universe' }
         symbol: { type: string }
+        portfolio: { $ref: '#/components/schemas/PortfolioOptions' }
+        membership: { $ref: '#/components/schemas/PoolMembership' }
         strategyId: { type: string }
         strategy: { $ref: '#/components/schemas/Strategy' }
         interval: { type: string }
+        startTime: { type: integer, format: int64, description: 起始主图开盘时间（Unix 秒，含），组合和历史回放默认取最近 2000 根 }
+        endTime: { type: integer, format: int64, description: 末根主图开盘时间（Unix 秒，含） }
+        capital: { type: number, minimum: 0, description: 期初资金，默认 100000 }
+        feeRate: { type: number, description: 单边费率，0 按默认 0.001 计费，-1 免手续费 }
+        slippageBps: { type: number, minimum: 0, maximum: 10000, exclusiveMaximum: true, description: 每次成交的不利滑点基点，取值从 0 到小于 10000 }
+        includeCandles: { type: boolean }
+    PortfolioOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        symbols:
+          type: array
+          uniqueItems: true
+          maxItems: 128
+          items: { type: string }
+          description: 交易白名单，省略时取固定策略作用域或回测区间的动态成员并集
+        allocation: { type: string, enum: [equal, strategy, weights], default: equal }
+        weights:
+          type: object
+          additionalProperties: { type: number, minimum: 0, exclusiveMinimum: true }
+          description: weights 模式逐一覆盖交易标的的相对权重，动态模式须同时提供 symbols
+        maxPositions: { type: integer, minimum: 0, maximum: 128, description: 同时持仓上限，0 不限制 }
+        maxPositionPct: { type: number, minimum: 0, maximum: 100, description: 单次开仓占权益百分比上限，0 不限制 }
+        reservePct: { type: number, minimum: 0, maximum: 100, exclusiveMaximum: true, description: 按权益预留的现金百分比 }
+      oneOf:
+        - required: [allocation, weights]
+          properties:
+            allocation: { enum: [weights] }
+            weights: { minProperties: 1 }
+        - properties:
+            allocation: { enum: [equal, strategy] }
+          not: { required: [weights] }
+    PoolMembership:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode: { type: string, enum: [fixed, inline, recorded, rebuild] }
+        snapshots:
+          type: array
+          minItems: 1
+          maxItems: 15000
+          items: { $ref: '#/components/schemas/PoolSnapshot' }
+        candidates:
+          type: array
+          uniqueItems: true
+          minItems: 1
+          maxItems: 128
+          items: { type: string }
+          description: 按当前筛选规则和各时点已收盘的 24 小时成交额估算历史成分的候选范围
+      oneOf:
+        - properties:
+            mode: { enum: [fixed, recorded] }
+          not:
+            anyOf: [{ required: [snapshots] }, { required: [candidates] }]
+        - required: [snapshots]
+          properties:
+            mode: { enum: [inline] }
+          not: { required: [candidates] }
+        - required: [candidates]
+          properties:
+            mode: { enum: [rebuild] }
+          not: { required: [snapshots] }
+    PoolSnapshot:
+      type: object
+      additionalProperties: false
+      required: [at]
+      anyOf:
+        - required: [symbols]
+        - required: [unknown]
+          properties:
+            unknown: { enum: [true] }
+      properties:
+        at: { type: integer, format: int64, minimum: 0, maximum: 253402300799, description: 成分生效时间，Unix 秒，含 }
+        until: { type: integer, format: int64, minimum: 0, maximum: 253402300800, description: 失效时间，不含，0 表示延续到下一条变更 }
+        symbols: { type: array, uniqueItems: true, items: { type: string }, description: 完整的可开仓名单，空数组表示已知空池 }
+        excluded: { type: array, uniqueItems: true, items: { type: string }, description: 仅跟踪名单，不得与 symbols 重复 }
+        unknown: { type: boolean, description: 无法还原，禁止开仓 }
+    BacktestSummary:
+      type: object
+      required: [strategyId, interval, bars, startTime, endTime, initialCapital, finalEquity, openAtEnd, metrics]
+      properties:
+        strategyId: { type: string }
+        interval: { type: string }
+        bars: { type: integer }
         startTime: { type: integer, format: int64 }
         endTime: { type: integer, format: int64 }
-        capital: { type: number }
-        feeRate: { type: number }
-        slippageBps: { type: number }
-        includeCandles: { type: boolean }
+        initialCapital: { type: number }
+        finalEquity: { type: number }
+        openAtEnd: { type: boolean, description: 最后一根结算前仍持有仓位 }
+        unclosedPositions: { type: integer, description: 期末缺价而只估值的持仓数量 }
+        metrics: { type: object }
+        warnings: { type: array, items: { type: string } }
+        membershipMode: { type: string, enum: [fixed, inline, recorded, rebuild] }
+        membership: { type: array, items: { $ref: '#/components/schemas/PoolSnapshot' } }
+        unknownBars: { type: integer, description: 成分未知的主周期数 }
+    SingleBacktestResult:
+      allOf:
+        - $ref: '#/components/schemas/BacktestSummary'
+        - type: object
+          required: [symbol]
+          properties:
+            symbol: { type: string }
+            marketSnapshot: { $ref: '#/components/schemas/MarketSnapshot' }
+            trades: { type: array, items: { type: object } }
+            markers: { type: array, items: { type: object } }
+            equityCurve: { type: array, items: { type: object } }
+    PortfolioResult:
+      allOf:
+        - $ref: '#/components/schemas/BacktestSummary'
+        - type: object
+          required: [symbols, portfolio, membershipMode, membership, unknownBars, unclosedPositions, peakPositions, totalFeesUsdt, equityCurve, allocations, contributions, trades]
+          properties:
+            symbols: { type: array, items: { type: string } }
+            portfolio: { $ref: '#/components/schemas/PortfolioOptions' }
+            peakPositions: { type: integer }
+            totalFeesUsdt: { type: number }
+            equityCurve:
+              type: array
+              items:
+                type: object
+                required: [time, equity, cash, invested, positions]
+                properties:
+                  time: { type: integer, format: int64 }
+                  equity: { type: number }
+                  cash: { type: number }
+                  invested: { type: number }
+                  positions: { type: integer }
+            allocations:
+              type: array
+              items:
+                type: object
+                required: [time, symbol, side, requestedUsdt, allocatedUsdt]
+                properties:
+                  time: { type: integer, format: int64 }
+                  symbol: { type: string }
+                  side: { type: string }
+                  requestedUsdt: { type: number }
+                  allocatedUsdt: { type: number }
+                  reason: { type: string }
+            contributions:
+              type: array
+              items:
+                type: object
+                required: [symbol, pnlUsdt, feesUsdt, tradeCount, entries, skipped, peakNotionalUsdt]
+                properties:
+                  symbol: { type: string }
+                  pnlUsdt: { type: number }
+                  feesUsdt: { type: number }
+                  tradeCount: { type: integer }
+                  entries: { type: integer }
+                  skipped: { type: integer }
+                  peakNotionalUsdt: { type: number }
+                  unrealizedUsdt: { type: number }
+            trades:
+              type: array
+              items:
+                type: object
+                required: [symbol]
+                properties:
+                  symbol: { type: string }
+                  side: { type: string }
+                  entryTime: { type: integer, format: int64 }
+                  exitTime: { type: integer, format: int64 }
+                  pnlUsdt: { type: number }
+                  feesUsdt: { type: number }
     AccountControl:
       type: object
       required: [action, confirm]
