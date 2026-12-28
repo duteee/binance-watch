@@ -1,0 +1,71 @@
+{
+  "id": "linked-ranking",
+  "name": "多周期联动 · 小时强度排名",
+  "version": 1,
+  "description": "BTC 的 1 小时线与当前标的的 15 分钟线均收阳，标的小时涨幅在 BTC、ETH、SOL 中排前两名，且 5 分钟线收阳时触发。",
+  "enabled": false,
+  "timeframe": "5m",
+  "scope": {
+    "type": "symbol",
+    "symbols": [
+      "ETHUSDT",
+      "BTCUSDT",
+      "SOLUSDT"
+    ]
+  },
+  "params": {
+    "top": 2
+  },
+  "entryRules": [
+    {
+      "id": "leaders",
+      "name": "联动走强",
+      "side": "LONG",
+      "priority": 10,
+      "cooldownMin": 10,
+      "whenExpr": "btcUp && localStrong && strengthRank <= $top && close > open"
+    }
+  ],
+  "exits": {
+    "takeProfit": {
+      "mode": "percent",
+      "value": 5
+    },
+    "stopLoss": {
+      "mode": "percent",
+      "value": 2
+    }
+  },
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 2000
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": false
+  },
+  "filters": {},
+  "sources": {
+    "btcUp": {
+      "symbol": "BTCUSDT",
+      "timeframe": "1h",
+      "expr": "close > open"
+    },
+    "localStrong": {
+      "timeframe": "15m",
+      "expr": "close > open"
+    }
+  },
+  "rankings": {
+    "strengthRank": {
+      "symbols": [
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT"
+      ],
+      "timeframe": "1h",
+      "expr": "changePct(1)",
+      "order": "desc"
+    }
+  }
+}

@@ -11,7 +11,7 @@
 - [执行定容](../internal/execution/manager.go) 在报价和余额请求结束后重读限额及步长，把定容和意图预留放在同一账本锁内。[测试](../internal/execution/review_test.go) 在报价期间将单笔上限调至 250、步长调至 1，单价 100 的订单从错误的 10 个单位收紧至 2 个。
 - [会话恢复](../cmd/server/sessions.go) 同时比较冻结定义和当前定义。[测试](../cmd/server/runner_test.go) 证明删除后以相同 ID 和版本重建的不同策略无法继承原仓反手权限。
 - [运行时端点](../internal/config/config.go) 在选择市场默认地址后，分别应用启动时指定的 REST 与 WebSocket 覆盖。[测试](../internal/config/config_test.go) 覆盖仅指定一端、两端及不指定的情况。临时地址不写回文件。
-- [设置页](../frontend/src/components/StrategyDrawer.tsx) 阻止把空白数值隐式保存成 0。后端拒绝负数的成交额上下限与标的数量上限。旧客户端需从 `GET /api/config` 取得完整表单，明确填写所有可写字段。新客户端与后端应配套更新。
+- [参数编辑](../frontend/src/components/SettingsEditor.tsx) 阻止把空白数值隐式保存成 0。后端拒绝负数的成交额上下限与标的数量上限。旧客户端需从 `GET /api/config` 取得完整表单，明确填写所有可写字段。新客户端与后端应配套更新。
 
 ## Standards
 

@@ -1,0 +1,34 @@
+{
+  "id": "first-trend",
+  "name": "入门练习 · 双均线上穿",
+  "description": "仅供本地模拟和回测练习。BTCUSDT 的 5 分钟快线上穿慢线时观察开多，收盘跌回慢线下方或持有满 12 根时退出。",
+  "version": 1,
+  "enabled": false,
+  "timeframe": "5m",
+  "scope": { "type": "symbol", "symbols": ["BTCUSDT"] },
+  "params": { "fast": 5, "slow": 20 },
+  "variables": {
+    "fastLine": "ma($fast)",
+    "slowLine": "ma($slow)"
+  },
+  "entryRules": [
+    {
+      "id": "ma-up",
+      "name": "快线上穿慢线",
+      "side": "LONG",
+      "priority": 10,
+      "cooldownMin": 10,
+      "whenExpr": "idx >= $slow && crossUp(fastLine, slowLine)"
+    }
+  ],
+  "exits": {
+    "stopLoss": { "mode": "percent", "value": 2 },
+    "onSignalExpr": "close < slowLine || barsHeld >= 12"
+  },
+  "position": {
+    "sizing": { "mode": "fixedUsdt", "value": 20 },
+    "allowPyramid": false,
+    "reverseOnOpposite": false
+  },
+  "filters": {}
+}

@@ -1,6 +1,8 @@
 # 风控中心与存量退出
 
-风控中心保留账户核查和隔离的退出故障演练。原有配对策略的信号、开仓、模拟钱包、组合验证和历史回放已移除。只有明确装载旧实盘账本时才会显示「存量退出」。详见 [存量退出](PAIRS_OPERATIONS.md)、[账户风险](ACCOUNT_RISK.md) 和 [交易所适配器](PAIR_VENUE.md)。
+风控中心集中管理当前账户。打开「风险概览」查看停开原因、账户资金与持仓，点击日亏、回撤或总名义敞口可以直接编辑对应限额。「手动仓保护」管理止盈止损，「委托执行」管理委托方式和滑点。「更多工具」用于载入控制令牌，「故障演练」使用独立的合成数据。只有明确装载旧实盘账本时才会显示「存量退出」。详见 [存量退出](PAIRS_OPERATIONS.md)、[账户风险](ACCOUNT_RISK.md) 和 [交易所适配器](PAIR_VENUE.md)。
+
+常规「设置」只包含共用的监控池、扫描与提醒，以及当前浏览器外观。保存前会列出修改项和影响范围。账户风控与共享行情使用不同的编辑范围，均携带原始配置版本提交。版本过期时，先比较当前值与草稿，放弃旧稿并读取新版本后再编辑。
 
 ## 本地复核
 
@@ -22,7 +24,8 @@ go build -trimpath -tags review_bundle -o bin/binance-review.exe ./cmd/review
 
 | 操作 | 预期结果 |
 |---|---|
-| 账户与风控 → 暂停新仓 → 确认 | 显示人工锁。无其他锁时可核对后恢复 |
+| 风险概览 → 当日亏损 → 风险限额 | 自动定位输入框。清空数值时不能保存，明确填 0 可关闭固定额限制 |
+| 页头「暂停开仓」→ 确认暂停开仓 | 显示人工锁。无其他限制时在风险概览「核对后恢复」 |
 | 故障演练 → 永续减仓成交 40% | 先确认实际减仓数量 4 币，核账后再减剩余 6 币，检验归还本息 |
 | 故障演练 → 薄盘口分批退出 | 分三轮减仓与回购，最后归还本息 |
 | 故障演练 → 回购回报丢失 | 查原订单终态，按实际回报核减欠款和库存 |
@@ -31,6 +34,14 @@ go build -trimpath -tags review_bundle -o bin/binance-review.exe ./cmd/review
 演练起点固定为已经持有的合成双腿各 10 币，演练结果只用于检查退出与核账逻辑。
 
 ## 账户和委托
+
+当前默认通道使用[多市场独立账本](TRADING.md)。下文涉及 `execution.Manager`、单市场私有流、补记退出与 `state.json` 的行为只适用于原单市场通道。
+
+**升级前请核对原单市场配置。** 现货签名地址只接受 `https://api.binance.com`，U 本位合约只接受 `https://fapi.binance.com`。自定义 `BT_API_BASE`、公共行情镜像或市场与地址不匹配会停用整个单市场签名通道，包括退出。程序不会转向其他地址下单。策略还需 `BT_AUTO_TRADE=1` 才能自动开仓。未开启此权限时，已授权的手动交易及原有仓位退出仍可执行。
+
+- IOC 开仓按参考价与委托限价中的较高值核算预算和敞口。委托限价写入预留记录。即时回报和恢复查单均核验成交均价、累计金额、逐笔成交与限价，数值冲突时保留原编号待查。
+- 现货买入先按逐笔成交扣除基础币手续费，再按数量步长计算可卖量。原单查不到手续费时补查该订单的成交明细。零头按成本计入权益和敞口，单列在风控中心。详见[现货订单与成交记录](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/account)。
+- 退出前只撤销本次持仓仍在挂单中的保护单，并核实其已撤和仓位未变。无法核实时保持停开。补记外部退出要求已无关联保护单。相关接口见[合约条件单](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)、[现货订单列表](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/account)与[现货撤单](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/trade)。
 
 [执行管理](../internal/execution/manager.go) 在提交前检查通道、同币持仓、持仓数、可用现金、日亏限制、数量步长和最小名义额。手动下单须明确提供正金额和确认时的 `universe`。指定平仓需回传原始 `entryTs`，有开仓编号时一并回传 `entryClientId`。手动仓部分成交后可能保留原时间并更换编号，遗漏或错用当前编号会被拒绝。旧账本中的无编号仓位仍可按时间确认。策略返回零、无效金额或无法计算 ATR 时拒绝开仓。单市场实盘开仓另查账户可用余额、买卖一价格和数量。账户余额未知与真实零余额分开显示。单向 USDT 合约另行监视私有流、实际保证金、资金费及强平距离。原单市场现货通道没有合约监控。
 
@@ -73,4 +84,6 @@ go build -trimpath -tags review_bundle -o bin/binance-review.exe ./cmd/review
 & "C:\Users\li\.conda\envs\quant\python.exe" scripts/review_ui.py
 ```
 
-后端测试覆盖旧接口移除、旧模拟配置拒绝、空账本与错账户拒绝、入口指令阻断、待查历史回报、按原退出规则清仓、重复写入保护和本地故障演练。浏览器脚本覆盖策略草稿、周线启用限制、暂停与恢复、旧策略页移除、八个退出场景及桌面、窄屏布局。所有验证均不涉及真实交易。
+后端测试覆盖旧接口移除、旧模拟配置拒绝、空账本与错账户拒绝、入口指令阻断、待查历史回报、按原退出规则清仓、重复写入保护和本地故障演练。浏览器脚本覆盖策略草稿、周线启用限制、暂停与恢复、旧策略页移除、八个退出场景及桌面、窄屏布局。
+
+前端构建后，安装了 Playwright 和 Chromium 的开发环境还可以运行 `node frontend/tests/risk_ui.cjs` 和 `node frontend/tests/accounts_ui.cjs`。两个脚本都拦截网络请求，仅使用演示数据。覆盖账户级和共享设置保存、版本冲突、补充授权、过期快照、全平回执、后台暂停与账户切换。设置 `BT_HEADLESS_CHROME` 可指定已有的无界面浏览器。

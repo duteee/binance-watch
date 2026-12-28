@@ -8,54 +8,89 @@
 | [cmd/review](../cmd/review/main.go) | 回环服务、禁用的执行通道、临时策略库、合成退出演练 | 操作系统临时目录，不加载生产配置 |
 | [binance_qlib](../binance_qlib/README.md) | Python 命令行与 Tk 桌面助手，公开归档下载、转换、校验、增量更新 | 用户选定的缓存与数据集目录 |
 
+## 策略定义到成交回报
+
+| 边界 | 责任 |
+| --- | --- |
+| [策略草稿](../frontend/src/lib/strategyDraft.ts) | 保留编辑中的写法，按当前模式提交条件。试跑只访问校验和回测接口。 |
+| [编译器](../internal/strategyx/compile.go) | 将激活、入场、确认与退出交给同一条件编译器。条件树和[公式](../internal/strategyx/formula.go)复用[指标目录](../internal/strategyx/indicators.go)，公式依赖在编译期检查。 |
+| [行情依赖](../internal/strategyx/market_plan.go) | 按实际使用的别名收集交易对、周期与历史窗口。进入后台后只保留退出和反手所需依赖。 |
+| [行情对齐](../internal/strategyx/market_data.go)与[横截面排名](../internal/strategyx/market_rank.go) | 每批 `MarketData` 只属于一个市场。按预期收盘时间精确取值，将断档分成独立的指标窗口。同一时点的所有目标共享比较组、过滤结果和名次。 |
+| [历史成分](../internal/universehistory/store.go)和[历史估算](../internal/universehistory/rebuild.go) | 行情引擎完成替换后记录实际名单，按市场与 UTC 日期归档。重建只接收显式候选、当前配置和当时已收盘的行情。两种来源都投影到[收盘时间线](../internal/strategyx/pool_history.go)。 |
+| [组合请求](../internal/api/strategy_replay.go)与[行情规划](../internal/api/strategy_replay_history.go) | 钉住市场与最后可用收盘，合并各标的主图、排名、引用和成交额预热。只用成员并集规划数据，决策依赖当时的快照。 |
+| [组合账户](../internal/strategyx/portfolio.go)与[资金分配](../internal/strategyx/allocation.go) | 每个标的持有独立策略状态。按统一时钟先处理退出，再对同一开盘的入场请求分配资金。单标的与组合共用[成交与费用计算](../internal/strategyx/backtest_fill.go)，不调用下单服务。 |
+| [历史行情](../internal/api/strategy_history.go)、[实时行情](../cmd/server/strategy_market.go)与[后台行情](../internal/trading/background_market.go) | 先固定市场和截止时间，再加载所需行情。行情只用于评估。原市场后台从持仓恢复开仓时的比较组，使用原交易环境的公开行情。 |
+| [逐根求值](../internal/strategyx/eval.go) | 每次评估使用独立数据和指标缓存。表达式只能请求截至当前下标的标量。缺失值保留未知状态，校验提示与运行期提示分别报告。 |
+| [开仓限制](../internal/strategyx/eligibility.go)与[阶段推进](../internal/strategyx/stages.go) | 策略会话独立维护每条规则的进度。空仓开仓、持仓反手共用阶段判断。失去开仓资格时保留退出能力。 |
+| [持仓事实](../internal/strategyx/fills.go) | 执行器将成交均价和已成交档位同步回会话。[回测](../internal/strategyx/backtest.go)、[前台](../cmd/server/sessions.go)和[后台](../internal/trading/background.go)统一以成交前最后一次收盘为计时起点。 |
+
+用法和迁移细节见[策略编写指南](STRATEGY_RULES.md)与[组合回测指南](PORTFOLIO_BACKTEST.md)。
+
 ## 一笔委托经过哪些模块
+
+服务按配置选用一个执行管理器。默认的 [trading.Desk](../internal/trading/desk.go) 负责本地模拟、官方模拟和多市场实盘。旧单市场实盘继续由 `execution.Manager` 管理。两者共用策略运行器、行情池、风控页面和终端快照。市场支持、权限和限制见[多市场交易](TRADING.md)。
+
+[组合保证金](../internal/trading/portfolio.go)按账户配置选择全仓杠杆和两类合约的私有接口。[P2P](../internal/trading/p2p.go)单独管理模拟余额、冻结和订单，实盘通过[签名适配器](../internal/trading/c2c.go)查询及管理广告。[到期检查](../internal/trading/expiry.go)先于持仓盘口刷新，避免合约下架后因盘口消失而无法对账。
 
 ```mermaid
 flowchart LR
   Source[公开行情] --> Feed[feedRunner]
   Feed --> Market[market.Engine]
+  Market --> Radar[异动检测]
+  Radar --> History[(分市场异动记录)]
+  History --> API
   Market --> Session[策略会话]
   Session --> Rules[strategyx.Engine]
-  Rules -->|信号与退出事件| Manager[execution.Manager]
+  Rules -->|信号与退出事件| Manager[交易管理器]
   App[React 终端] -->|确认市场与持仓| API[Echo]
   API --> Manager
-  Manager -->|先保存意图| State[(state.json)]
-  Manager --> Broker[Broker]
+  Manager -->|先保存意图| State[(独立交易账本)]
+  Manager --> Broker[本地撮合或交易所接口]
   Broker -->|提交或原编号查单| Report[orderreport]
   Report --> Settle[结算]
   Settle --> State
-  Settle --> Logs[(JSONL)]
+  Settle --> Logs[(SQLite 交易流水)]
   Market --> API
   Manager --> API
   API -->|快照与事件| App
 ```
 
+WebSocket 订阅数量不控制行情、持仓监控和策略会话的生命周期。[异动雷达](../internal/market/radar.go)随实时行情更新，按币种跟踪条件从未命中到命中的变化。价格和成交量按 ticker 更新，盘口可独立触发价差异动。固定 1 分钟和 5 分钟窗口不依赖用户选中的表格列。回填和查询不产生事件，异动也不会提交到执行管理器。
+
+[雷达历史](../internal/store/radar_sqlite.go)在 SQLite 分市场保存，内存每个市场最多保留最近 2,000 条。写入线程每秒批量追加，正常退出时刷盘。异常停机可能丢失尚未写入的记录。`GET /api/radar?universe=futures&limit=200` 最多请求 1,000 条，返回最近一次存储错误标记。浏览器重连后重新获取记录，断网期间未送达服务的行情无法还原。
+
 1. [feeds.go](../cmd/server/feeds.go) 管理行情源的启动、发现、回填、订阅、看门狗与取消。每轮流都有独立身份，旧回调不能写入新流。行情发现保留完整交易规则，再由 [FilterSmallCaps](../internal/market/universe.go) 筛出可开仓范围。收紧过滤时先缩小范围，新增标的等交易所重新发现。成交量基准跟随实际订阅范围，重新入池时从首条推送重新累计。定期回填与断流检测独立运行，REST 补价不会重置 WebSocket 的断流计时。
 2. 替换监控池时由 `WithTrackedSymbols` 保护在途委托和持仓的收集与本地更新。回调只访问内存行情，禁止回调执行管理器或访问网络。已被排除的存量标的以 `exitOnly` 保留，执行层会在发送开仓意图之前再检查一次。
 3. [sessions.go](../cmd/server/sessions.go) 每 5 秒按已启用定义和持仓对账。切换市场丢弃旧会话，空仓策略切换周期重建 K 线和下标，持仓继续使用开仓时冻结的定义。[runner.go](../cmd/server/runner.go) 每秒检查新收盘线，与回测共用 [strategyx](../internal/strategyx/engine.go) 的决策逻辑。恢复持仓时跳过收盘时间不晚于开仓时间的 K 线。时间止损跨缓冲裁剪保留已持有根数，重启时缓冲之前的时长按策略周期折算。实时缓冲上限为 1,500 根分钟线，周线需要 10,080 根，只可停用保存或用于历史回测。
-4. [执行管理器](../internal/execution/manager.go) 统一处理手动单与策略信号的风险检查。询价和余额请求在账本锁外执行，返回后按当前风控限额和交易规则定容并预留意图。退出请求由 [exits.go](../internal/execution/exits.go) 核对持仓身份并认领。手动仓和旧无策略仓每 300 毫秒检查全局退出规则。策略仓按自己的规则管理。反手需先确认原仓全平。
-5. [settlement.go](../internal/execution/settlement.go) 在发单前把意图和客户端编号写入账本。发送结果与按原编号查单共用结算逻辑。[orderreport](../internal/orderreport/report.go) 统一判断可确认的拒单与终态数量。成交量为零但包含成交明细或非零成交额等矛盾回报保留原意图，启动及每 30 秒对账。交易产品各自的身份、价格、费用和负债检查由对应适配器处理。
+4. [多市场委托](../internal/trading/orders.go) 在账本锁外读取规则、盘口和账户，再在锁内检查风险、预留资金并保存意图。[结算](../internal/trading/settle.go) 只入账累计成交增加的部分。[后台监控](../internal/trading/monitor.go) 独立轮询各市场的未决委托、资产与存量仓位。原[单市场管理器](../internal/execution/manager.go) 使用 [exits.go](../internal/execution/exits.go) 管理退出，每 300 毫秒检查手动仓和旧无策略仓的全局退出规则。
+5. [签名通道](../internal/trading/remote.go) 和[原单市场结算](../internal/execution/settlement.go) 都按原编号查单，共用 [orderreport](../internal/orderreport/report.go) 判断可确认的拒单与终态数量。成交量为零但包含成交明细或非零成交额等矛盾回报保留原意图。两套管理器各自恢复账本并对账。
 6. 同一根 K 线触发多档止盈时，按声明顺序对剩余数量逐次减仓，遇到未确认的档位立即停止。实际成交后把档位与剩余数量一起保存，后续查单和重启均使用同一记录。旧账本缺少的档位不凭历史价格补猜。
 
 ## 配置和账户
 
-- [config.Manager](../internal/config/config.go) 分开保留文件基线和生效配置。扫描设置、风险限制、监控池过滤和执行设置通过[完整表单](../internal/api/settings.go)更新。使用 `GET /api/config` 的当前值填充四段可写字段，显式提交零、布尔值与空数组。缺项和 `null` 会返回 400。校验与文件替换成功后才发布新版本。环境提供的通知地址、代理、监听地址、临时端点和未显式修改的模式不会随表单落盘。市场切换单独保存市场与对应默认端点。启动时提供的 `BT_API_BASE` 和 `BT_WS_BASE` 分别覆盖对应地址，切换市场后仍然生效。
+- [config.Manager](../internal/config/config.go) 分开保留文件基线和生效配置。扫描设置、风险限制、监控池过滤和执行设置通过[完整表单](../internal/api/settings.go)更新。使用 `GET /api/config` 的当前值填充四段可写字段，显式提交零、布尔值与空数组。缺项和 `null` 会返回 400。多市场账户的风险参数、委托类型和最大滑点写入 SQLite，市场过滤和扫描参数写入共享配置文件。环境提供的通知地址、代理、监听地址、临时端点和未显式修改的模式不会随表单落盘。市场切换单独保存市场与对应默认端点。启动时提供的 `BT_API_BASE` 和 `BT_WS_BASE` 分别覆盖对应地址，切换市场后仍然生效。
 - 公开行情支持五类市场。单市场执行只装配现货与 U 本位合约，且需要 `liveTrading`、`execution.mode=live`、控制令牌与交易凭据。公共行情镜像拒绝签名账户请求。未满足执行条件时信号可留痕，禁止下单。余额展示区分交易所可用余额、影子账本与未知值。
-- 执行通道读锁覆盖提交至结算。切换通道需要写锁，有持仓、未决单或账户差异等阻断条件时拒绝。行情、余额缓存与账户监控跟随通道更新。详见[风控中心](RISK_REMODEL.md)和[账户风险](ACCOUNT_RISK.md)。
+- [多账户管理器](../internal/portfolios/manager.go)维护当前账户与已开启后台的账户集合。每个账户独立运行[策略与交易监控](../cmd/server/account_runners.go)，持仓退出回调按来源账户分发。切到正在运行的账户复用原有任务。停止前等待已受理任务完成并复核风险。回测绑定提交账户。详见[账户与恢复](SQLITE_ACCOUNTS.md)。
+- 公开行情按所有运行账户的持仓与待处理标的保留退出订阅。[跨币种行情请求](../cmd/server/shared_references.go)在同一行情源内合并，完整的已收盘结果只缓存到当分钟结束。市场切换按账户 ID 顺序锁定交易路由。终端仅接收当前账户的私有事件，切换后通过版本号丢弃迟到的旧事件。
 - [hedge](../internal/hedge)、[venue](../internal/venue) 和 [account](../internal/account) 处理存量配对核查与退出，以及共用的账户观察能力。只有显式装载旧账本时才启动存量服务，旧配对开仓已退役。详见[存量退出](PAIRS_OPERATIONS.md)。
 
 ## 数据和故障处理
 
 | 位置 | 负责的状态 | 失败处理 |
 | --- | --- | --- |
-| `data/state.json` | 持仓、账本、风控锁、待查意图 | 临时文件写入并同步后替换。不可读时保留原文件，阻止新增风险 |
-| `data/*.jsonl` | 订单、信号、平仓、审计与事件 | 追加成功后更新最近记录。启动流式重放四类历史，各保留 2,000 条。损坏行计数告警，读错误或单行超限会中止加载 |
-| `configs/strategies/*.json` | 版本化策略定义 | 创建时在锁内检查重名。坏文件不会被当成新定义覆盖，其他可读定义仍可被运行器加载 |
+| `data/trader.sqlite3` | 快照、现金流水、委托、成交、信号、平仓、审计及事件 | 保存意图后才发单。成交与对应账本变更在同一事务中提交。写入故障阻止新增风险 |
+| `profiles`、`profile_selection` | 账户元数据、加密的自建签名凭据和当前选择 | 主密钥单独保管，无法解密时拒绝启用 |
+| `strategies`、`strategy_versions`、`strategy_instances` | 共享定义、版本、各账户对指定版本的启用状态 | 旧版本冲突拒绝覆盖，已持仓退出继续使用冻结定义 |
+| `radar_events`、`universe_history`、`backtest_runs` | 共享公开行情历史、按账户隔离的后台回测 | 无法确认的区间保留缺口。重启后将中断的回测标为失败 |
 | Redis、通知 | 可选快照分发与告警 | 独立任务，Redis 校验命令回复，通知使用有界队列。失败不改变交易账本 |
 
-状态快照与 JSONL 分开写入，进程崩溃或磁盘故障可能造成流水缺口。成交事件仍反映已知交易事实。写入故障会阻止新增风险，退出仍需满足意图可持久化等条件。当前按单机单写者运行，`migrations/` 与 `deployments/` 提供数据库材料，生产入口用文件存储。
+单机单写者使用 [SQLite](../internal/store/sqlite.go) 的 WAL 模式与 FULL 同步。首次启动自动导入旧文件，按模块用事务和迁移标记控制重试。交易所受理与本机写入无法共享事务，未确认的委托需按原编号对账。每日自动备份与人工备份通过独立读取连接生成并校验，恢复时需停止后端。`migrations/` 和 `deployments/` 中的 PostgreSQL 示例不参与本地启动。
 
 ## 终端和接口
+
+- [关闭界面后的运行检查](HEADLESS_OPERATIONS.md)列出各项检查的执行者、断线行为和离线验证。行情、策略、风控、交易账本和账户对账各自随服务运行。没有 WebSocket 订阅者时会跳过界面帧构造，新连接单独接收首帧。查询风控快照不会推进交易日、峰值或风控锁。
+- [命令生命周期](../internal/api/commands.go)从处理器接管已解析的写请求开始，执行中仍校验交易环境、权限、持仓身份和限额。单笔操作总时限两分钟，紧急全平保留各次调用的超时。退出时禁止新任务，取消未完成任务并等待执行器归还账本。
+- [后台回测](../internal/api/backtest_jobs.go)使用 `X-Backtest-Id` 区别于图表查询。客户端断开后，计算、取消和结果发布都在服务端完成。任务不修改策略文件，不产生委托。已配置控制令牌时，任务列表、结果和取消操作均需授权。
 
 - [OpenAPI](../api/openapi.yaml) 覆盖实际注册的 HTTP 操作和 WebSocket 升级。测试 [TestOpenAPIRoutes](../internal/api/openapi_test.go) 双向核对方法与路径。接口鉴权见 [access.go](../internal/api/access.go)。
 - `GET /api/snapshot` 和 WebSocket 的 `snapshot.data` 共用 `status`、`symbols`、`positions`。采集开始和结束时复核配置版本与执行通道，切换期间丢弃该帧。正常每 500 毫秒推送一次。每个客户端有独立写协程及 64 帧队列，慢连接可能漏掉单条增量。
@@ -63,6 +98,8 @@ flowchart LR
 - 手动下单必须提供 `universe`，指定平仓必须原样回传 `entryTs`，有 `entryClientId` 时一并回传。历史 K 线和回测可传 `universe`，与当前市场不符时返回 409。旧客户端需同步更新。
 
 ## Qlib 数据助手
+
+[ui_worker.py](../binance_qlib/ui_worker.py) 独立运行桌面助手提交的数据任务和每日调度。Tk 只负责提交、查看进度和发出停止请求。工作进程按任务编号和文件锁互斥，重开窗口读取最近进度。
 
 [download.py](../binance_qlib/download.py) 负责选择数据范围，[maintain.py](../binance_qlib/maintain.py) 负责校验和调度。二者使用同一份 [DatasetPlan](../binance_qlib/planning.py) 描述区间、标的和有效期，由 [dataset_builder.py](../binance_qlib/dataset_builder.py) 转换数据。续传通过任务清单和逐交易对校验复用文件。[dataset_files.py](../binance_qlib/dataset_files.py) 统一写入互斥和增量发布，报告最后替换。异常时尝试逐文件回滚。强制终止进程会释放系统锁，但无法保证多文件发布的原子性。
 

@@ -2,9 +2,38 @@
 
 Go 后端负责实时行情、策略、风控和订单管理，React 前端展示行情雷达、K 线、持仓和日志。[Qlib 数据助手](binance_qlib/README.md) 可独立下载、校验和转换公开历史行情。
 
+## 用户操作手册
+
+第一次使用可先读 [PDF 图解手册](output/pdf/Binance-Trader-Guide-zh-CN.pdf)，或将 [网页版手册](docs/USER_GUIDE.html) 保存到本地，用浏览器打开。网页版支持离线搜索、放大截图、复制公式和下载策略示例。
+
+| 想完成的操作 | 手册页码 |
+| --- | --- |
+| 认识界面、查币价、读 K 线、筛选异动 | 03–06 |
+| 切换账户，用本地模拟练习下单、撤单和平仓 | 07–10 |
+| 接入币安官方模拟、核对实盘授权和后台账户 | 11–14 |
+| 导入[双均线练习](docs/examples/first-trend.json)、写策略和设置退出条件 | 15–21 |
+| 做单标的与组合回测，复盘历史监控池 | 22–24 |
+| 设置风控、暂停开仓、核对未知订单和备份 | 25–30 |
+
+### 页头操作与设置范围
+
+| 要做什么 | 从哪里进入 | 影响范围 |
+| --- | --- | --- |
+| 切换本地模拟、官方模拟或实盘，管理后台运行 | 点顶部账户名，打开「账户管理」 | 切换会刷新所有连接该服务的页面 |
+| 看停开原因、持仓保护和未决委托 | 「风控中心 → 风险概览」，也可用 `#risk` 直达 | 当前账户 |
+| 改日亏、回撤、单笔或总敞口上限 | 「风控中心 → 风险限额」，也可点概览中的指标定位 | 当前账户 |
+| 改手动仓止盈止损、自动下单方式或滑点 | 「风控中心 → 手动仓保护 / 委托执行」 | 当前账户。策略仓使用开仓时冻结的退出规则 |
+| 载入控制令牌 | 「风控中心 → 更多工具 → 控制令牌」 | 仅本页内存 |
+| 切换扫描市场、修改监控池和提醒 | 页头第二行切市场，「设置 → 监控池 / 扫描与提醒」改条件 | 所有运行账户，包括后台实盘 |
+| 调整主题、涨跌配色和缩放 | 「设置 → 界面外观」 | 当前浏览器，即时生效 |
+
+修改参数后点「核对并保存」，确认账户、影响范围和每项新旧值，再点「保存并热更新」。若版本冲突，保留草稿供比较，重新读取后再编辑。
+
+**应急操作**　页头的「暂停开仓」和「紧急全平」仅针对当前交易账户。暂停其他账户请到「账户管理」对应行确认。全平后核对已平、剩余和未决数量，超时或保存失败时先查原委托。人工暂停与紧急退出锁都需在「风险概览」核对后恢复。旧配对实盘账本使用单独的「存量退出管理」。
+
 ## 本地启动
 
-主程序需要 Go 1.24+、Node.js、npm 和 GNU Make。在仓库根目录运行 `make`，打开 [前端](http://127.0.0.1:5173)。前端将 `/api` 和 `/ws` 转发到后端的 8080 端口。
+主程序需要 Go 1.25+、Node.js、npm 和 GNU Make。在仓库根目录运行 `make`，打开 [前端](http://127.0.0.1:5173)。前端将 `/api` 和 `/ws` 转发到后端的 8080 端口。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -14,6 +43,8 @@ Go 后端负责实时行情、策略、风控和订单管理，React 前端展�
 
 启动和停止命令会清理对应端口的进程。首次运行前请确认端口占用情况。
 
+**升级旧版本时，请先正常停止旧后端。** 新版首次启动会自动将旧账本、流水、策略、雷达和监控池历史导入 `data/trader.sqlite3`，保留原文件。可先运行 `go run ./cmd/server -migrate-only`，只做迁移和备份。后端内置 SQLite，本地运行无需额外安装数据库或 Redis。详见[账户、迁移与备份恢复](docs/SQLITE_ACCOUNTS.md)。
+
 **离线审阅**仅使用临时账本和合成仓位，不读取交易凭据。在仓库根目录执行以下命令后打开[本机风控中心](http://127.0.0.1:8181/#risk)。
 
 ```sh
@@ -21,6 +52,49 @@ npm --prefix frontend ci
 npm --prefix frontend run build
 go run ./cmd/review
 ```
+
+## 关闭网页后会发生什么
+
+行情订阅、策略计算、持仓跟踪和自动退出都由 Go 服务驱动。关闭网页或浏览器休眠只会中断该页面的展示。策略按设定周期的**已收盘 K 线**判断退出，盘中短暂触价可能不会触发策略止损。多市场通道中，没有绑定策略的持仓由后台轮询盘口，按已配置的全局止盈止损规则处理。
+
+「活跃目标池 → 实时异动」展示后端检测到的急涨、急跌、量价齐升和价差异动。「历史」可回看当前市场最近 200 条记录，包含网页关闭期间的异动。持续满足同一条件只记一次，解除后再满足会重新记录。雷达不下单，阈值设为 0 可关闭单项提醒。
+
+已受理的交易操作继续由服务端处理。断开网页不会撤单，也不会重发。没有收到结果时，重新连接后先核对持仓、委托和成交，再决定是否操作。即使没有任何网页连接，服务端也会检查行情延迟、接口权重、持仓数和资金风险，并在系统日志记录异常与恢复。
+
+「策略库 → 回测记录」可以查看、取消或取回本账户的后台回测。已缓存的结果重启后仍可查看，运行中遇到服务中断的任务会标为失败。图表的临时预览只服务当前视图。更多边界和验证方法见[关闭界面后的运行检查](docs/HEADLESS_OPERATIONS.md)。
+
+**运行后端的电脑休眠、服务退出、行情中断或交易接口不可用，都会影响本地自动退出。** 独立于本地服务的保护需要在交易所确认相应委托已生效。雷达历史只能回看已收到的行情，回看记录不会触发交易。
+
+## 策略库
+
+打开「策略库」并选择「多阶段模板」，可以体验放量突破、回踩确认和分批退出。用「校验草稿」检查公式与参数，用「草稿回测」直接试跑当前输入。试跑不会创建策略、修改已保存版本或下单。新建和导入的策略默认停用。
+
+选择「联动排名模板」，以 ETHUSDT 做草稿回测。它在每根 5 分钟线收盘时检查 BTC 小时趋势、当前标的 15 分钟走势，以及 BTC、ETH、SOL 的小时涨幅排名。展开「联动快照」可以核对各自的收盘时间、得分和名次。也可直接导入 [linked-ranking.json](docs/examples/linked-ranking.json)。
+
+点「组合回测」可以让多个交易对共用一份资金。支持等额分配、按策略定容和自定义权重，可设置现金预留、持仓数量与单标的上限。服务开始记录监控池以后，可按历史成员回放。更早的区间可导入成分快照，或指定候选按历史成交额估算。详见[组合回测与历史监控池](docs/PORTFOLIO_BACKTEST.md)。
+
+[策略编写指南](docs/STRATEGY_RULES.md)包含多周期和跨币种引用、横截面排名、命名公式、混合条件、左右独立回看、持仓字段与时间窗口。旧策略升级前请留意缺失数据、反手确认和持有时间的行为变化。
+
+## 多市场交易
+
+仓库附带的配置默认用 **本地模拟**。启动后从顶部「交易」进入交易中心，选择市场、交易对和委托方式。也可从雷达选中标的进入。首次运行有 100 USDT 虚拟本金，现货可用 BTCUSDT 和 20 USDT 试单，需满足当时的最小委托额并留出手续费。成交后在「持仓」选择部分平仓、全部平仓或设置退出委托，在「当前委托」查单与撤单。
+
+交易中心覆盖现货、全仓与逐仓杠杆、U 本位和币本位合约、期权、闪兑和 P2P。交割合约和期权到期后自动核对回报，在「交割记录」查看结果。切换雷达市场会改变新信号的扫描范围。其他市场的已持仓位与委托继续由后台管理。
+
+本地模拟的 P2P 有独立的 CNY 和 USDT 钱包。实盘可查历史，经额外授权可搜索广告和管理商家广告。真实下单、付款、核实到账和放币在币安页面完成。组合保证金通过本地配置 `binance.portfolioMargin` 开启，默认关闭，实盘需已有账户权限。操作步骤见[组合保证金、P2P 与到期结算](docs/TRADING.md#组合保证金)。
+
+| `execution.mode` 或 `BT_EXEC_MODE` | 用途 |
+| --- | --- |
+| `off` | 只读行情与信号 |
+| `paper` | 公开盘口、本地撮合与虚拟资产，无需交易密钥 |
+| `demo` | 官方模拟环境的现货、两类合约和期权，要求独立模拟密钥与控制令牌。无双边报价时拒单 |
+| `live` | 多市场实盘需额外开启 `binance.multiMarket` 和 `binance.liveTrading`，并在服务端配置真实密钥及控制令牌 |
+
+从顶部**账户名称 → 账户管理**添加、检查、切换或归档账户，也可以备份数据库。要让两个账户同时交易，先在 A 启用策略，给 A 点「开启后台」，再切换到 B 并在 B 启用策略。当前账户始终运行，切走后只有开启后台的账户会继续。关闭网页不影响后端执行，正常重启恢复选择与后台名单。新增账户默认不启用策略，升级也不会给其他账户自动开启后台。
+
+每个账户单独管理资金、仓位、委托、风控和策略开关。市场、监控池、雷达和策略定义共享。账户管理里的「暂停开仓」只影响指定账户，已有持仓继续检查退出条件。详见[多账户同时运行策略](docs/SQLITE_ACCOUNTS.md#多账户同时运行策略)。
+
+签名通道的策略开仓、自动借币、修改杠杆和期权卖方开仓各自默认关闭。使用前请阅读[市场与订单支持表、账户配置和验收边界](docs/TRADING.md)。实盘默认关闭，尚未使用真实资金验证。
 
 ## 配置
 
@@ -50,9 +124,11 @@ go run ./cmd/review
 | --- | --- |
 | [cmd/server](cmd/server) · [internal/config](internal/config) | 服务启动、配置加载与持久化 |
 | [internal/market](internal/market) · [internal/strategyx](internal/strategyx) | 行情订阅、历史补数、指标与策略 |
-| [internal/account](internal/account) · [internal/execution](internal/execution) | 账户状态、风控与订单管理 |
+| [internal/trading](internal/trading) | 多市场交易、模拟撮合、签名请求、合并风控与对账 |
+| [internal/account](internal/account) · [internal/execution](internal/execution) | 原单市场通道、账户监控与共用执行类型 |
 | [internal/api](internal/api) · [frontend](frontend) | [HTTP 接口](api/openapi.yaml)、WebSocket 推送与[界面布局](docs/LAYOUT.md) |
-| [internal/store](internal/store) · [internal/notify](internal/notify) | JSONL 持久化、可选 Redis 快照和消息通知 |
+| [internal/store](internal/store) · [internal/notify](internal/notify) | SQLite 账本与迁移、备份恢复、可选 Redis 快照和消息通知 |
+| [internal/portfolios](internal/portfolios) · [internal/profiles](internal/profiles) | 后端账户切换、凭据保管与账本隔离 |
 | [binance_qlib](binance_qlib/README.md) | 跨平台桌面工具和 Python 命令行，支持多年分钟行情、历史合约、断点续传和增量更新 |
 
 ### 文件树
@@ -84,13 +160,17 @@ binance-trader/
 │   ├── market/seed.go                  启动和刷新时的历史行情回填
 │   ├── market/universe.go              监控池过滤规则
 │   ├── market/universe_test.go         过滤规则与名单优先级测试
+│   ├── universehistory/                监控池记录、历史回放与估算
 │   ├── strategyx/engine.go             策略引擎
+│   ├── strategyx/portfolio.go          组合账户与多标的撮合
+│   ├── strategyx/allocation.go         资金分配和仓位上限
 │   ├── strategyx/strategyx_test.go     策略模块测试
 │   ├── account/                        账户状态与记录
 │   ├── execution/broker.go             执行接口
 │   ├── execution/ledger.go             账本
 │   ├── execution/ledger_test.go        账本测试
 │   ├── execution/manager.go            执行状态管理
+│   ├── trading/                        多市场交易、撮合与组合账本
 │   ├── execution/exits.go              退出认领与紧急全平
 │   ├── execution/settlement.go         委托意图与成交结算
 │   ├── orderreport/                    委托终态和成交数量判断
@@ -102,16 +182,20 @@ binance-trader/
 │   ├── api/hub.go                      WebSocket 连接与事件广播
 │   ├── api/logcapture.go               服务日志采集
 │   ├── api/util.go                     响应与超时处理
-│   ├── store/store.go                  存储接口与 JSONL 文件
+│   ├── portfolios/                     账户切换、策略与交易生命周期
+│   ├── profiles/                       账户目录与凭据保管
+│   ├── store/sqlite.go                 交易数据库与账户流水
+│   ├── store/sqlite_schema.sql         SQLite 核心表与视图
+│   ├── store/store.go                  存储接口与旧文件兼容
 │   ├── store/redis.go                  Redis 快照发布
 │   ├── notify/notify.go                消息通知
 │   └── util/                           通用工具
 ├── configs/
 │   ├── config.json                     后端运行配置
-│   └── strategies/                     策略配置文件
+│   └── strategies/                     首次迁移的策略定义
 ├── api/openapi.yaml                    HTTP API 定义
 ├── deployments/docker-compose.yml      PostgreSQL 与 Redis 服务
-├── migrations/schema.sql               数据库表结构
+├── migrations/schema.sql               备用 PostgreSQL 表结构
 ├── docs/
 │   ├── ARCHITECTURE.md                 系统架构与并发约定
 │   ├── LAYOUT.md                       前端布局
@@ -148,8 +232,13 @@ binance-trader/
 │           ├── PositionsPanel.tsx      持仓面板
 │           ├── LogsPanel.tsx           业务日志面板
 │           ├── SystemLogDrawer.tsx     系统日志抽屉
-│           ├── StrategyDrawer.tsx      设置抽屉
+│           ├── ControlWorkspace.tsx    风控中心和常规设置工作区
+│           ├── SettingsEditor.tsx      参数编辑和保存前核对
+│           ├── useControlCenter.ts     页面导航、分范围草稿和版本检查
+│           ├── useRiskActions.ts       暂停、恢复和全平的确认与回执
 │           ├── StrategyLib.tsx         策略库
+│           ├── PortfolioPreview.tsx    组合回测、资金和成分设置
+│           ├── PortfolioReport.tsx     权益曲线、贡献和历史成分
 │           ├── RiskDesk.tsx            风控中心
 │           ├── DockWorkspace.tsx       可停靠工作区
 │           ├── LayoutToolbar.tsx       布局工具栏
@@ -161,6 +250,7 @@ binance-trader/
 │   ├── 启动数据助手.command            macOS 启动器
 │   ├── desktop.py                      Tk 桌面窗口
 │   ├── ui_jobs.py                      界面设置与后台任务
+│   ├── ui_worker.py                    独立数据任务、定时更新和进度恢复
 │   ├── ui_platform.py                  系统字体与文件管理器适配
 │   ├── download.py                     下载与离线转换入口
 │   ├── dataset_builder.py              下载、续传和增量共用的构建流程
@@ -181,7 +271,7 @@ binance-trader/
 
 ## 使用边界
 
-- 新版[手动委托接口](api/openapi.yaml)要求开仓时传 `universe`，单仓平仓时原样传回 `entryTs`，有 `entryClientId` 时一并传回。前后端需同步更新。
+- 多市场[交易接口](api/openapi.yaml)要求委托携带 `mode`、`universe` 和唯一的 `requestId`，平仓另传 `entryClientId` 和确认时的持仓总量 `expectedQty`。原指定持仓退出接口还需原样回传 `entryTs`。前后端需同步更新。
 - 凭据只从环境变量读取。请勿将本地开发服务暴露到公网。
 - 订单、资金和保护状态尚未通过真实账户端到端验收。详见[风控说明](docs/RISK_REMODEL.md)。
 - 配对功能仅用于[存量核查与退出](docs/PAIRS_OPERATIONS.md)，不支持新开仓。

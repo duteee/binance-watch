@@ -1,8 +1,10 @@
 # 策略系统重构方案书
 
+本文保留早期设计与分期记录。当前可执行语法、时序与兼容性以[策略编写指南](STRATEGY_RULES.md)为准。
+
 本文保留最初的设计与选型记录。当前的执行通道、会话恢复、周线回测限制和接口约定见[运行架构](ARCHITECTURE.md)与 [OpenAPI](../api/openapi.yaml)。
 
-> 状态：已按 §15 选型结论完成一期落地（P1–P5 主体 + 表达式模式 P6），选型见文末。
+> 状态：已按 `15 选型结论完成一期落地（P1–P5 主体 + 表达式模式 P6），选型见文末。
 > 范围：后端 Go 策略引擎与回测引擎、策略持久化与 API、前端策略库/可视化编辑器、走势图 B/S 点与回测绩效面板
 > 兼容承诺：现有 4 条内置规则与全局风控行为不丢失，自动迁移为内置策略。
 
@@ -47,7 +49,7 @@
 
 ### 2.2 容易忽略但必须补的（专业补遗）
 
-- **防未来函数（Lookahead Bias）**：用第 N 根 K 线收盘价判定的信号，最早只能在下一根开盘价成交。回测若按本根收盘成交，收益系统性虚高。引擎默认执行此规则（成交模型可配置，见 §7）。
+- **防未来函数（Lookahead Bias）**：用第 N 根 K 线收盘价判定的信号，最早只能在下一根开盘价成交。回测若按本根收盘成交，收益系统性虚高。引擎默认执行此规则（成交模型可配置，见 `7）。
 - **手续费与滑点**计入回测，否则短线策略收益全是假的。
 - **信号触发语义**：条件「MA5 > MA20」是持续满足（Level），「MA5 上穿 MA20」是瞬间触发（Edge/Cross）。两者结果完全不同，条件模型必须区分。
 - **同 bar 冲突仲裁**：同一根 K 线同时满足入场与止损、或同时满足多/空入场时，必须有明确优先级（建议：退出 > 反手 > 入场）。
@@ -85,7 +87,7 @@
 1. **策略定义是纯数据**（JSON），不含代码即可表达完整逻辑；脚本只是可选的表达方式。
 2. **评估核心是纯函数**：`Step(state, barCtx, now) → events`，无 IO、无全局状态。回测和实盘共用它喂不同数据源。
 3. **一切可扩展点都是注册表**：指标、退出类型、插件条件统一 `Register*` 自注册，核心引擎对新类型零修改（开闭原则，延续现有 Rule 接口的思路并系统化）。
-4. **兼容层**：现有 4 条规则 + 全局阈值自动编译成一个内置策略定义（见 §10），行为等价。
+4. **兼容层**：现有 4 条规则 + 全局阈值自动编译成一个内置策略定义（见 `10），行为等价。
 
 ## 4. 策略定义模型（Strategy Definition）
 
@@ -109,7 +111,7 @@
       "name": "金叉开多",
       "side": "LONG",                            // LONG | SHORT | BOTH
       "priority": 10,
-      "when": { /* 条件树，见 §5 */ },
+      "when": { /* 条件树，见 `5 */ },
       "cooldownMin": 10,
       "note": ""
     }
@@ -170,7 +172,7 @@
 
 求值器对条件树递归求值；支持短路、支持 `explain`（返回「哪条原子条件不满足」的结构化解释，供前端调试面板展示「为什么没进场」——这是用户调策略时最需要的功能）。
 
-### 5.3 两种表达方式（选型问题，见 §12）
+### 5.3 两种表达方式（选型问题，见 `12）
 
 - **方式 A（推荐一期）：可视化条件组**。条件树=前端编辑器的直接数据结构，指标/算符/参数全部下拉选择，零代码、全校验，普通用户可用。
 - **方式 B：表达式脚本**。引入表达式引擎（如 `expr-lang/expr`），条件写成字符串：
@@ -201,7 +203,7 @@
 
 增量计算：实盘逐 bar 评估时全量重算 O(n) 可能浪费，但当前 1m bar 数（回填 65 分钟）量级下可接受；接口预留 `ComputeAt(candles, i)` 增量形式，二期优化。
 
-**数据平面统一**：策略以 timeframe 为单位评估在 K 线上。实盘侧由现有 tick→1m candle 聚合（Engine 已有 `Candles1m`）并按需重采样到策略 timeframe（1m 直达，5m/15m/1h 由 1m bar 重采样）；回测侧直接使用 Klines 接口数据。快照类指标作为附加上下文注入 Context（见 §7）。
+**数据平面统一**：策略以 timeframe 为单位评估在 K 线上。实盘侧由现有 tick→1m candle 聚合（Engine 已有 `Candles1m`）并按需重采样到策略 timeframe（1m 直达，5m/15m/1h 由 1m bar 重采样）；回测侧直接使用 Klines 接口数据。快照类指标作为附加上下文注入 Context（见 `7）。
 
 ## 7. 评估引擎与仓位状态机
 
@@ -264,7 +266,7 @@ func (e *Engine) Step(st *State, bars []Candle, idx int, ctx Context) []Event
 
 ## 11. 持久化与 API
 
-- **存储**：`configs/strategies/<id>.json` 一策略一文件（目录 `BT_STRATEGIES_DIR` 可配，默认 `configs/strategies`）。选文件而非 DB 的理由：现有系统为单机 JSONL 账本、配置亦为文件，文件策略天然可 git 管理、可手工编辑、可整目录备份迁移。`StrategyStore` 接口预留，后续换 PG 实现不动上层。
+- **策略存储**通过 `StrategyStore` 读写 SQLite。首次导入 `configs/strategies/*.json` 后，定义与历史版本保存在 `strategies` 和 `strategy_versions` 中。`strategy_instances` 记录各账户对某个版本的启用选择。各账户独立启停，单独切换开关不产生新版本。其他账户仍启用同一版本时禁止覆盖或删除定义。需要不同参数时可另存新策略。已有仓位的退出继续按冻结版本执行。
 - **API**：
   - `GET /api/strategies` 列表（摘要：名称/版本/启用/timeframe/规则数）
   - `GET /api/strategies/:id` 详情
@@ -275,7 +277,7 @@ func (e *Engine) Step(st *State, bars []Candle, idx int, ctx Context) []Event
   - `POST /api/strategies/:id/enabled` 启用/停用实盘
   - `POST /api/strategies/import` / `GET /api/strategies/:id/export` 导入导出 JSON
   - `POST /api/strategies/validate` 保存前校验，返回字段级错误定位
-  - `POST /api/backtests` 回测（见 §8）
+  - `POST /api/backtests` 回测（见 `8）
   - `GET /api/indicators` 指标元数据（供前端生成下拉与参数表单）
 - **校验器**：引用完整性（指标名/算符存在）、参数域（period ≥1 等）、规则非空、退出值合理性（止盈止损互斥模式等），错误结构化到字段路径。
 
@@ -326,5 +328,4 @@ func (e *Engine) Step(st *State, bars []Candle, idx int, ctx Context) []Event
 2. **执行范围**：同一纯函数状态机同时驱动回测与实盘信号，策略级 `enabled` 配置开关（实盘）；
    回测始终可用（含未保存的内联定义试跑）。
 3. **作用域**：两种都支持——`universe` 监控池扫描（实盘默认）+ `symbol` 单币种（图表盯盘/回测）。
-4. **存储**：`configs/strategies/<id>.json` 文件（单机系统最贴合，可 git 管理、可手工编辑），
-   上层只依赖 `StrategyStore` 接口，将来换 DB 实现不动调用方。
+4. **存储**通过 `StrategyStore` 接入 SQLite。详见[账户、策略迁移与备份](SQLITE_ACCOUNTS.md)。

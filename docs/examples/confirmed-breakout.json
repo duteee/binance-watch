@@ -1,0 +1,86 @@
+{
+  "id": "confirmed-breakout",
+  "name": "放量突破 · 回踩确认",
+  "version": 1,
+  "description": "5 分钟线放量突破前 20 根高点，等待回踩快线，再收回快线。示例用于演示条件组合与逐步确认。",
+  "enabled": false,
+  "timeframe": "5m",
+  "scope": {
+    "type": "universe"
+  },
+  "params": {
+    "fast": 10,
+    "slow": 20,
+    "ratio": 1.5
+  },
+  "entryRules": [
+    {
+      "id": "breakout",
+      "name": "突破后回踩",
+      "side": "LONG",
+      "priority": 10,
+      "cooldownMin": 10,
+      "when": {
+        "all": [
+          {
+            "expr": "idx >= max($fast, $slow) && upTrend && strongVolume"
+          },
+          {
+            "atom": {
+              "indicator": "close",
+              "op": "gt",
+              "rightBarsAgo": 1,
+              "value": {
+                "indicator": {
+                  "indicator": "highest",
+                  "params": {
+                    "window": "$slow"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "name": "回踩快线",
+          "withinBars": 6,
+          "whenExpr": "low <= fastLine"
+        },
+        {
+          "name": "重新站稳",
+          "withinBars": 3,
+          "whenExpr": "upTrend && close > fastLine"
+        }
+      ]
+    }
+  ],
+  "exits": {
+    "stopLoss": {
+      "mode": "percent",
+      "value": 2
+    },
+    "scaleOut": [
+      {
+        "atPct": 3,
+        "fraction": 0.5
+      }
+    ],
+    "onSignalExpr": "(scaledOut(1) && close < fastLine) || (barsHeld >= 12 && pnlPct < 0)"
+  },
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 2000
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": false
+  },
+  "filters": {},
+  "variables": {
+    "fastLine": "ma($fast)",
+    "upTrend": "fastLine > ma($slow)",
+    "strongVolume": "volumeRatio($slow) >= $ratio"
+  }
+}
