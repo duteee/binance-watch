@@ -1,0 +1,104 @@
+{
+  "id": "permanent-reversal",
+  "name": "涨幅 20% · 首次开多与双向循环",
+  "description": "本根 5 分钟线收盘较开盘上涨至少 20% 时永久激活，可在同根金叉开多。首次多单成交后，MA5 下穿 MA20 反手开空，上穿再反手开多。示例未设置独立止损。",
+  "version": 1,
+  "enabled": false,
+  "timeframe": "5m",
+  "scope": {
+    "type": "symbol",
+    "symbols": [
+      "BTCUSDT"
+    ]
+  },
+  "activation": {
+    "permanent": true,
+    "firstSide": "LONG",
+    "entrySide": "NONE",
+    "whenExpr": "close >= open * 1.2"
+  },
+  "entryRules": [
+    {
+      "id": "golden",
+      "name": "MA5 上穿 MA20",
+      "side": "LONG",
+      "priority": 10,
+      "cooldownMin": 0,
+      "when": {
+        "atom": {
+          "indicator": "ma",
+          "params": {
+            "period": 5
+          },
+          "op": "crossUp",
+          "value": {
+            "indicator": {
+              "indicator": "ma",
+              "params": {
+                "period": 20
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "death",
+      "name": "MA5 下穿 MA20",
+      "side": "SHORT",
+      "priority": 10,
+      "cooldownMin": 0,
+      "when": {
+        "atom": {
+          "indicator": "ma",
+          "params": {
+            "period": 5
+          },
+          "op": "crossDown",
+          "value": {
+            "indicator": {
+              "indicator": "ma",
+              "params": {
+                "period": 20
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "workflow": {
+    "states": [
+      "等待首多",
+      "等待死叉",
+      "等待金叉"
+    ],
+    "initial": "等待首多",
+    "routes": [
+      {
+        "ruleId": "golden",
+        "from": [
+          "等待首多",
+          "等待金叉"
+        ],
+        "to": "等待死叉"
+      },
+      {
+        "ruleId": "death",
+        "from": [
+          "等待死叉"
+        ],
+        "to": "等待金叉"
+      }
+    ]
+  },
+  "exits": {},
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 100
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": true
+  }
+}

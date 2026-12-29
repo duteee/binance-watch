@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 
+	"binance-trader/internal/modelsignal"
+
 	"github.com/expr-lang/expr/ast"
 )
 
@@ -115,7 +117,24 @@ var numericFunctions = map[string]func(float64) float64{
 }
 
 func (b *formulaBuilder) call(node *ast.Node, name string, args []ast.Node) error {
+	if len(args) > 0 {
+		if _, str := args[0].(*ast.StringNode); str {
+			switch name {
+			case "changePct", "highest", "lowest", "volumeRatio":
+				return b.eventWindow(node, name, args)
+			}
+		}
+	}
 	switch name {
+	case "feature":
+		if len(args) == 1 {
+			if key, ok := args[0].(*ast.StringNode); ok && modelsignal.ValidName(key.Value) {
+				return b.eventField(node, name, key.Value)
+			}
+		}
+		return fmt.Errorf("feature expects a quoted feature name")
+	case "sustained", "occurred", "cooldown":
+		return b.eventTime(node, name, args)
 	case "crossUp", "crossDown":
 		if len(args) != 2 {
 			return fmt.Errorf("%s expects two operands", name)
@@ -301,6 +320,7 @@ func (b *formulaBuilder) seriesArgument(node ast.Node) (*formulaSeries, error) {
 			if v.holder.needsPosition || v.holder.needsSnapshot || len(v.holder.inputs) > 0 || v.prog.Node().Type().Kind() != reflect.Float64 {
 				return nil, fmt.Errorf("%s must be a numeric formula based on K lines only", id.Value)
 			}
+			b.holder.inheritHistory(v.holder.historyPlan)
 			return b.intern(&formulaSeries{key: "@variable:" + id.Value, name: id.Value, variable: v})
 		}
 	}
@@ -355,11 +375,7 @@ func (b *formulaBuilder) series(name string, args []ast.Node) (*formulaSeries, e
 		return nil, err
 	}
 	key := d.Name + "|" + paramKey(params)
-	// 递推指标只取最小窗口时每根都会从种子重新开始，例如 EMA 将一直等于 SMA。
-	switch d.Name {
-	case "ema", "macd", "rsi", "kdj", "atr", "atrEma":
-		b.holder.seedBars = max(b.holder.seedBars, 10*fullWindow(d.Name, params, out.index))
-	}
+	b.holder.noteIndicator(d.Name, params, out.index)
 	return b.intern(&formulaSeries{key: key, name: d.Name, params: params, output: out.index})
 }
 

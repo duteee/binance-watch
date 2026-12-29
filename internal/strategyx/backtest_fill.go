@@ -8,9 +8,42 @@ import (
 
 // backtestFill 只保留模拟成交事实。逐笔止损、确认、反手仍由 State 和 Engine 处理。
 type backtestFill struct {
+	signalMS                   int64
 	index                      int
 	qty, openedQty, openingFee float64
+	riskBudget, realized       float64
+	firstNotional, funding     float64
 	ruleName, detail           string
+}
+
+// Compare the combined net result of every exit leg with the budget at
+// entry. A scale-out is not a new trade with its own risk allowance.
+type riskBudgetReport struct {
+	breaches int
+	worst    float64
+}
+
+func (f *backtestFill) setRiskBudget(s Sizing, equity float64) {
+	if s.Mode == "riskPct" {
+		f.riskBudget = equity * (s.Value / 100)
+	}
+}
+
+func (r *riskBudgetReport) observe(f backtestFill) {
+	if f.qty > 0 || f.riskBudget <= 0 {
+		return
+	}
+	if multiple := -f.realized / f.riskBudget; multiple > 1+1e-12 {
+		r.breaches++
+		r.worst = max(r.worst, multiple)
+	}
+}
+
+func (r riskBudgetReport) warnings(existing []string) []string {
+	if r.breaches == 0 {
+		return existing
+	}
+	return append(existing, fmt.Sprintf("有 %d 笔已平仓交易的净亏损超过入场时的风险预算，最大为预算的 %.2f 倍。按同一仓位合并分批退出并计入手续费", r.breaches, r.worst))
 }
 
 func newBacktestFill(e Event, index int, notional, price, feeRate float64) backtestFill {
@@ -19,7 +52,7 @@ func newBacktestFill(e Event, index int, notional, price, feeRate float64) backt
 		name = e.RuleID
 	}
 	qty := notional / price
-	return backtestFill{index: index, qty: qty, openedQty: qty, openingFee: notional * feeRate, ruleName: name, detail: e.Detail}
+	return backtestFill{index: index, qty: qty, openedQty: qty, openingFee: notional * feeRate, firstNotional: notional, ruleName: name, detail: e.Detail, signalMS: e.TimeMS}
 }
 
 func backtestPrice(price, slip float64, buy bool) float64 {
@@ -46,7 +79,9 @@ func (f *backtestFill) close(pos *PosState, exitIdx int, ts int64, price, frac, 
 	gross := f.gross(pos, qty, price)
 	openFee := f.openingFee * (qty / f.openedQty)
 	closeFee := qty * price * feeRate
-	pnl := gross - openFee - closeFee
+	funding := f.funding * (qty / f.qty)
+	f.funding -= funding
+	pnl := gross - openFee - closeFee + funding
 	entryReason := ReasonSignal
 	if pos.RuleID == ActivationRuleID {
 		entryReason = ReasonActivation
@@ -63,12 +98,13 @@ func (f *backtestFill) close(pos *PosState, exitIdx int, ts int64, price, frac, 
 		held++
 	}
 	f.qty -= qty
+	f.realized += pnl
 	return Trade{
 		Side: pos.Side, RuleID: pos.RuleID, RuleName: f.ruleName,
 		EntryTime: pos.EntryTime, EntryIndex: f.index, EntryPrice: pos.EntryPrice,
 		ExitTime: ts, ExitIndex: exitIdx, ExitPrice: price, Qty: qty, EntryNotional: notional,
 		EntryReason: entryReason, EntryDetail: entryDetail, ExitReason: reason, ExitDetail: detail,
-		PnL: pnl, PnLPct: pctOf(pnl, notional), Fees: openFee + closeFee, BarsHeld: held,
+		PnL: pnl, PnLPct: pctOf(pnl, notional), Fees: openFee + closeFee, Funding: funding, BarsHeld: held,
 	}, notional + gross - closeFee
 }
 
@@ -91,11 +127,28 @@ func (m *MarketData) historicalQuote(key SeriesKey, asOf int64) *float64 {
 
 type poolGate struct{ outside bool }
 
+// 主周期开盘时间的闭区间，零值表示不限制该端。
+func replayBars(bars []model.Candle, first, last int64) []model.Candle {
+	for first > 0 && len(bars) > 0 && bars[0].TS < first {
+		bars = bars[1:]
+	}
+	for last > 0 && len(bars) > 0 && bars[len(bars)-1].TS > last {
+		bars = bars[:len(bars)-1]
+	}
+	return bars
+}
+
 // RestartWindow 切换到断档后的连续窗口。评估下标从零开始，冷却和持仓时间仍按实际经过的周期数计算。
 func (st *State) RestartWindow(delta int) {
+	for key := range st.streams {
+		st.ResetEventStream(key.kind)
+	}
 	st.ResetArmed()
-	st.LastEvalIdx, st.ActiveUntilIdx, st.ActivatedIdx = -1, -1, -1
-	st.lastEvalTime, st.ActivatedAt, st.ActivatedPrice = 0, 0, 0
+	st.LastEvalIdx, st.lastEvalTime = -1, 0
+	st.clearActivationWindow()
+	if st.bound != nil {
+		st.alignActivation(-1, st.Memory.ActiveUntil)
+	}
 	st.LastEntryIdx -= delta
 	for name, index := range st.RuleLastIdx {
 		st.RuleLastIdx[name] = index - delta
@@ -114,10 +167,11 @@ func (g *poolGate) restriction(st *State, row PoolSnapshot) string {
 		g.outside = false
 		return ""
 	}
-	// 移出后再次入选须重新激活和确认。原持仓仍可触发独立退出。
+	// 旧策略移出后须重新激活。带记忆的策略保留状态，但不允许在池外开仓。
 	g.outside = true
-	st.ActiveUntilIdx, st.ActivatedIdx = -1, -1
-	st.ActivatedAt, st.ActivatedPrice = 0, 0
+	if st.bound == nil {
+		st.clearActivationWindow()
+	}
 	if st.Position == nil {
 		st.ResetArmed()
 	}

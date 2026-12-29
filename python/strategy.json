@@ -1,0 +1,44 @@
+{
+  "id": "python_momentum",
+  "name": "Python 动量示例",
+  "version": 1,
+  "enabled": false,
+  "timeframe": "1m",
+  "scope": {
+    "type": "symbol",
+    "symbols": [
+      "BTCUSDT"
+    ]
+  },
+  "entryRules": [
+    {
+      "id": "momentum_long",
+      "name": "模型动量上升",
+      "side": "LONG",
+      "priority": 1,
+      "trigger": {
+        "type": "external",
+        "model": "momentum"
+      },
+      "whenExpr": "feature(\"score\") > 0.7",
+      "cooldownMin": 5
+    }
+  ],
+  "exits": {
+    "trigger": {
+      "type": "external",
+      "model": "momentum"
+    },
+    "onSignalExpr": "feature(\"score\") < 0.3",
+    "stopLoss": {
+      "mode": "percent",
+      "value": 2
+    }
+  },
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 20
+    }
+  }
+}

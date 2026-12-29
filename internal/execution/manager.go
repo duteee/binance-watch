@@ -484,6 +484,7 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 	}
 	bid, ask := m.mkt.BidAsk(sig.Symbol)
 	var available, bookQty float64
+	var remote []model.ExchangePosition
 	if sig.Side != "LONG" && sig.Side != "SHORT" {
 		return nil, fmt.Errorf("交易方向无效")
 	}
@@ -492,6 +493,13 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 	}
 	if b, ok := m.broker.(*BinanceBroker); ok && (!b.entryAllowed(automatic) || automatic && sig.StrategyID == "") {
 		return nil, fmt.Errorf("当前账户未授权此开仓操作")
+	}
+	if sig.IsAdd() && m.broker.Mode() == "live" {
+		var err error
+		remote, err = m.broker.FetchPositions(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("加仓前无法核对交易所持仓: %w", err)
+		}
 	}
 	if b, ok := m.broker.(*BinanceBroker); ok && b.cfg.Binance.LiveTrading {
 		if m.Halted() {
@@ -536,7 +544,7 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 
 	in, err := m.reserveEntry(RiskContext{
 		Sig: sig, Bid: bid, Ask: ask, RefPrice: ref, RequestedUSDT: usdtOverride,
-	}, available, bookQty)
+	}, available, bookQty, remote)
 	if err != nil {
 		m.RecordAudit(model.AuditEvent{
 			Kind:       "ENTRY_REJECTED",
@@ -559,24 +567,35 @@ func (m *Manager) openSignal(ctx context.Context, sig model.Signal, usdtOverride
 
 // Quotes and balances may take seconds. Size from the current limits and
 // symbol rules only after that I/O, alongside the durable reservation.
-func (m *Manager) reserveEntry(rc RiskContext, available, bookQty float64) (model.OrderIntent, error) {
+func (m *Manager) reserveEntry(rc RiskContext, available, bookQty float64, remote []model.ExchangePosition) (model.OrderIntent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rollDayLocked()
 	sig := rc.Sig
 	rc.Cfg = m.cfg()
 	rc.Meta, rc.HasMeta = m.meta(sig.Symbol)
-	if rc.Meta.ExitOnly || (!rc.HasMeta && rc.Cfg.Binance.LiveTrading) || (sig.Universe != "" && sig.Universe != rc.Cfg.Market.Universe) {
+	if rc.Meta.ExitOnly || EntryExcluded(rc.Cfg.Market.ExcludeSymbols, sig.Symbol, rc.Meta.BaseAsset) ||
+		(!rc.HasMeta && rc.Cfg.Binance.LiveTrading) || (sig.Universe != "" && sig.Universe != rc.Cfg.Market.Universe) {
 		return model.OrderIntent{}, fmt.Errorf("标的已移出可开仓范围")
 	}
 	if b, ok := m.broker.(*BinanceBroker); ok && b.cfg.Binance.LiveTrading && !tradable(rc.Meta) {
 		return model.OrderIntent{}, fmt.Errorf("交易规则缺失或不可交易")
 	}
-	m.checkLimitsLocked(rc.Cfg)
 	rc.BrokerMode = m.broker.Mode()
-	rc.Halted = m.blockedLocked() || m.closing[sig.Symbol]
 	rc.OpenPositions = len(m.positions)
-	_, rc.HasSymbol = m.positions[sig.Symbol]
+	p := m.positions[sig.Symbol]
+	rc.HasSymbol = p != nil
+	rc.scaleIn = sig.IsAdd()
+	mark := rc.Bid
+	if sig.Side == "SHORT" {
+		mark = rc.Ask
+	}
+	if rc.scaleIn && sig.MatchesScaleIn(p, false) && positive(mark) && !m.closing[sig.Symbol] {
+		// Use the same fresh quote for the original exposure and the new risk.
+		refreshPosition(p, mark)
+	}
+	m.checkLimitsLocked(rc.Cfg)
+	rc.Halted = m.blockedLocked() || m.closing[sig.Symbol]
 	rc.Cash = m.ledger.Cash()
 	if available > 0 {
 		rc.Cash = min(available, rc.Cash)
@@ -587,10 +606,23 @@ func (m *Manager) reserveEntry(rc RiskContext, available, bookQty float64) (mode
 	if err := m.risk.Evaluate(&rc); err != nil {
 		return model.OrderIntent{}, err
 	}
+	grossIncrease := rc.ResolvedNotional
+	if rc.scaleIn {
+		if p == nil {
+			return model.OrderIntent{}, fmt.Errorf("加仓原仓已不存在")
+		}
+		if err := CheckScaleIn(sig, p, rc.ResolvedNotional, rc.Equity, mark, p.Qty*p.EntryPrice); err != nil {
+			return model.OrderIntent{}, err
+		}
+		if rc.BrokerMode == "live" && !m.matchesRemoteLocked(p, remote) {
+			return model.OrderIntent{}, fmt.Errorf("交易所持仓与原仓不一致，禁止加仓")
+		}
+		grossIncrease += p.Qty * max(0, max(rc.RefPrice, rc.LimitPrice)-max(p.EntryPrice, p.CurrentPrice))
+	}
 	if bookQty > 0 && rc.ResolvedQty > bookQty {
 		return model.OrderIntent{}, fmt.Errorf("买卖一可成交数量不足")
 	}
-	if err := m.grossLimitLocked(rc.Cfg, rc.ResolvedNotional); err != nil {
+	if err := m.grossLimitLocked(rc.Cfg, grossIncrease); err != nil {
 		return model.OrderIntent{}, err
 	}
 	in := model.OrderIntent{Symbol: sig.Symbol, Kind: "OPEN", Qty: rc.ResolvedQty, RefPrice: rc.RefPrice, TickSize: rc.Meta.TickSize, Signal: sig, Side: orderSideForOpen(sig.Side), Reason: string(sig.Type)}
@@ -741,7 +773,7 @@ func (m *Manager) Positions() []model.Position {
 	defer m.mu.Unlock()
 	out := make([]model.Position, 0, len(m.positions))
 	for _, p := range m.positions {
-		out = append(out, *p)
+		out = append(out, p.Clone())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].EntryTS.Before(out[j].EntryTS) })
 	return out

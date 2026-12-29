@@ -278,21 +278,29 @@ func decodeRuntime(b []byte) (*model.RuntimeState, error) {
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
 	}
-	seen := make(map[string]bool, len(st.Positions))
+	seen := make(map[string]*model.Position, len(st.Positions))
 	for symbol, dust := range st.SpotDust {
 		if symbol == "" || dust.Cost <= 0 || dust.Qty <= 0 {
 			return nil, fmt.Errorf("单市场账本零散余额异常")
 		}
 	}
-	for _, p := range st.Positions {
-		if p.Symbol == "" || p.Qty <= 0 || seen[p.Symbol] || p.EntryPrice <= 0 || p.Side != "LONG" && p.Side != "SHORT" {
+	for i := range st.Positions {
+		p := &st.Positions[i]
+		if p.Symbol == "" || p.Qty <= 0 || seen[p.Symbol] != nil || p.EntryPrice <= 0 || p.Side != "LONG" && p.Side != "SHORT" {
 			return nil, fmt.Errorf("单市场账本持仓缺失、重复或无效")
 		}
-		seen[p.Symbol] = true
+		seen[p.Symbol] = p
 	}
 	for key, in := range st.Pending {
-		opening := in.Kind == "OPEN" && !seen[key]
-		closing := (in.Kind == "CLOSE" || in.Kind == "SCALE") && seen[key]
+		p := seen[key]
+		opening := in.Kind == "OPEN" && p == nil
+		closing := (in.Kind == "CLOSE" || in.Kind == "SCALE") && p != nil
+		if in.Signal.IsAdd() {
+			closing = false
+			opening = in.Kind == "OPEN" && in.Signal.MatchesScaleIn(p, false) &&
+				in.ClientID != p.EntryClientID && in.Universe == p.Universe &&
+				(in.Side == "BUY" && p.Side == "LONG" || in.Side == "SELL" && p.Side == "SHORT")
+		}
 		if key == "" || in.Symbol != key || in.ClientID == "" || in.Qty <= 0 || !opening && !closing {
 			return nil, fmt.Errorf("单市场账本未决委托与持仓不符")
 		}

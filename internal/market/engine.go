@@ -534,6 +534,34 @@ func (e *Engine) HistorySpanSeconds(symbol string) int64 {
 	return 0
 }
 
+// RecentPrice refuses to price a timer or external signal from an old ticker.
+func (e *Engine) RecentPrice(symbol string, now time.Time, maxAge time.Duration) (float64, bool) {
+	s := e.seriesOf(symbol)
+	if s == nil {
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.points) == 0 {
+		return 0, false
+	}
+	p := s.points[len(s.points)-1]
+	age := now.Sub(p.TS)
+	return p.Price, p.Price > 0 && age >= -2*time.Second && age <= maxAge
+}
+
+// EventSnapshot reads only the metadata used by filters and live expressions.
+// Building the scanner's volatility and radar history for every trade is O(n).
+func (e *Engine) EventSnapshot(symbol string) (model.Snapshot, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	m, ok := e.metas[symbol]
+	spread, hasSpread := bookSpread(e.bids[symbol], e.asks[symbol])
+	return model.Snapshot{Symbol: symbol, ExitOnly: m.ExitOnly, ContractType: m.ContractType, SpreadPct: spread, HasSpread: hasSpread,
+		QuoteVolume24h: m.QuoteVolume24h, HasQuoteVolume24h: m.HasQuoteVolume24h || m.QuoteVolume24h > 0,
+		Change24hPct: m.PriceChange24h, HasChange24h: m.HasChange24h || m.PriceChange24h != 0}, ok
+}
+
 func (e *Engine) Price(symbol string) (float64, bool) {
 	s := e.seriesOf(symbol)
 	if s == nil {
@@ -648,7 +676,7 @@ func (e *Engine) Snapshot(symbol string, now time.Time, volWindowMin int, window
 		remain = int64(coolUntil.Sub(now).Seconds())
 	}
 	return model.Snapshot{
-		Symbol: symbol, Price: st.last, ExitOnly: meta.ExitOnly,
+		Symbol: symbol, Price: st.last, ExitOnly: meta.ExitOnly, ContractType: meta.ContractType,
 		Radar:               st.radar.current(rules, now),
 		VolumeAlert:         rules.volume > 0 && st.volumeRatio >= rules.volume,
 		Changes:             changes,

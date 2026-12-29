@@ -47,6 +47,13 @@ func accessGuard(token string, liveEnabled bool, auth *control.Store) echo.Middl
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			r := c.Request()
+			if modelEndpoint(c) {
+				// Only these handlers authenticate an independent model credential.
+				return next(c)
+			}
+			if isModelToken(bearer(r)) {
+				return jsonErr(c, 403, control.ErrDenied.Error())
+			}
 			if r.URL.Path == "/api/health" {
 				return next(c)
 			}

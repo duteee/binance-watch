@@ -19,6 +19,7 @@ import (
 	"binance-trader/internal/execution"
 	"binance-trader/internal/market"
 	"binance-trader/internal/model"
+	"binance-trader/internal/modelsignal"
 	"binance-trader/internal/monitoring"
 	"binance-trader/internal/notify"
 	"binance-trader/internal/portfolios"
@@ -188,6 +189,12 @@ func run(args ...string) error {
 	}
 	defer poolHistory.Close()
 	srv := api.NewServer(cfgMgr, eng, mgr, st, hub, broker)
+	modelStore, err := modelsignal.New(db.SQL())
+	if err != nil {
+		return fmt.Errorf("模型授权初始化失败，%w", err)
+	}
+	modelStore.OnSignal(runners.modelSignal)
+	srv.SetModelSignals(modelStore)
 	srv.SetControl(auth, cfg.Binance.LiveTrading || cfg.Execution.Mode == trading.Demo || *pairLive)
 	cfgMgr.SetRuntime("binance")
 
@@ -258,6 +265,7 @@ func run(args ...string) error {
 	}()
 
 	feeds := newFeedRunner(cfgMgr, eng, mgr, srv)
+	feeds.clocks = runners
 	if multi {
 		feeds.running = accounts.Running
 	}
@@ -331,11 +339,12 @@ func run(args ...string) error {
 		}()
 	}
 
-	// 策略运行器：装载已启用策略在已收盘 bar 上评估（回测/实盘共用 strategyx 状态机），
-	// 取代旧内联规则循环；内置默认策略行为与改造前等价。
+	// 每个账户独立管理策略会话，主周期收盘和显式事件共用后端执行通道。
 	writers.Add(1)
 	go func() { defer writers.Done(); feeds.run(ctx) }()
 	if multi {
+		writers.Add(1)
+		go func() { defer writers.Done(); runners.backgroundFeeds(ctx, cfgMgr) }()
 		accounts.Start(func(session *portfolios.Session) func() {
 			r := newLiveRunner(eng, session.Desk, session.Journal, hub, nt, cfgMgr, session.Strategies)
 			r.marketSource = feeds.strategySource
@@ -420,6 +429,9 @@ func run(args ...string) error {
 		accounts.Close()
 	}
 	writers.Wait()
+	if runner, ok := runners.byID.Load("legacy"); ok {
+		runner.(*liveRunner).drainSettledMemory()
+	}
 	slog.Info("server stopped")
 	return nil
 }

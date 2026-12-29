@@ -1,6 +1,6 @@
 import type {
-  ActiveTarget, AppConfig, AuditEvent, BacktestResult, Candle, IndicatorMeta, MembershipCoverage, PortfolioRequest, PortfolioResult,
-  LogEntry, Order, Position, RadarHistory, Signal, Snapshot, Status, StrategyDef, TerminalFrame, TradeRecord,
+  ActiveTarget, AppConfig, AuditEvent, BacktestResult, Candle, EventReplay, IndicatorMeta, MembershipCoverage, PortfolioRequest, PortfolioResult,
+  LogEntry, ModelGrant, ModelScope, Order, Position, RadarHistory, Signal, Snapshot, Status, StrategyDef, TerminalFrame, TradeRecord,
 } from "./types";
 import { clientLog } from "./logger.ts";
 import { useStore } from "./store.ts";
@@ -83,7 +83,7 @@ async function request<T>(path: string, init?: RequestInit) {
       throw new Error("全平响应账户版本不匹配，请刷新核对原账户");
     }
     // 账户管理请求涉及私密凭据，错误响应不得进入终端日志。
-    if (!/^\/api\/(accounts|notifications|control)(\/|$)/.test(path)) logHttpFailure(path, r.status, msg);
+    if (!/^\/api\/(accounts|notifications|control|models)(\/|$)/.test(path)) logHttpFailure(path, r.status, msg);
     throw new APIError(r.status, msg, closeResult);
   }
   const data = (await r.json()) as T;
@@ -172,6 +172,10 @@ export const api = {
   logs: (limit = 500) => req<LogEntry[]>("/api/logs?limit=" + limit),
   // 策略库
   strategies: () => req<StrategyDef[]>("/api/strategies"),
+  modelGrants: () => req<ModelGrant[]>("/api/models"),
+  grantModel: (scope: ModelScope) =>
+    req<{ grant: ModelGrant; token: string }>("/api/models", { method: "POST", body: JSON.stringify(scope) }),
+  revokeModel: (id: string) => req<{ ok: boolean }>("/api/models/" + encodeURIComponent(id), { method: "DELETE" }),
   strategy: (id: string) => req<StrategyDef>("/api/strategies/" + encodeURIComponent(id)),
   createStrategy: (def: StrategyDef) =>
     req<StrategyDef>("/api/strategies", { method: "POST", body: JSON.stringify(def) }),
@@ -200,6 +204,8 @@ export const api = {
     strategyId?: string; strategy?: StrategyDef; universe: string; symbol: string; interval?: string;
     startTime?: number; endTime?: number; capital?: number; feeRate?: number; slippageBps?: number;
     includeCandles?: boolean;
+    eventReplay?: EventReplay;
+    execution?: PortfolioRequest["execution"];
   }) => req<BacktestResult>("/api/backtests", {
     method: "POST", body: JSON.stringify(body),
     // 图表的自动刷新只为当前视图服务，不占用后台任务名额。

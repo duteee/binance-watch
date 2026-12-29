@@ -34,6 +34,7 @@ type feedRunner struct {
 	mu          sync.RWMutex
 	current     *market.BinanceFeed
 	references  *sharedReferences
+	clocks      *accountRunners
 	epoch       uint64 // Even A → B → A invalidates in-flight strategy data.
 	cancel      context.CancelFunc
 }
@@ -185,6 +186,22 @@ func (r *feedRunner) serve(ctx context.Context, feed *market.BinanceFeed) {
 	stream := target
 	stream.lastWS = &atomic.Int64{}
 	stream.lastWS.Store(time.Now().UnixMilli())
+	if r.clocks != nil {
+		route, _ := r.strategySource()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			feed.RunStrategyWS(ctx, func() []market.QuoteSubscription { return r.clocks.subscriptions(route) }, func(q market.StrategyQuote) {
+				target.apply(func() { r.clocks.publishQuote(route, q) })
+			})
+		}()
+		defer func() {
+			// The main feed watchdog can retire even a healthy strategy socket.
+			// Send the gap after its final quote and before its replacement starts.
+			<-done
+			r.clocks.resetQuotes(route)
+		}()
+	}
 	go feed.RunWS(ctx, stream.OnTick, stream.bookHandler(r.cfg.Get().Market.Universe == "options"),
 		func() []string { return symbolsOf(r.engine.Metas()) },
 		func(s string) { target.apply(func() { r.srv.SetFeed("binance", s) }) })

@@ -1,6 +1,8 @@
 package trading
 
 import (
+	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -11,13 +13,90 @@ import (
 // backgroundSession 随原持仓一起释放。互斥锁只保护该持仓的轮询，
 // 计算指标和提交退出时不用一直持有整个交易台的锁。
 type backgroundSession struct {
-	mu         sync.Mutex
-	entryID    string
-	entryTS    time.Time
-	lastTS     int64
-	state      *strategyx.State
-	retry      *strategyx.Event
-	references map[strategyx.SeriesKey][]model.Candle
+	pollMu      sync.Mutex
+	mu          sync.Mutex
+	entryID     string
+	entryTS     time.Time
+	lastTS      int64
+	state       *strategyx.State
+	retry       *strategyx.Event
+	unsent      *strategyx.Event // 仅记录在撤销剩余开仓单时被挡住的全平信号。
+	references  map[strategyx.SeriesKey][]model.Candle
+	init        sync.Once
+	def         strategyx.FrozenPolicy
+	compiled    *strategyx.CompiledStrategy
+	compileErr  error
+	triggers    []strategyx.Trigger
+	events      *strategyx.State
+	lastTradeMS int64
+	eval        *strategyx.Evaluator
+	linked      *strategyx.MarketData
+	sampleMS    int64
+	primary     []model.Candle
+	lastClose   map[string]int64
+}
+
+// Each position has a single immutable policy. Never borrow a definition
+// from the current library when a strategy changes or becomes disabled.
+func (s *backgroundSession) prepare(p model.Position) error {
+	s.init.Do(func() {
+		if json.Unmarshal(p.ExitPolicy, &s.def) != nil || !p.MatchesFrozenStrategy(s.def.ID, s.def.Version) {
+			s.compileErr = errors.New("无法还原持仓退出策略")
+			return
+		}
+		s.compiled, s.compileErr = strategyx.CompileFrozen(&s.def.Strategy)
+		if s.compileErr != nil {
+			return
+		}
+		s.triggers = s.compiled.Def.ExitTriggers()
+		s.lastClose = map[string]int64{}
+	})
+	return s.compileErr
+}
+
+func (s *backgroundSession) clocks() bool {
+	// 盘中 ATR 依赖最近一根完整主图。每轮检查是否需要换柱，
+	// 避免切到后台后一直等到账户核对才开始准备保护所需的行情。
+	if s.def.Exits.Intrabar {
+		return true
+	}
+	for _, t := range s.triggers {
+		if t.Type == strategyx.TriggerBarClose || t.Type == strategyx.TriggerTimer {
+			return true
+		}
+	}
+	return false
+}
+
+// 两套时钟共用原仓的峰谷，但各自保留触发边沿、确认进度与重试状态。
+// 调用方先核对时间，不能把收盘后的逐笔极值带回先前的收盘判断。
+func mergeObservedPrices(dst *strategyx.PosState, other *strategyx.State) {
+	if other == nil || other.Position == nil {
+		return
+	}
+	dst.Peak = max(dst.Peak, other.Position.Peak)
+	if low := other.Position.Trough; low > 0 && (dst.Trough == 0 || low < dst.Trough) {
+		dst.Trough = low
+	}
+}
+
+func (s *backgroundSession) needsPoll() bool {
+	if s.clocks() {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsent != nil
+}
+
+func (s *backgroundSession) breakTimer() {
+	if s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.events != nil {
+			s.events.ResetEventStream(strategyx.TriggerTimer)
+		}
+	}
 }
 
 // 调用方持有 Desk.mu，身份字段在会话建立后保持不变。
@@ -44,12 +123,15 @@ func (s *backgroundSession) step(cs *strategyx.CompiledStrategy, p model.Positio
 	}
 	held := int((ts + period - p.EntryTS.Unix() + period - 1) / period)
 	st := strategyx.NewState(p.Symbol)
+	st.BindWorkflow(cs.Def)
 	st.RestorePosition(p, idx-held)
 	sameBar := s.state != nil && ts == s.lastTS
 	continuous := s.state != nil && ts == s.lastTS+period
-	if sameBar || continuous {
-		st.Position.Peak = max(st.Position.Peak, s.state.Position.Peak)
-		st.Position.Trough = min(st.Position.Trough, s.state.Position.Trough)
+	if sameBar || continuous || cs.Def.Exits.Intrabar {
+		mergeObservedPrices(st.Position, s.state)
+	}
+	if cs.Def.Exits.Intrabar && s.lastTradeMS > 0 && s.lastTradeMS < (ts+period)*1000 {
+		mergeObservedPrices(st.Position, s.events)
 	}
 	if continuous {
 		// 交易所只返回最近一段 K 线。同一收盘在不同轮询中的下标可能不同。

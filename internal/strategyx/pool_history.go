@@ -123,9 +123,77 @@ func (h *PoolHistory) Symbols(from, to int64) []string {
 
 func (h *PoolHistory) Snapshots() []PoolSnapshot { return slices.Clone(h.rows) }
 
+// EventWindow 按实际生效时间裁剪 [from,to]，保留主周期间的换池和有效期空洞。
+// 成分在构造时已经校验并排序，裁剪后重算并集，避免为区间外的成员请求排名行情。
+func (h *PoolHistory) EventWindow(from, to int64) *PoolHistory {
+	window := &PoolHistory{}
+	if to < from {
+		return window
+	}
+	next := from
+	for _, row := range h.rows {
+		if row.At > to {
+			break
+		}
+		if row.Unknown || row.Until != 0 && row.Until <= from {
+			continue
+		}
+		row.At = max(from, row.At)
+		if row.Until == 0 || row.Until > to+1 {
+			row.Until = to + 1
+		}
+		if next < row.At {
+			window.rows = append(window.rows, PoolSnapshot{At: next, Until: row.At, Unknown: true, Symbols: []string{}})
+		}
+		window.rows = append(window.rows, row)
+		next = row.Until
+	}
+	if next <= to {
+		window.rows = append(window.rows, PoolSnapshot{At: next, Until: to + 1, Unknown: true, Symbols: []string{}})
+	}
+	window.all = window.Symbols(from, to)
+	return window
+}
+
+// HasKnown 包含已知空池。仅有未知记录或有效期空洞时返回 false。
+func (h *PoolHistory) HasKnown(from, to int64) bool {
+	if h == nil || to < from {
+		return false
+	}
+	i := sort.Search(len(h.rows), func(i int) bool { return h.rows[i].At > from })
+	for _, row := range h.rows[max(0, i-1):] {
+		if row.At > to {
+			break
+		}
+		if !row.Unknown && (row.Until == 0 || row.Until > from) {
+			return true
+		}
+	}
+	return false
+}
+
 func (row PoolSnapshot) contains(symbol string) bool {
 	_, ok := slices.BinarySearch(row.Symbols, symbol)
 	return !row.Unknown && ok
+}
+
+// 挂单从信号到成交必须一直在池内，中途移出或记录失效后重新加入不能恢复旧单。
+func (h *PoolHistory) containsThrough(symbol string, from, to int64) bool {
+	i := h.index(from)
+	if i < 0 || to < from {
+		return false
+	}
+	for ; i < len(h.rows); i++ {
+		row := h.rows[i]
+		if row.At > from || !row.contains(symbol) {
+			return false
+		}
+		if row.Until == 0 || row.Until > to {
+			return true
+		}
+		from = row.Until
+	}
+	return false
 }
 
 // QuoteWindow 复用策略的已收盘成交额口径，按连续下标依次调用 Push。

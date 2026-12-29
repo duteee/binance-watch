@@ -1,4 +1,5 @@
-import type { MembershipMode, PoolSnapshot, PortfolioAllocation, PortfolioRequest, StrategyDef } from "./types";
+import type { EventReplay, MembershipMode, PoolSnapshot, PortfolioAllocation, PortfolioRequest, StrategyDef } from "./types";
+import { eventRange, needsReplay, selectedReplay } from "./eventReplay.ts";
 import { BT_RANGE_OPTS, type BtRangeKey } from "./chartData.ts";
 import { draftError, parseSymbols, type PreviewOptions } from "./strategyDraft.ts";
 import { validSymbol } from "./strategyMarket.ts";
@@ -23,6 +24,10 @@ export async function recordedCoverage(universe: string, signal?: AbortSignal) {
 
 // Keep editable input strings and the inactive modes until the user leaves this draft.
 export interface PortfolioForm {
+  execution?: PreviewOptions["execution"];
+  additionalStrategies?: StrategyDef[];
+  eventReplay?: EventReplay;
+  replayTailBars?: number;
   mode: MembershipMode;
   allocation: PortfolioAllocation;
   fixedSymbols: string;
@@ -54,11 +59,13 @@ function parseDate(value: string) {
 
 export function portfolioDefaults(draft: StrategyDef, options: PreviewOptions, now = Math.floor(Date.now() / 1000)): PortfolioForm {
   const allowed = draft.scope.type === "symbol" ? draft.scope.symbols?.join(", ") : "";
-  const symbols = allowed || options.symbol;
+  const symbols = options.eventReplay?.mode === "events" ? [...new Set(options.eventReplay.events.map(e => e.symbol))].join(", ") : allowed || options.symbol;
+  const range = options.eventReplay && eventRange(options.eventReplay, draft.timeframe, options.replayTailBars);
   return {
     mode: "fixed", allocation: "equal", fixedSymbols: symbols, tradeSymbols: allowed ?? "",
     candidates: symbols, snapshots: "", weights: {},
-    range: options.range, start: inputDate(now - 3 * 86400), end: inputDate(now),
+    execution: options.execution, eventReplay: options.eventReplay, replayTailBars: options.replayTailBars, range: range ? "custom" : options.range,
+    start: inputDate(range?.startTime ?? now - 3 * 86400), end: inputDate(range?.endTime ?? now),
     capital: String(options.capital || 100000), feePct: "0.1", slippageBps: "0",
     maxPositions: "0", maxPositionPct: "0", reservePct: "0",
   };
@@ -167,7 +174,13 @@ export function portfolioBody(draft: StrategyDef, form: PortfolioForm, universe:
       return [s, weight];
     }));
   }
+  const strategies = [draft, ...(form.additionalStrategies ?? [])];
+  if (strategies.length > 8 || new Set(strategies.map(s => s.id)).size !== strategies.length ||
+      strategies.some(s => s.timeframe !== draft.timeframe)) throw new Error("请选择同主周期、ID 不重复的策略，合计最多 8 个");
+  for (const s of strategies) selectedReplay(s, form.eventReplay);
   return {
+    additionalStrategies: form.additionalStrategies, execution: form.execution,
+    eventReplay: strategies.some(needsReplay) ? form.eventReplay : undefined,
     strategy: draft, universe, ...portfolioRange(form, draft.timeframe, now), capital,
     // At the API boundary zero means the default fee. -1 requests no fees.
     feeRate: pct === 0 ? -1 : pct / 100, slippageBps, portfolio, membership,

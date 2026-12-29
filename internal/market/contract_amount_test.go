@@ -21,7 +21,7 @@ func TestCoinMAmountFromContractSize(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"symbols":[
-				{"symbol":"BTCUSD_PERP","contractSize":100},
+				{"symbol":"BTCUSD_PERP","contractSize":100,"contractType":"PERPETUAL"},
 				{"symbol":"ETHUSD_PERP","contractSize":"10"},
 				{"symbol":"XUSD_PERP","contractSize":0},
 				{"symbol":"YUSD_PERP","contractSize":"bad"},
@@ -59,6 +59,9 @@ func TestCoinMAmountFromContractSize(t *testing.T) {
 	metas, err := f.DiscoverAll(ctx)
 	if err != nil || len(metas) != 6 {
 		t.Fatal(metas, err)
+	}
+	if metas[0].ContractType != "PERPETUAL" {
+		t.Fatal("contract type lost before funding eligibility check")
 	}
 	for i, m := range metas {
 		if m.HasQuoteVolume24h != (i < 2) || m.QuoteVolume24h != []float64{1100, 0, 0, 0, 0, 0}[i] {

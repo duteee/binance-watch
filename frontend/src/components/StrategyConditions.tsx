@@ -9,6 +9,8 @@ import { Input } from "./ui/input";
 import { Switch } from "./ui/switch";
 import { ConditionEditor, num } from "./ConditionEditor";
 import { ExprInput } from "./ExprInput";
+import { RuleTriggerEditor, TriggerContext } from "./RuleTriggerEditor";
+import { initialMetric, metricExpression } from "../lib/eventRules";
 
 export function ConditionField({
   title, accentColor, optional, lockToggle, initial, visible = true, exit,
@@ -40,7 +42,7 @@ export function ConditionField({
   return (
     <div className="space-y-1.5" style={accentColor ? { borderLeft: "3px solid " + accentColor, paddingLeft: 8 } : undefined}>
       <div className="flex flex-wrap items-center gap-2">
-        {optional && <Switch checked={enabled} disabled={lockToggle} onChange={(active) => {
+        {optional && <Switch aria-label={title} checked={enabled} disabled={lockToggle} onChange={(active) => {
           if (!active) paused.current = { when, whenExpr };
           onChange(optionalCondition(active, paused.current, initial));
         }} />}
@@ -68,13 +70,15 @@ export function ConditionField({
   );
 }
 
-export function EntryConditions({ rule, index, metas, onChange }: {
+export function EntryConditions({ rule, index, metas, onChange, timeframe }: {
   rule: EntryRule;
+  timeframe: string;
   index: number;
   metas: IndicatorMeta[];
   onChange: (patch: Partial<EntryRule>) => void;
 }) {
   const stages = rule.stages ?? [];
+  const suggested = useRef<Condition | undefined>(undefined);
   const confirmed = hasCondition(rule.confirm, rule.confirmExpr);
   const paused = useRef<(ConditionPair & { bars?: number }) | undefined>(undefined);
   // Stages are positional in JSON. Stable editor keys keep both mode drafts attached on reorder.
@@ -88,7 +92,17 @@ export function EntryConditions({ rule, index, metas, onChange }: {
     onChange({ stages: moveItem(stages, i, j) });
   }
   return (
-    <>
+    <TriggerContext.Provider value={rule.trigger}>
+      <RuleTriggerEditor value={rule.trigger} timeframe={timeframe} onChange={trigger => {
+        // Update the initial suggestion as the user tries different event types.
+        const blank = !rule.whenExpr && rule.when && (rule.when === suggested.current ||
+          !rule.trigger && JSON.stringify(rule.when) === JSON.stringify({ atom: defaultAtom() }));
+        const confirmClock = trigger ? rule.confirmClock : undefined;
+        if (blank && trigger?.type !== rule.trigger?.type) {
+          suggested.current = !trigger || trigger.type === "barClose" ? { atom: defaultAtom() } : { expr: metricExpression(initialMetric(trigger.type)) };
+          onChange({ trigger, confirmClock, when: suggested.current });
+        } else onChange({ trigger, confirmClock });
+      }} />
       <ConditionField title="入场规则" when={rule.when} whenExpr={rule.whenExpr} metas={metas}
         defaultExpr="close > ma(20)" onChange={onChange} />
       <div className="border-t border-line pt-2 space-y-2">
@@ -96,7 +110,8 @@ export function EntryConditions({ rule, index, metas, onChange }: {
           <Switch checked={confirmed} onChange={(active) => {
             if (!active) paused.current = { when: rule.confirm, whenExpr: rule.confirmExpr, bars: rule.confirmWithinBars };
             const next = optionalCondition(active, paused.current);
-            onChange({ confirm: next.when, confirmExpr: next.whenExpr, confirmWithinBars: active ? paused.current?.bars ?? 6 : undefined });
+            onChange({ confirm: next.when, confirmExpr: next.whenExpr, confirmWithinBars: active ? paused.current?.bars ?? 6 : undefined,
+              confirmClock: active || stages.length ? rule.confirmClock : undefined });
           }} />
           <span className="text-muted">两阶段确认</span>
           {confirmed && (
@@ -125,7 +140,13 @@ export function EntryConditions({ rule, index, metas, onChange }: {
               ))}
               <span>→ {rule.side === "SHORT" ? "开空" : "开多"}</span>
             </div>
-            <p>每个窗口从上一步命中后的下一根 K 线起算，全部通过才入场，超时重新等待触发。</p>
+            {rule.trigger && <div className="flex items-center gap-2">
+              <Switch aria-label="按事件推进确认" checked={rule.confirmClock === "event"}
+                onChange={v => onChange({ confirmClock: v ? "event" : undefined })} />
+              按事件推进确认
+            </div>}
+            <p>{rule.confirmClock === "event" ? "从下一次有效事件开始检查，同一根 K 线内可连续确认，每次最多一步。窗口仍按主周期计。"
+              : "每个窗口从上一步命中后的下一根主周期 K 线起算，按本规则的触发事件检查。"}全部通过才入场，超时重新等待触发。</p>
           </div>
         )}
         <ConditionField title="二次确认" visible={confirmed} when={rule.confirm} whenExpr={rule.confirmExpr} metas={metas}
@@ -149,7 +170,7 @@ export function EntryConditions({ rule, index, metas, onChange }: {
                 <Button size="icon" variant="ghost" title="下移阶段" disabled={i + 1 === stages.length} onClick={() => move(i, i + 1)}><ArrowDown size={13} /></Button>
                 <Button size="icon" variant="ghost" title="删除阶段" onClick={() => {
                   setKeys(keys.filter((_, j) => j !== i));
-                  onChange({ stages: stages.filter((_, j) => j !== i) });
+                  onChange({ stages: stages.filter((_, j) => j !== i), confirmClock: confirmed || stages.length > 1 ? rule.confirmClock : undefined });
                 }}><Trash2 size={13} /></Button>
               </div>
             </div>
@@ -158,7 +179,7 @@ export function EntryConditions({ rule, index, metas, onChange }: {
           </div>
         ))}
       </div>
-    </>
+    </TriggerContext.Provider>
   );
 }
 

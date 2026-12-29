@@ -227,10 +227,17 @@ func (cs *CompiledStrategy) MarketRequests(symbol string, data *MarketData) []Se
 }
 
 func (cs *CompiledStrategy) MarketRequestsFor(symbols []string, data *MarketData) []SeriesKey {
-	if len(cs.inputs) == 0 || len(symbols) == 0 {
+	if len(cs.inputs) == 0 && len(cs.eventWindows) == 0 || len(symbols) == 0 {
 		return nil
 	}
 	seen := map[SeriesKey]struct{}{}
+	for key := range cs.eventWindows {
+		if key.kind == TriggerBarClose {
+			for _, symbol := range symbols {
+				seen[SeriesKey{marketSymbol(symbol), key.timeframe}] = struct{}{}
+			}
+		}
+	}
 	for _, in := range cs.inputs {
 		if in.ranking == nil {
 			if in.symbol != "" {
@@ -282,6 +289,10 @@ func (cs *CompiledStrategy) UsesMarketUniverse() bool {
 func (cs *CompiledStrategy) ExitMarketPlan() *CompiledStrategy {
 	view := *cs
 	view.inputs = cs.exitInputs
+	if !cs.Def.Position.ReverseOnOpposite {
+		view.eventWindows = nil
+		view.noteEventWindow(cs.Def.Exits.Trigger, cs.exitWindow)
+	}
 	return &view
 }
 
@@ -307,12 +318,7 @@ func FreezePolicy(def *Strategy, data *MarketData) ([]byte, error) {
 }
 
 func (in *marketInput) history(historical bool) int {
-	h := in.program.holder
-	n := max(1, h.history)
-	if h.windowRelative {
-		n = max(n, model.MinuteHistoryLimit)
-	}
-	n = max(n, min(model.MinuteHistoryLimit, n+h.seedBars))
+	n := in.program.holder.bars()
 	minutes := IntervalMinutes(in.timeframe)
 	if min := in.def.Filters.MinQuoteVolume24h; historical && in.ranking != nil && min != nil && *min > 0 && minutes > 0 && 1440%minutes == 0 {
 		n = max(n, 1440/minutes)
@@ -330,7 +336,7 @@ func (in *marketInput) needsDailyVolume() bool {
 }
 
 func (cs *CompiledStrategy) marketHistory(key SeriesKey, historical bool) int {
-	n := 1
+	n := max(1, cs.clockHistory(key.Timeframe))
 	for _, in := range cs.inputs {
 		if historical && key.Timeframe == "1d" && in.needsDailyVolume() {
 			// 第一次取值可能在周日，仍需上一个周一收盘时可见的最后一根日线。

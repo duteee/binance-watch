@@ -7,7 +7,8 @@
 #   make backend    只跑后端（前台，端口 8080）
 #   make frontend   只跑前端（端口 5173，被占用时 Vite 自动顺延）
 #   make build      编译后端二进制 + 构建前端生产包
-#   make verify     go vet + 类型检查 + 全量构建
+#   make verify     Go 静态检查、普通测试和竞态检测 + 类型检查 + 全量构建
+#   make test-race  单独运行全量 Go 竞态检测（需可用的 C 编译器）
 #   make kill       杀掉后端与前端相关进程（占用 8080/5173 端口、binance-trader、vite/esbuild 残留）
 #   make stop       同 kill（全停兼容别名）
 #   make kill-backend / make kill-frontend   按需只杀单端进程
@@ -55,7 +56,9 @@ else
 endif
 
 .DEFAULT_GOAL := up
-.PHONY: up dev backend frontend build build-backend build-frontend         install-frontend verify vet test test-frontend test-qlib stop kill kill-backend kill-frontend clean help
+.PHONY: up dev backend frontend build build-backend build-frontend \
+        install-frontend verify vet test test-race test-frontend test-models test-qlib \
+        stop kill kill-backend kill-frontend clean help
 
 ## 一键启动全栈：先杀老前后端进程，再编译起新后端 + 前台前端
 up: kill build-backend install-frontend
@@ -96,13 +99,21 @@ vet:
 test:
 	$(GO) test ./...
 
+# 只为竞态检测启用 CGO。禁用测试缓存，每次验证都实际执行并发路径。
+test-race: override export CGO_ENABLED := 1
+test-race:
+	$(GO) test -race -count=1 ./...
+
 test-frontend:
-	$(NODE) --test frontend/tests/terminal.test.mjs frontend/tests/chart.test.mjs frontend/tests/strategyDraft.test.mjs frontend/tests/settings.test.mjs
+	$(NODE) --test $(wildcard frontend/tests/*.test.mjs)
+
+test-models:
+	$(PYTHON) -B -m unittest discover -s python -p "test_*.py"
 
 test-qlib:
 	$(PYTHON) -m unittest discover -s binance_qlib -p "test_*.py"
 
-verify: vet test build
+verify: vet test test-race build
 	cd frontend && $(NPM) run typecheck
 	@echo VERIFY_OK
 
@@ -130,7 +141,8 @@ help:
 	@echo "make backend    run backend only, foreground, port 8080"
 	@echo "make frontend   run frontend dev server only"
 	@echo "make build      build backend binary and frontend dist"
-	@echo "make verify     go vet + typecheck + full build"
+	@echo "make verify     go vet + tests + race detection + typecheck + full build"
+	@echo "make test-race  run all Go tests with the race detector (requires a C compiler)"
 	@echo "make kill       kill BOTH backend ($(PORT)) and frontend ($(PORT_FRONTEND) / vite) processes"
 	@echo "make kill-backend / make kill-frontend   kill single service only"
 	@echo "make stop       alias of kill"

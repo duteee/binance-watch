@@ -29,15 +29,19 @@ type PortfolioPoint struct {
 }
 
 type AllocationRecord struct {
-	Time      int64   `json:"time"`
-	Symbol    string  `json:"symbol"`
-	Side      string  `json:"side"`
-	Requested float64 `json:"requestedUsdt"`
-	Allocated float64 `json:"allocatedUsdt"`
-	Reason    string  `json:"reason,omitempty"`
+	StrategyID string  `json:"strategyId,omitempty"`
+	Kind       string  `json:"kind,omitempty"`
+	Time       int64   `json:"time"`
+	Symbol     string  `json:"symbol"`
+	Side       string  `json:"side"`
+	Requested  float64 `json:"requestedUsdt"`
+	Allocated  float64 `json:"allocatedUsdt"`
+	Reason     string  `json:"reason,omitempty"`
 }
 
 type Contribution struct {
+	StrategyID   string  `json:"strategyId,omitempty"`
+	Funding      float64 `json:"fundingUsdt,omitempty"`
 	Symbol       string  `json:"symbol"`
 	PnL          float64 `json:"pnlUsdt"`
 	Fees         float64 `json:"feesUsdt"`
@@ -49,6 +53,8 @@ type Contribution struct {
 }
 
 type PortfolioResult struct {
+	ExecutionReport
+	StrategyIDs       []string           `json:"strategyIds,omitempty"`
 	StrategyID        string             `json:"strategyId"`
 	Interval          string             `json:"interval"`
 	Symbols           []string           `json:"symbols"`
@@ -75,7 +81,7 @@ type PortfolioResult struct {
 
 func (p *PortfolioOptions) UnmarshalJSON(body []byte) error {
 	type options PortfolioOptions
-	return decodeMarketField(body, (*options)(p))
+	return decodeStrictField(body, (*options)(p))
 }
 
 func ValidatePortfolio(p PortfolioOptions) error {

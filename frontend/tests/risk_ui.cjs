@@ -165,6 +165,14 @@ async function main() {
     assert(box.x >= -1 && box.x + box.width <= 321 && box.y >= -1 && box.y + box.height <= 901, JSON.stringify(box));
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   }
+  async function createBasicStrategy(library) {
+    await library.getByRole("button", { name: "新建", exact: true }).click();
+    const picker = page.getByRole("dialog", { name: "新建策略", exact: true });
+    assert(await picker.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await picker.getByRole("button", { name: "基础策略", exact: true }).click();
+    await picker.waitFor({ state: "hidden" });
+    await library.getByRole("button", { name: "创建策略", exact: true }).waitFor();
+  }
   async function checkHeaderWindows() {
     const nav = page.locator(".terminal-nav");
     assert.equal(await nav.locator('button[aria-haspopup="dialog"]').count(), 4);
@@ -195,7 +203,7 @@ async function main() {
         await page.getByRole("dialog", { name: "回测记录" }).waitFor();
         await page.keyboard.press("Escape");
         await page.getByRole("dialog", { name: "回测记录" }).waitFor({ state: "hidden" });
-        await modal.getByRole("button", { name: "新建", exact: true }).click();
+        await createBasicStrategy(modal);
         await page.mouse.click(3, 3);
         assert(await modal.isVisible(), "clicking outside must not discard a strategy draft");
         await capture("library-window");
@@ -384,12 +392,12 @@ async function main() {
     await click("Light 浅色");
     await click("强调色 蓝");
     await checkSquareCorners();
-    const activeColors = await page.locator('[aria-label="市场切换"] [aria-pressed=true], [aria-label="界面缩放"] [aria-pressed=true]')
-      .evaluateAll(async els => {
-        await Promise.all(els.flatMap(el => el.getAnimations().map(a => a.finished)));
-        return els.map(el => getComputedStyle(el).backgroundColor);
-      });
-    assert.deepEqual(activeColors, ["rgb(77, 163, 255)", "rgb(77, 163, 255)"]);
+    // Changing the accent can cancel the preceding theme transition. Check
+    // the final colors on both controls even if that animation was replaced.
+    await page.waitForFunction(() => {
+      const active = document.querySelectorAll('[aria-label="市场切换"] [aria-pressed=true], [aria-label="界面缩放"] [aria-pressed=true]');
+      return active.length === 2 && [...active].every(el => getComputedStyle(el).backgroundColor === "rgb(77, 163, 255)");
+    });
     await capture("appearance-light");
     await click("Obsidian 黑金");
     await click("强调色 金");
@@ -434,7 +442,7 @@ async function main() {
       const modal = page.locator("dialog:modal");
       await modal.waitFor();
       if (label === "交易") await modal.getByLabel("刷新账本").waitFor();
-      else await modal.getByRole("button", { name: "新建", exact: true }).click();
+      else await createBasicStrategy(modal);
       await capture(label === "交易" ? "trade-mobile" : "library-mobile");
       await checkModal();
       const close = modal.getByRole("button", { name: label === "交易" ? /^关闭交易中心/ : "关闭策略库" });

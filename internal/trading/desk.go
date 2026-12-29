@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -54,7 +53,14 @@ func (t Ticket) limit() bool {
 	return t.Type == "LIMIT" || t.Type == "STOP_LIMIT" || t.Type == "TAKE_PROFIT_LIMIT"
 }
 
+// The exchange reports cumulative fills per order. Keep just the original
+// cost basis so repeated reports and base-asset fees can be replayed safely.
+type entryBasis struct {
+	Qty, Price, Margin, Fee, Notional float64
+}
+
 type intent struct {
+	AddBase                                               *entryBasis `json:",omitempty"`
 	EntryCost, OtherFees                                  float64
 	Acknowledged                                          bool
 	SubmittedAt                                           time.Time
@@ -297,6 +303,11 @@ func NewWithKeys(cfg func() config.Config, dir string, st store.Store, emit func
 			}
 		} else if t.Action != "OPEN" {
 			return nil, errors.New("未决委托方向异常")
+		} else if o.Signal.IsAdd() || o.AddBase != nil {
+			p := d.s.Open[t.key()].Position
+			if !o.matchesAdd(&p) {
+				return nil, errors.New("未决加仓与原仓不匹配")
+			}
 		}
 		if ord.Status == "WAITING" && (!o.localTrigger() || o.Triggered || ord.FilledQty != 0) {
 			return nil, errors.New("本地条件单状态异常")
@@ -424,10 +435,7 @@ func (d *Desk) Positions() []model.Position {
 	defer d.mu.Unlock()
 	ps := []model.Position{}
 	for _, h := range d.s.Open {
-		p := h.Position
-		p.ScaleOutSteps = slices.Clone(p.ScaleOutSteps)
-		p.ExitPolicy = slices.Clone(p.ExitPolicy)
-		ps = append(ps, p)
+		ps = append(ps, h.Position.Clone())
 	}
 	return ps
 }
@@ -473,8 +481,7 @@ func (d *Desk) riskView() execution.RiskSnapshot {
 	for k, h := range d.s.Open {
 		p := h.Position
 		p.ExitPolicy = nil
-		p.ScaleOutSteps = slices.Clone(p.ScaleOutSteps)
-		r.Positions = append(r.Positions, p)
+		r.Positions = append(r.Positions, p.Clone())
 		if h.Info.expired(p.Universe, p.Symbol, r.AsOf) {
 			r.Locks["expiry:"+k] = "合约已到期，等待交割回报"
 		}

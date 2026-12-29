@@ -1,0 +1,60 @@
+{
+  "id": "rolling-ma",
+  "name": "小时涨幅突破 · 均线平仓",
+  "version": 1,
+  "description": "用实时价格判断滚动涨幅，在开仓后的收盘线上检查均线交叉。可在退出规则中开启仅浮盈时平仓。",
+  "enabled": false,
+  "timeframe": "1m",
+  "scope": {
+    "type": "universe"
+  },
+  "params": {},
+  "entryRules": [
+    {
+      "id": "breakout",
+      "name": "滚动涨幅突破",
+      "side": "LONG",
+      "priority": 10,
+      "cooldownMin": 0,
+      "trigger": {
+        "type": "trade",
+        "edge": "rising"
+      },
+      "when": {
+        "expr": "changePct(\"1h\") >= 20"
+      }
+    }
+  ],
+  "exits": {
+    "trigger": {
+      "type": "barClose",
+      "timeframe": "5m"
+    },
+    "onSignal": {
+      "atom": {
+        "indicator": "ma",
+        "params": {
+          "period": 5
+        },
+        "op": "crossDown",
+        "value": {
+          "indicator": {
+            "indicator": "ma",
+            "params": {
+              "period": 20
+            }
+          }
+        }
+      }
+    }
+  },
+  "position": {
+    "sizing": {
+      "mode": "fixedUsdt",
+      "value": 100
+    },
+    "allowPyramid": false,
+    "reverseOnOpposite": false
+  },
+  "filters": {}
+}

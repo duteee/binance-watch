@@ -270,6 +270,48 @@ func TestLiveRunnerOnPositionClosedPreventsGhostReverse(t *testing.T) {
 	}
 }
 
+func TestLiveRunnerDelayedCloseKeepsReopenedPosition(t *testing.T) {
+	r, eng, mgr, defs := setupTestRunner(t, &mockRunnerBroker{mode: "live"})
+	const sym = "BTCUSDT"
+	eng.SetUniverse([]model.SymbolMeta{{Symbol: sym, TickSize: .01, StepSize: .01}})
+	eng.OnTick(model.Tick{Symbol: sym, Price: 100, TS: time.Now()})
+	def := marketDefinition("close > 200")
+	if err := defs.Save(def); err != nil {
+		t.Fatal(err)
+	}
+	open := func() string {
+		t.Helper()
+		sig := model.Signal{Symbol: sym, Price: 100, Side: "LONG", StrategyID: def.ID}
+		order, err := mgr.OpenFromSignalWithSize(t.Context(), sig, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return order.ClientID
+	}
+	oldID := open()
+	if _, _, err := mgr.ClosePosition(t.Context(), sym, "手动平仓"); err != nil {
+		t.Fatal(err)
+	}
+	newID := open()
+	r.reload()
+	sess := r.sessions[def.ID+"|"+sym]
+	if newID == "" || newID == oldID || sess == nil || sess.entryID != newID || sess.state.Position == nil {
+		t.Fatal("reopened position was not attached to the session")
+	}
+	// A symbol-only notification can arrive after reconciliation attached the next fill.
+	reopened := sess.state.Position
+	r.OnPositionClosed(sym)
+	if sess.state.Position != reopened || sess.entryID != newID {
+		t.Fatal("late close removed the new position's strategy protection")
+	}
+	if _, _, err := mgr.ClosePosition(t.Context(), sym, "手动平仓"); err != nil {
+		t.Fatal(err)
+	}
+	if sess.state.Position != nil {
+		t.Fatal("the actual close of the reopened position was ignored")
+	}
+}
+
 func TestLiveRunnerReloadRemovesShrunkScopeSessions(t *testing.T) {
 	br := &mockRunnerBroker{mode: "live"}
 	runner, eng, _, stratStore := setupTestRunner(t, br)

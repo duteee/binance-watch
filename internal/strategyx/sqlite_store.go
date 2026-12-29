@@ -149,6 +149,9 @@ func NewSQLiteStore(db *sql.DB, dir, accountID string) (*SQLiteStore, error) {
 		ON strategy_instances(strategy_id,version,account_id) WHERE enabled=1`); err != nil {
 		return nil, err
 	}
+	if _, err = tx.Exec(memorySchema); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -405,6 +408,9 @@ func (s *SQLiteStore) save(def *Strategy, action strategyWrite, expectedEnabled 
 				if err := s.setEnabled(tx, &next); err != nil {
 					return err
 				}
+				if _, err := tx.Exec("DELETE FROM strategy_memory WHERE account_id=? AND strategy_id=?", s.accountID, def.ID); err != nil {
+					return err
+				}
 			}
 			if err := tx.Commit(); err != nil {
 				return err
@@ -434,6 +440,11 @@ func (s *SQLiteStore) save(def *Strategy, action strategyWrite, expectedEnabled 
 	}
 	if err = s.insert(tx, &next, raw, exists); err != nil {
 		return err
+	}
+	if exists {
+		if _, err = tx.Exec("DELETE FROM strategy_memory WHERE strategy_id=?", def.ID); err != nil {
+			return err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return err
@@ -495,6 +506,9 @@ func (s *SQLiteStore) deleteVersion(id string, expected *int) error {
 		return err
 	}
 	if _, err = tx.Exec("UPDATE strategies SET deleted=1 WHERE id=? AND version=? AND deleted=0", id, version); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM strategy_memory WHERE strategy_id=?", id); err != nil {
 		return err
 	}
 	return tx.Commit()

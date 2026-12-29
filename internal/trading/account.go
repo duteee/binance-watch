@@ -168,9 +168,6 @@ func (x *exchange) inspect(ctx context.Context, t Ticket, i instrument, b book) 
 			}
 			a.leverage = int(number(cfg[0].Leverage))
 		}
-		if t.Action == "OPEN" && a.position != 0 {
-			return a, errors.New("交易所已有该方向仓位，请先核对")
-		}
 		return a, nil
 	default:
 		return a, errors.New("未知账户类型")
@@ -276,6 +273,9 @@ func (d *Desk) Leverage(ctx context.Context, mode, u, symbol string, n int) erro
 		a, err := d.x.inspect(ctx, Ticket{Universe: u, Symbol: symbol, Side: side, Action: "OPEN"}, i, b)
 		if err != nil {
 			return err
+		}
+		if a.position != 0 {
+			return errors.New("调整杠杆前须核实交易所已空仓")
 		}
 		if !a.hedge {
 			break

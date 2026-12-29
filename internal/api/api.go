@@ -16,6 +16,7 @@ import (
 	"binance-trader/internal/execution"
 	"binance-trader/internal/hedge"
 	"binance-trader/internal/model"
+	"binance-trader/internal/modelsignal"
 	"binance-trader/internal/portfolios"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
@@ -65,6 +66,7 @@ type brokerBox struct {
 	bal    *balanceCache
 }
 type Server struct {
+	models        *modelsignal.Store
 	access        *control.Store
 	accounts      *portfolios.Manager
 	accountGate   sync.RWMutex
@@ -219,6 +221,7 @@ func (s *Server) buildEcho() *echo.Echo {
 	})
 	s.riskRoutes(e)
 	s.accountRoutes(e)
+	s.modelRoutes(e)
 	s.tradingRoutes(e)
 	e.GET("/api/risk", func(c echo.Context) error { return c.JSON(http.StatusOK, s.manager().RiskSnapshot()) })
 	e.GET("/api/health", s.handleHealth)

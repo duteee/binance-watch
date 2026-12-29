@@ -14,6 +14,11 @@ Go 后端负责实时行情、策略、风控和订单管理，React 前端展�
 | 导入[双均线练习](docs/examples/first-trend.json)、写策略和设置退出条件 | 15–21 |
 | 做单标的与组合回测，复盘历史监控池 | 22–24 |
 | 设置风控、暂停开仓、核对未知订单和备份 | 25–30 |
+| 设置滚动涨幅入场、5 分钟均线下穿平仓，区分信号和成交 | [31](docs/USER_GUIDE.html#rolling) |
+| 导入事件文件、回放盘中行情、授权自己的 [Python 模型](docs/PYTHON_MODELS.md) | [32](docs/USER_GUIDE.html#replay) |
+| 单根 K 线上涨 20% 后永久激活，首次开多，之后按均线交叉[双向循环](docs/examples/permanent-reversal.json) | [33](docs/USER_GUIDE.html#workflow) |
+| 自定义条件动作、检查反手成交顺序和重启后的状态 | [34](docs/USER_GUIDE.html#memory) |
+| 用表达式速查搜索金叉、放量，区分单根涨幅和滚动涨幅 | [35](docs/USER_GUIDE.html#lookup) |
 
 ### 页头操作与设置范围
 
@@ -41,7 +46,10 @@ Go 后端负责实时行情、策略、风控和订单管理，React 前端展�
 | --- | --- |
 | `make backend` / `make frontend` | 单独启动后端或前端 |
 | `make stop` | 停止前后端 |
-| `make verify` | 运行 Go 静态检查和测试、构建前后端并检查 TypeScript 类型 |
+| `make verify` | 运行 Go 静态检查、普通测试和竞态检测，构建前后端并检查 TypeScript 类型 |
+| `make test-race` | 单独运行全量 Go 竞态检测，不复用测试结果缓存 |
+
+开发验证需要支持 CGO 的 C 编译器。Windows x64 可在 PowerShell 运行 `winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e --scope user --architecture x64` 安装 GCC，然后重新打开终端。运行 `gcc --print-file-name libsynchronization.a` 应得到库文件的完整路径，详见 [Go 竞态检测说明](https://go.dev/doc/articles/race_detector#Requirements)。`make test-race` 会自行启用 CGO，检查失败时 `make verify` 也会失败。运行已构建的程序无需安装 GCC。
 
 启动和停止命令会清理对应端口的进程。首次运行前请确认端口占用情况。
 
@@ -63,15 +71,27 @@ go run ./cmd/review
 
 已受理的交易操作继续由服务端处理。断开网页不会撤单，也不会重发。没有收到结果时，重新连接后先核对持仓、委托和成交，再决定是否操作。即使没有任何网页连接，服务端也会检查行情延迟、接口权重、持仓数和资金风险，并在系统日志记录异常与恢复。
 
-「策略库 → 回测记录」可以查看、取消或取回本账户的后台回测。已缓存的结果重启后仍可查看，运行中遇到服务中断的任务会标为失败。图表的临时预览只服务当前视图。更多边界和验证方法见[关闭界面后的运行检查](docs/HEADLESS_OPERATIONS.md)。
+在「策略库」列表下方点「回测记录」，可以查看、取消或取回本账户的后台回测。已缓存的结果重启后仍可查看，运行中遇到服务中断的任务会标为失败。图表的临时预览只服务当前视图。更多边界和验证方法见[关闭界面后的运行检查](docs/HEADLESS_OPERATIONS.md)。
 
 **运行后端的电脑休眠、服务退出、行情中断或交易接口不可用，都会影响本地自动退出。** 独立于本地服务的保护需要在交易所确认相应委托已生效。雷达历史只能回看已收到的行情，回看记录不会触发交易。
 
 ## 策略库
 
-打开「策略库」并选择「多阶段模板」，可以体验放量突破、回踩确认和分批退出。用「校验草稿」检查公式与参数，用「草稿回测」直接试跑当前输入。试跑不会创建策略、修改已保存版本或下单。新建和导入的策略默认停用。
+打开「策略库 → 新建」。在「新建策略」对话框顶部可选「基础策略」或「导入 JSON」，下方的模板按「单向做多」和「多空反手」分组。「Python 模型」和「回测记录」在策略列表下方。
 
-选择「联动排名模板」，以 ETHUSDT 做草稿回测。它在每根 5 分钟线收盘时检查 BTC 小时趋势、当前标的 15 分钟走势，以及 BTC、ETH、SOL 的小时涨幅排名。展开「联动快照」可以核对各自的收盘时间、得分和名次。也可直接导入 [linked-ranking.json](docs/examples/linked-ranking.json)。
+**先等一根 K 线上涨 20%，再循环做多和做空**　在「多空反手」下选「永久激活 · 双向循环」。在「激活」选首笔方向，在「编排」选择每条规则的起点和成交后状态。在「草稿回测」展开「编排执行记录」逐笔核对。参见[编排操作指南](docs/STRATEGY_RULES.md#永久激活与多空循环)和[可导入的停用示例](docs/examples/permanent-reversal.json)。
+
+如需限制激活时长，选同组的「异动激活 · 均线反手」。默认活跃期为 4 小时，到期后反向信号只平仓。
+
+**想用一小时涨幅做多，在五分钟均线下穿时平仓？** 选择本地模拟账户，在「单向做多」下选「实时涨幅 · 均线平仓」。表单已填好监控池、实时涨幅首次达到 20% 开多、成交后 5 分钟 MA5 下穿 MA20 平仓。模板默认停用，单笔固定 100 USDT，无独立固定止损。平仓默认不要求盈利，可在「退出」中勾选「仅浮盈时平仓」。详见[逐项操作与可导入示例](docs/STRATEGY_RULES.md#先用表单试一次实时入场)。
+
+实时报价需要先积累完整一小时，再观察到条件由假变真。网页可以关闭，后端和对应账户需要持续运行。单根 K 线的高低点无法还原盘中成交顺序。试跑时可导入按时间排列的事件，也可显式选择 1 分钟近似。回测分列信号时间与模拟成交时间。
+
+编写公式可以从 `changePct("1h") >= 20` 和 `crossDown(maS(5), maS(20))` 开始。需要自己的模型时，参考 [Python 接入指南](docs/PYTHON_MODELS.md) 与[离线示例](python/model_example.py)。模型只上报特征，策略、仓位、权限和执行仍由后端控制。
+
+在「单向做多」下选「多阶段 · 突破回踩」，可以体验放量突破、回踩确认和分批退出。用「校验草稿」检查公式与参数，用「草稿回测」直接试跑当前输入。试跑不会创建策略、修改已保存版本或下单。新建和导入的策略默认停用。
+
+在「单向做多」下选「联动排名 · 强度选币」，以 ETHUSDT 做草稿回测。它在每根 5 分钟线收盘时检查 BTC 小时趋势、当前标的 15 分钟走势，以及 BTC、ETH、SOL 的小时涨幅排名。展开「联动快照」可以核对各自的收盘时间、得分和名次。也可直接导入 [linked-ranking.json](docs/examples/linked-ranking.json)。
 
 点「组合回测」可以让多个交易对共用一份资金。支持等额分配、按策略定容和自定义权重，可设置现金预留、持仓数量与单标的上限。服务开始记录监控池以后，可按历史成员回放。更早的区间可导入成分快照，或指定候选按历史成交额估算。详见[组合回测与历史监控池](docs/PORTFOLIO_BACKTEST.md)。
 
@@ -166,6 +186,7 @@ binance-trader/
 │   ├── server/main.go                  后端服务入口
 │   ├── server/feeds.go                 行情源生命周期与监控池刷新
 │   ├── server/sessions.go              策略会话、周期与持仓恢复
+│   ├── server/events.go                多账户行情、成交回报与模型事件路由
 │   ├── server/runner.go                策略评估与事件执行
 │   └── review/main.go                  离线审阅入口
 ├── internal/
@@ -183,6 +204,9 @@ binance-trader/
 │   ├── market/universe_test.go         过滤规则与名单优先级测试
 │   ├── universehistory/                监控池记录、历史回放与估算
 │   ├── strategyx/engine.go             策略引擎
+│   ├── strategyx/events.go             触发时机、滚动窗口与规则状态
+│   ├── strategyx/event_replay.go       盘中事件回放与模拟撮合
+│   ├── modelsignal/                    模型授权、撤销与上报去重
 │   ├── strategyx/portfolio.go          组合账户与多标的撮合
 │   ├── strategyx/allocation.go         资金分配和仓位上限
 │   ├── strategyx/strategyx_test.go     策略模块测试

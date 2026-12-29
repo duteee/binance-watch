@@ -113,6 +113,28 @@ func (h holding) entryValue() float64 {
 	}
 	return h.Info.value(h.Position.Qty, h.Position.EntryPrice, h.FX)
 }
+
+func (o intent) matchesAdd(p *model.Position) bool {
+	b := o.AddBase
+	q := o.Order.FilledQty
+	if b == nil || !valid(b.Qty) || !valid(b.Price) || !valid(b.Margin) || !valid(b.Notional) || b.Fee < 0 ||
+		!o.Signal.MatchesScaleIn(p, q > 0) {
+		return false
+	}
+	if o.BaseFee > 0 {
+		_, q = execution.NetSpotQty(q, o.BaseFee, o.Info.Step, o.Info.MinQty)
+	}
+	q, px := b.merge(o.Info, q, o.Order.FilledPx)
+	return p.Qty == q && samePrice(p.EntryPrice, px)
+}
+
+func (b entryBasis) merge(i instrument, q, price float64) (float64, float64) {
+	if q == 0 {
+		return b.Qty, b.Price
+	}
+	return execution.RoundDown(b.Qty+q, i.Step), i.avg(b.Qty, b.Price, q, price)
+}
+
 func (d *Desk) closeTrade(h holding, qty, exit, fx, fees float64, at time.Time, reason string, metrics map[string]float64) model.TradeRecord {
 	p := h.Position
 	notional := h.entryValue() * qty / p.Qty
@@ -163,8 +185,9 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 		d.s.Dust = maps.Clone(prior.Dust)
 		d.s.Locks = maps.Clone(prior.Locks)
 	}
-	var closed bool
+	var closed *model.Position
 	var trade *model.TradeRecord
+	var fill model.SettledFill
 	if delta > 0 {
 		px := avg
 		if prev.Order.FilledQty > 0 {
@@ -178,16 +201,22 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 			return d.uncertainLocked(prev)
 		}
 		h, exists := d.s.Open[t.key()]
+		beforeQty := h.Position.Qty
+		fill.Price = px
 		fee := o.Info.value(delta, px, o.FX) * feeRate
 		if t.Action == "OPEN" {
-			if exists && h.Position.EntryClientID != id {
+			if prev.Signal.IsAdd() || prev.AddBase != nil {
+				if !exists || !prev.matchesAdd(&h.Position) {
+					return d.uncertainLocked(prev)
+				}
+			} else if exists && h.Position.EntryClientID != id {
 				return d.uncertainLocked(prev)
 			}
 			if !exists {
 				s := o.Signal
 				h = holding{Info: o.Info, Hedge: o.Hedge, Borrow: t.Borrow, Position: model.Position{EntryClientID: id, EntryTS: time.Now(), Symbol: t.Symbol, Universe: t.Universe, Side: t.Side, TickSize: o.Info.Tick,
-					MarginMode: t.MarginMode, Leverage: o.Leverage, HighestPrice: px, LowestPrice: px, StrategyID: s.StrategyID, RuleID: s.RuleID, StrategyName: s.StrategyName, StrategyVersion: s.StrategyVersion, ExitPolicy: s.ExitPolicy,
-					EntryReason: s.Reason, EntryMetrics: s.Metrics, Protection: "local"}}
+					MarginMode: t.MarginMode, Leverage: o.Leverage, HighestPrice: px, LowestPrice: px, StrategyID: s.StrategyID, RuleID: s.RuleID, StrategyName: s.StrategyName, StrategyVersion: s.StrategyVersion, ExitPolicy: slices.Clone(s.ExitPolicy),
+					EntryReason: s.Reason, EntryMetrics: maps.Clone(s.Metrics), Protection: "local"}}
 			}
 			p := &h.Position
 			notional := o.Info.value(delta, px, o.FX)
@@ -196,14 +225,16 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 				cost = max(cost, delta*o.Underlying*o.Info.Unit)
 			}
 			cost /= float64(o.Leverage)
-			if exists {
+			if prev.AddBase != nil {
+				h.EntryNotional = prev.EntryCost * float64(o.Leverage)
+			} else if exists {
 				h.EntryNotional = h.entryValue()
 			}
 			h.EntryNotional += notional
 			// Keep the cumulative debits on the intent even when a first
 			// fill is too small for a position. An old pending order may
 			// only have the previously booked amounts on the holding.
-			if prev.EntryCost == 0 && exists {
+			if prev.EntryCost == 0 && exists && prev.AddBase == nil {
 				prev.EntryCost, prev.OtherFees = h.Margin, h.Fee
 			}
 			if o.BaseFee > prev.BaseFee {
@@ -216,14 +247,11 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 				// The exchange has already taken this fee from the coins.
 				// Split cumulative cost again after each partial fill, since
 				// prior dust may become a tradable lot with the next fill.
-				net := qty - o.BaseFee
+				net, sellable := execution.NetSpotQty(qty, o.BaseFee, o.Info.Step, o.Info.MinQty)
 				if !valid(net) || o.BaseFee < prev.BaseFee {
 					return d.uncertainLocked(prev)
 				}
-				p.Qty = execution.RoundDown(net, o.Info.Step)
-				if p.Qty < o.Info.MinQty {
-					p.Qty = 0
-				}
+				p.Qty = sellable
 				total := o.EntryCost
 				h.Fee += total * o.BaseFee / qty
 				h.Margin = total * p.Qty / qty
@@ -232,6 +260,17 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 				if rest := net - p.Qty; rest > o.Info.Step*1e-8 {
 					d.s.Dust[id] = Residual{Universe: t.Universe, Symbol: t.Symbol, Asset: o.Info.Base, MarginMode: t.MarginMode, Qty: rest, Cost: total * rest / qty, Borrow: t.Borrow}
 				}
+			}
+			if base := prev.AddBase; base != nil {
+				h.Margin += base.Margin
+				h.Fee += base.Fee
+				h.EntryNotional += base.Notional
+				p.Qty, p.EntryPrice = base.merge(o.Info, p.Qty, p.EntryPrice)
+				if prev.Order.FilledQty == 0 {
+					p.ScaleInSteps = append(slices.Clone(p.ScaleInSteps), prev.Signal.AddStep)
+				}
+			} else {
+				p.InitialQty, p.InitialPrice, p.InitialNotional = p.Qty, p.EntryPrice, h.EntryNotional
 			}
 			d.s.Cash -= cost + fee
 			if p.Qty > 0 {
@@ -253,10 +292,11 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 			if p.Qty-delta < o.Info.Step*1e-7 {
 				delete(d.s.Open, t.key())
 				delete(d.problems, t.key())
-				closed = true
+				closed = &p
 			} else {
 				h.EntryNotional = h.entryValue() * (1 - fraction)
 				h.Position.Qty = execution.RoundDown(math.Round((p.Qty-delta)/o.Info.Step)*o.Info.Step, o.Info.Step)
+				h.Position.Reduced = true
 				h.Margin *= 1 - fraction
 				h.Fee *= 1 - fraction
 				if o.Scale > 0 && !slices.Contains(p.ScaleOutSteps, o.Scale) {
@@ -264,6 +304,12 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 				}
 				mark(&h, px, o.FX, o.Underlying)
 				d.s.Open[t.key()] = h
+			}
+		}
+		fill.PositionChanged = d.s.Open[t.key()].Position.Qty != beforeQty
+		for _, held := range d.s.Open {
+			if p := held.Position; p.Symbol == t.Symbol && p.Universe == t.Universe {
+				fill.PositionQty += p.Qty
 			}
 		}
 		if t.Action == "OPEN" {
@@ -337,6 +383,13 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 		}
 	}
 	d.mu.Unlock()
+	if err == nil && closed != nil {
+		execution.PublishStrategyClose(d.emit, *closed, o.Order.UpdateTS)
+	}
+	if err == nil && delta > 0 {
+		fill.Order = o.Order
+		d.emit("settledFill", fill)
+	}
 	if order != nil {
 		d.publishOrder(*order)
 		for _, a := range notices {
@@ -349,7 +402,7 @@ func (d *Desk) applyReport(o intent, status string, qty, avg float64, msg string
 		}
 		d.emit("trade", *trade)
 	}
-	if closed && d.cfg().Market.Universe == t.Universe {
+	if closed != nil && d.cfg().Market.Universe == t.Universe {
 		d.emit("positionClosed", t.Symbol)
 	}
 	if err != nil {

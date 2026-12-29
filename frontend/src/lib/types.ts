@@ -291,8 +291,21 @@ export interface EntryStage {
   whenExpr?: string;
 }
 
+export interface RuleTrigger {
+  type: "trade" | "mark" | "barClose" | "timer" | "fill" | "position" | "funding" | "external";
+  timeframe?: string;
+  everySec?: number;
+  model?: string;
+  edge?: "level" | "rising";
+}
+
+export interface SignalTrigger extends RuleTrigger {
+  profitOnly?: boolean;
+}
+
 export interface EntryRule {
   id: string;
+  trigger?: RuleTrigger;
   name: string;
   side: string; // LONG | SHORT
   priority: number;
@@ -301,6 +314,7 @@ export interface EntryRule {
   confirm?: Condition;
   confirmExpr?: string;
   confirmWithinBars?: number;
+  confirmClock?: "bar" | "event";
   stages?: EntryStage[];
   cooldownMin?: number;
   note?: string;
@@ -313,8 +327,32 @@ export interface ActivationConfig {
   longWhenExpr?: string;
   shortWhen?: Condition;
   shortWhenExpr?: string;
-  holdBars: number;
+  holdBars?: number;
+  permanent?: boolean;
+  firstSide?: "LONG" | "SHORT";
   entrySide?: "NONE" | "LONG" | "SHORT" | "AUTO" | string;
+}
+
+export interface WorkflowRoute {
+  ruleId: string;
+  from: string[];
+  to: string;
+}
+
+export interface WorkflowMove {
+  from: string;
+  action: "move" | "close";
+  to?: string;
+  when?: Condition;
+  whenExpr?: string;
+}
+
+export interface StrategyWorkflow {
+  states: string[];
+  initial: string;
+  onExit?: string;
+  routes: WorkflowRoute[];
+  moves?: WorkflowMove[];
 }
 
 export interface PriceRule {
@@ -346,28 +384,48 @@ export interface StrategyDef {
   timeframe: string;
   scope: { type: string; symbols?: string[] };
   activation?: ActivationConfig;
+  workflow?: StrategyWorkflow;
   params?: Record<string, number>;
   variables?: Record<string, string>;
   sources?: Record<string, StrategySource>;
   rankings?: Record<string, StrategyRanking>;
   entryRules: EntryRule[];
   exits: {
+    intrabar?: boolean;
     takeProfit?: PriceRule;
     stopLoss?: PriceRule;
     trailing?: { activationPct: number; retracePct: number };
     timeStop?: { bars: number };
+    trigger?: SignalTrigger;
     onSignal?: Condition;
     onSignalExpr?: string;
     scaleOut?: { atPct: number; fraction: number }[];
   };
   position: {
-    sizing: { mode: string; value: number };
+    sizing: { mode: string; value: number; riskBufferPct?: number };
     allowPyramid?: boolean;
+    scaleIn?: { atPct: number; fraction: number }[];
     reverseOnOpposite?: boolean;
   };
   filters?: { minQuoteVolume24h?: number; excludeSymbols?: string[] };
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface ModelScope {
+  strategyId: string;
+  version: number;
+  model: string;
+  universe: string;
+  symbol: string;
+}
+
+export interface ModelGrant extends ModelScope {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+  lastAt?: number;
+  values?: Record<string, number>;
 }
 
 export interface IndicatorParamDef {
@@ -389,6 +447,12 @@ export interface IndicatorMeta {
 }
 
 export interface BtTrade {
+  strategyId?: string;
+  fundingUsdt?: number;
+  entrySignalTimeMs?: number;
+  entryTimeMs?: number;
+  exitSignalTimeMs?: number;
+  exitTimeMs?: number;
   side: string;
   ruleId?: string;
   ruleName?: string;
@@ -429,6 +493,7 @@ export interface BtActivation {
   endTime?: number;
   endIndex?: number;
   holdBars: number;
+  permanent?: boolean;
   tradesDuring: number;
   reason: string;
 }
@@ -474,7 +539,35 @@ export interface MarketSnapshot {
   rankings: RankingSnapshot[];
 }
 
-export interface BacktestResult {
+export interface ReplayExecution {
+  participationPct?: number;
+  margin?: { leverage: number; maintenancePct: number; liquidationFeePct?: number };
+  orderBooks?: { symbol: string; timeMs: number; bids: BookLevel[]; asks: BookLevel[] }[];
+  maxBookAgeMs?: number;
+  funding?: { symbol: string; timeMs: number; ratePct: number; markPrice: number }[];
+}
+interface BookLevel { price: number; qty: number }
+export interface WorkflowTraceItem {
+  timeMs: number;
+  symbol: string;
+  strategyId: string;
+  from: string;
+  to: string;
+  action: "activate" | "move" | "entry" | "exit";
+  side?: "LONG" | "SHORT";
+  ruleId?: string;
+}
+
+export interface ExecutionReport {
+  workflowTrace?: WorkflowTraceItem[];
+  workflowTraceOmitted?: number;
+  totalFundingUsdt?: number;
+  liquidations?: number;
+  partialFills?: number;
+  unfilledOrders?: number;
+}
+export interface BacktestResult extends ExecutionReport {
+  unclosedPositions?: number;
   warnings?: string[];
   marketSnapshot?: MarketSnapshot;
   strategyId: string;
@@ -514,7 +607,10 @@ export interface PoolSnapshot {
 }
 
 export interface PortfolioRequest {
+  execution?: ReplayExecution;
+  additionalStrategies?: StrategyDef[];
   universe: string;
+  eventReplay?: EventReplay;
   strategy: StrategyDef;
   startTime?: number;
   endTime?: number;
@@ -536,7 +632,23 @@ export interface PortfolioRequest {
   };
 }
 
-export interface PortfolioResult {
+export interface ReplayEvent {
+  type: Exclude<RuleTrigger["type"], "barClose">;
+  symbol: string;
+  timeMs: number;
+  price: number;
+  volume?: number;
+  value?: number;
+  model?: string;
+  features?: Record<string, number>;
+  id?: string;
+  sequence?: number;
+}
+
+export type EventReplay = { mode: "sampled" } | { mode: "events"; events: ReplayEvent[] };
+
+export interface PortfolioResult extends ExecutionReport {
+  strategyIds?: string[];
   strategyId: string;
   interval: string;
   symbols: string[];
@@ -558,6 +670,8 @@ export interface PortfolioResult {
   trades: (BtTrade & { symbol: string })[];
   equityCurve: { time: number; equity: number; cash: number; invested: number; positions: number }[];
   contributions: {
+    strategyId?: string;
+    fundingUsdt?: number;
     symbol: string;
     pnlUsdt: number;
     feesUsdt: number;
@@ -568,6 +682,8 @@ export interface PortfolioResult {
     unrealizedUsdt?: number;
   }[];
   allocations: {
+    strategyId?: string;
+    kind?: string;
     time: number;
     symbol: string;
     side: string;
@@ -586,6 +702,9 @@ export interface ActiveTarget {
   activatedAt: string;
   expiresAt?: string;
   remainBars: number;
+  permanentActive?: boolean;
+  firstFilled?: boolean;
+  workflowState?: string;
   triggerPrice: number;
   currentPrice: number;
   changeFromActPct: number;

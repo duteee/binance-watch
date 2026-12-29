@@ -57,17 +57,41 @@ func (s *Server) handleGetStrategy(c echo.Context) error {
 	return c.JSON(http.StatusOK, def)
 }
 
+func (s *Server) validateLiveTriggers(def *strategyx.Strategy) error {
+	if err := def.ValidateLiveTriggers(s.cfg.Get().Market.Universe); err != nil {
+		return err
+	}
+	if def.Scope.Type != "symbol" || def.SupportsContract("") {
+		return nil
+	}
+	contracts := make(map[string]string)
+	for _, meta := range s.engine.Metas() {
+		contracts[meta.Symbol] = meta.ContractType
+	}
+	for _, symbol := range def.Scope.Symbols {
+		if !def.SupportsContract(contracts[strings.ToUpper(strings.TrimSpace(symbol))]) {
+			return fmt.Errorf("%s 未确认为永续合约，无法使用资金费率事件，请核对监控池与标的", symbol)
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleCreateStrategy(c echo.Context) error {
 	st, err := s.stratStoreOr503()
 	if err != nil {
 		return err
 	}
 	var def strategyx.Strategy
-	if err := c.Bind(&def); err != nil {
+	if err := bindStrategyDraft(c, &def); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
 	}
 	if def.ID == "" {
 		return jsonErr(c, http.StatusBadRequest, "id is required")
+	}
+	if def.Enabled && def.UsesEvents() {
+		if err := s.validateLiveTriggers(&def); err != nil {
+			return jsonErr(c, http.StatusBadRequest, err.Error())
+		}
 	}
 	if err := st.Create(&def); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -112,7 +136,7 @@ func (s *Server) handleUpdateStrategy(c echo.Context) error {
 		Enabled         *bool `json:"enabled"`
 		ExpectedEnabled *bool `json:"expectedEnabled"`
 	}
-	if err := c.Bind(&body); err != nil {
+	if err := bindStrategyDraft(c, &body); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
 	}
 	def := body.Strategy
@@ -123,6 +147,11 @@ func (s *Server) handleUpdateStrategy(c echo.Context) error {
 		def.Enabled = *body.Enabled
 	}
 	def.ID = c.Param("id")
+	if def.Enabled && def.UsesEvents() {
+		if err := s.validateLiveTriggers(&def); err != nil {
+			return jsonErr(c, http.StatusBadRequest, err.Error())
+		}
+	}
 	if library, ok := st.(versionedStrategyStore); ok {
 		if body.Version == nil || def.Version < 0 || body.Enabled == nil {
 			return jsonErr(c, http.StatusBadRequest, "请明确提交策略版本和当前账户的启用状态")
@@ -219,7 +248,7 @@ func (s *Server) handleCloneStrategy(c echo.Context) error {
 
 func (s *Server) handleValidateStrategy(c echo.Context) error {
 	var def strategyx.Strategy
-	if err := c.Bind(&def); err != nil {
+	if err := bindStrategyDraft(c, &def); err != nil {
 		return c.JSON(http.StatusOK, map[string]any{"ok": false, "error": fmt.Sprintf("bad json: %v", err)})
 	}
 	cs, err := strategyx.Compile(&def)
@@ -228,6 +257,15 @@ func (s *Server) handleValidateStrategy(c echo.Context) error {
 	}
 	if err := def.ValidateLiveTimeframe(); err != nil {
 		return c.JSON(http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+	}
+	cs.NoteWorkflowMarket(s.cfg.Get().Market.Universe)
+	if def.UsesEvents() {
+		if err := s.validateLiveTriggers(&def); err != nil {
+			if def.Enabled {
+				return c.JSON(http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+			}
+			cs.Warnings = append(cs.Warnings, err.Error())
+		}
 	}
 	if len(cs.Warnings) > 0 {
 		return c.JSON(http.StatusOK, map[string]any{"ok": true, "warnings": cs.Warnings})
@@ -268,19 +306,22 @@ func (s *Server) handleBacktestMembership(c echo.Context) error {
 }
 
 type backtestRequest struct {
-	Universe       string                      `json:"universe,omitempty"`
-	StrategyID     string                      `json:"strategyId"`
-	Strategy       *strategyx.Strategy         `json:"strategy,omitempty"` // 内联定义（未保存也可回测，编辑器试跑走这里）
-	Symbol         string                      `json:"symbol"`
-	Portfolio      *strategyx.PortfolioOptions `json:"portfolio,omitempty"`
-	Membership     *membershipRequest          `json:"membership,omitempty"`
-	Interval       string                      `json:"interval,omitempty"`
-	StartTime      int64                       `json:"startTime,omitempty"` // 秒
-	EndTime        int64                       `json:"endTime,omitempty"`   // 秒，0=最新
-	Capital        float64                     `json:"capital,omitempty"`
-	FeeRate        float64                     `json:"feeRate,omitempty"`
-	SlippageBps    float64                     `json:"slippageBps,omitempty"`
-	IncludeCandles bool                        `json:"includeCandles,omitempty"` // 同步返回回测区间 K 线，避免图表额外消耗权重重复拉取
+	Execution            *strategyx.ReplayExecution    `json:"execution,omitempty"`
+	AdditionalStrategies []*strategyx.CompiledStrategy `json:"-"`
+	EventReplay          *strategyx.EventReplay        `json:"eventReplay,omitempty"`
+	Universe             string                        `json:"universe,omitempty"`
+	StrategyID           string                        `json:"strategyId"`
+	Strategy             *strategyx.Strategy           `json:"strategy,omitempty"` // 内联定义（未保存也可回测，编辑器试跑走这里）
+	Symbol               string                        `json:"symbol"`
+	Portfolio            *strategyx.PortfolioOptions   `json:"portfolio,omitempty"`
+	Membership           *membershipRequest            `json:"membership,omitempty"`
+	Interval             string                        `json:"interval,omitempty"`
+	StartTime            int64                         `json:"startTime,omitempty"` // 秒
+	EndTime              int64                         `json:"endTime,omitempty"`   // 秒，0=最新
+	Capital              float64                       `json:"capital,omitempty"`
+	FeeRate              float64                       `json:"feeRate,omitempty"`
+	SlippageBps          float64                       `json:"slippageBps,omitempty"`
+	IncludeCandles       bool                          `json:"includeCandles,omitempty"` // 同步返回回测区间 K 线，避免图表额外消耗权重重复拉取
 }
 
 const (
@@ -294,8 +335,43 @@ func (s *Server) handleBacktest(c echo.Context) error {
 		return err
 	}
 	var req backtestRequest
-	if err := c.Bind(&req); err != nil {
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 64<<20)
+	// Read the small inline definition separately. Do not scan the event
+	// file twice or change the handling of saved strategies.
+	body := struct {
+		*backtestRequest
+		Inline       json.RawMessage   `json:"strategy"`
+		Additional   []json.RawMessage `json:"additionalStrategies"`
+		ExecutionRaw json.RawMessage   `json:"execution"`
+	}{backtestRequest: &req}
+	if err := c.Bind(&body); err != nil {
 		return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad json: %v", err))
+	}
+	if len(body.Additional) > 7 || len(body.Additional) > 0 && req.Portfolio == nil {
+		return jsonErr(c, 400, "additionalStrategies 仅适用于组合回测，最多附加 7 份策略")
+	}
+	for i, raw := range body.Additional {
+		var d strategyx.Strategy
+		if err := decodeStrategyDraft(raw, &d); err != nil {
+			return jsonErr(c, 400, fmt.Sprintf("additionalStrategies[%d] 无效，%v", i, err))
+		}
+		cs, err := strategyx.Compile(&d)
+		if err != nil {
+			return jsonErr(c, 400, fmt.Sprintf("additionalStrategies[%d] 无效，%v", i, err))
+		}
+		req.AdditionalStrategies = append(req.AdditionalStrategies, cs)
+	}
+	if len(body.ExecutionRaw) > 0 {
+		var execution strategyx.ReplayExecution
+		if err := decodeStrategyDraft(body.ExecutionRaw, &execution); err != nil {
+			return jsonErr(c, 400, "execution 无效，"+err.Error())
+		}
+		req.Execution = &execution
+	}
+	if len(body.Inline) != 0 {
+		if err := decodeStrategyDraft(body.Inline, &req.Strategy); err != nil {
+			return jsonErr(c, http.StatusBadRequest, fmt.Sprintf("bad strategy: %v", err))
+		}
 	}
 	req.Symbol = strings.ToUpper(strings.TrimSpace(req.Symbol))
 	if req.Portfolio == nil && req.Symbol == "" {
@@ -350,6 +426,13 @@ func (s *Server) handleBacktest(c echo.Context) error {
 	cs2, err := strategyx.Compile(&resDef)
 	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, "invalid strategy: "+err.Error())
+	}
+	if err := strategyx.ValidateReplayStrategies(cs2, req.AdditionalStrategies, req.EventReplay, req.Execution); err != nil {
+		return jsonErr(c, 400, err.Error())
+	}
+	cs2.NoteWorkflowMarket(req.Universe)
+	for _, other := range req.AdditionalStrategies {
+		other.NoteWorkflowMarket(req.Universe)
 	}
 	btStart := time.Now()
 	ctx := c.Request().Context()
@@ -424,10 +507,14 @@ func (s *Server) computeBacktest(ctx context.Context, kf KlinesFetcher, cs *stra
 		return nil, echo.NewHTTPError(http.StatusBadRequest, "no kline data in range")
 	}
 	res, err := strategyx.RunBacktestContext(ctx, cs, req.Symbol, history.candles, strategyx.BacktestOptions{
+		EventReplay: req.EventReplay, Execution: req.Execution,
 		Market:  history.market,
 		Capital: req.Capital, FeeRate: req.FeeRate, SlippageBps: req.SlippageBps,
 	})
 	if err != nil {
+		if cs.Def.UsesEvents() || req.Execution != nil {
+			return nil, echo.NewHTTPError(http.StatusBadRequest, err.Error())
+		}
 		return nil, err
 	}
 	res.Warnings = append(history.warnings, res.Warnings...)

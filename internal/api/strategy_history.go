@@ -31,11 +31,19 @@ type backtestHistory struct {
 func (s *Server) backtestHistory(ctx context.Context, kf KlinesFetcher, cs *strategyx.CompiledStrategy, req backtestRequest, nowSec int64) (*backtestHistory, error) {
 	h := &backtestHistory{}
 	var keys []strategyx.SeriesKey
-	if len(cs.Def.Sources)+len(cs.Def.Rankings) > 0 {
+	events := cs.Def.UsesEvents()
+	minVolume := cs.Def.Filters.MinQuoteVolume24h
+	if len(cs.Def.Sources)+len(cs.Def.Rankings) > 0 || events {
 		if err := s.snapshotBacktestMarket(h, cs, req.Universe); err != nil {
 			return nil, err
 		}
 		keys = cs.MarketRequests(req.Symbol, h.market)
+		if events && minVolume != nil && *minVolume > 0 && cs.Def.Timeframe == "1w" {
+			day := strategyx.SeriesKey{Symbol: req.Symbol, Timeframe: "1d"}
+			if !slices.Contains(keys, day) {
+				keys = append(keys, day)
+			}
+		}
 		if len(keys) > maxBacktestSeries {
 			return nil, echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("回测需 %d 组辅助行情，最多支持 %d 组，请缩小排名标的范围或减少引用的周期", len(keys), maxBacktestSeries))
 		}
@@ -53,11 +61,15 @@ func (s *Server) backtestHistory(ctx context.Context, kf KlinesFetcher, cs *stra
 		mainHistory = cs.MarketHistory(main)
 	}
 	// 主图过滤和榜单过滤都只使用历史成交额，且可能使用不同的周期。
-	if minVolume := cs.Def.Filters.MinQuoteVolume24h; minVolume != nil && *minVolume > 0 &&
-		(len(keys) > 0 || cs.UsesMarketUniverse()) && minutes > 0 && 1440%minutes == 0 {
+	if minVolume != nil && *minVolume > 0 &&
+		(events || len(keys) > 0 || cs.UsesMarketUniverse()) && minutes > 0 && 1440%minutes == 0 {
 		mainHistory = max(mainHistory, 1440/minutes)
 	}
 	warmup := max(0, mainHistory-1)
+	if events {
+		// 首根主柱内的事件只能使用开盘之前已收盘的行情，与其他排名成员使用相同截止时刻。
+		warmup = mainHistory
+	}
 	if warmup > maxBacktestExtraPages*backtestPageLimit {
 		return nil, historyLimitError()
 	}
@@ -78,6 +90,9 @@ func (s *Server) backtestHistory(ctx context.Context, kf KlinesFetcher, cs *stra
 	// 按总页数限制整个请求，不能截掉前段数据或删减排名成员。
 	firstClose := h.candles[0].TS + interval
 	lastClose := h.candles[len(h.candles)-1].TS + interval
+	if events {
+		firstClose -= interval
+	}
 	if mainHistory > 0 {
 		h.addSeries(main, all, max(0, firstClose-int64(mainHistory)*interval), lastClose-interval, nil)
 	}

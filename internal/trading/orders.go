@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	"binance-trader/internal/execution"
@@ -199,6 +198,9 @@ func (d *Desk) dispatchReserved(ctx context.Context, o intent, b book) (*model.O
 		return d.send(ctx, o)
 	}
 	d.emitReservation(&o)
+	if err := o.Signal.CheckEntryTime(time.Now()); err != nil {
+		return d.cancelUnsent(o, err)
+	}
 	return d.match(o, b)
 }
 
@@ -293,19 +295,49 @@ func (d *Desk) reserve(o *intent, a account, b book) error {
 		}
 		o.Ticket.Borrow = h.Borrow
 	} else {
+		if err := o.Signal.CheckEntryTime(time.Now()); err != nil {
+			return err
+		}
 		if err := d.entryPermission(t, o.strategyEntry()); err != nil {
 			return err
 		}
-		if held {
+		adding := o.Signal.IsAdd()
+		if held && !adding {
 			return errors.New("已有同方向仓位")
 		}
-		for _, other := range d.s.Open {
+		for key, other := range d.s.Open {
+			if adding && key == t.key() {
+				continue
+			}
 			p := other.Position
 			if p.Universe == t.Universe && p.Symbol == t.Symbol && (p.MarginMode == t.MarginMode && !a.hedge || p.StrategyID != "" || o.Signal.StrategyID != "") {
 				return errors.New("不可叠加单向或策略持仓")
 			}
 		}
+		if adding {
+			p := &h.Position
+			if !held || h.Borrow || t.Borrow || h.Hedge != o.Hedge || p.Leverage != o.Leverage ||
+				o.Info.Inverse != h.Info.Inverse || o.Info.Unit != h.Info.Unit ||
+				o.Info.Quote != h.Info.Quote || o.Info.Base != h.Info.Base || o.Info.Step != h.Info.Step ||
+				!o.Signal.MatchesScaleIn(p, false) {
+				return errors.New("原仓不存在或合约规格、杠杆或借贷状态不符")
+			}
+			if d.x.mode != Paper && !a.matches(h) {
+				return errors.New("交易所持仓与原仓不一致，禁止加仓")
+			}
+			// Refresh equity and exposure together before the portfolio checks.
+			mark(&h, b.price(!t.buy()), b.fx, b.underlying)
+			d.s.Open[t.key()] = h
+		}
 		r := d.risk()
+		if adding {
+			p := &h.Position
+			if err := execution.CheckScaleIn(o.Signal, p, o.Exposure, r.Equity, p.CurrentPrice, h.entryValue()); err != nil {
+				return err
+			}
+			o.AddBase = &entryBasis{Qty: p.Qty, Price: p.EntryPrice, Margin: h.Margin, Fee: h.Fee, Notional: h.entryValue()}
+			r.Gross += max(0, h.Info.value(p.Qty, o.Reference, b.fx)-h.Exposure)
+		}
 		if exists {
 			r.Reserved -= prev.Reserve
 			r.Gross -= prev.Exposure
@@ -315,11 +347,8 @@ func (d *Desk) reserve(o *intent, a account, b book) error {
 		if o.Signal.StrategyID != "" && (cfg.Market.Universe != t.Universe || d.eligible != nil && !d.eligible(t.Symbol)) {
 			return errors.New("策略标的已退出当前监控池")
 		}
-		for _, excluded := range cfg.Market.ExcludeSymbols {
-			v := strings.TrimSpace(excluded)
-			if strings.EqualFold(v, t.Symbol) || strings.EqualFold(v, o.Info.Base) {
-				return errors.New("该标的已被排除")
-			}
+		if execution.EntryExcluded(cfg.Market.ExcludeSymbols, t.Symbol, o.Info.Base) {
+			return errors.New("该标的已被排除")
 		}
 		if r.Halted {
 			return errors.New("风险暂停或有未确认委托，禁止新增风险")
@@ -332,7 +361,7 @@ func (d *Desk) reserve(o *intent, a account, b book) error {
 				}
 			}
 		}
-		if count >= c.MaxOpenPositions {
+		if count > c.MaxOpenPositions || !adding && count == c.MaxOpenPositions {
 			return errors.New("达到全市场仓位上限")
 		}
 		if c.MaxSpreadPct > 0 && 100*(b.price(true)-b.price(false))/b.mid() > c.MaxSpreadPct {
@@ -354,7 +383,7 @@ func (d *Desk) reserve(o *intent, a account, b book) error {
 			if t.Portfolio && a.collateral < o.Reserve || !t.Borrow && a.available < o.Reserve {
 				return errors.New("交易所可用资金不足")
 			}
-			if a.position != 0 || t.Universe == "margin" && a.debt > 0 {
+			if !adding && a.position != 0 || t.Universe == "margin" && a.debt > 0 {
 				return errors.New("交易所已有仓位或借款，请先核实")
 			}
 			if t.Universe == "margin" && t.Side == "SHORT" && a.inventory > 0 {
@@ -364,6 +393,9 @@ func (d *Desk) reserve(o *intent, a account, b book) error {
 	}
 	if d.x.mode != Paper && (t.Universe == "spot" || t.Universe == "margin") {
 		if t.buy() {
+			if o.AddBase != nil && (a.freeBase+1e-12 < h.Position.Qty || a.inventory+1e-12 < d.protectedAsset(t, o.Info.Base, id)) {
+				return errors.New("基础资产不足以覆盖已有仓位，禁止加仓")
+			}
 			protected := d.protectedAsset(t, o.Info.Quote, id)
 			if protected > 0 && a.available+1e-10 < protected*b.fx+o.Reserve {
 				return errors.New("报价资产已用于其他持仓、委托或闪兑")
@@ -444,11 +476,52 @@ func (o intent) localTrigger() bool {
 func (o intent) algo() bool {
 	return futures(o.Ticket.Universe) && o.Ticket.conditional() && !o.Triggered
 }
+
+func (o intent) cancellableRemainder(p model.Position) bool {
+	if o.Ticket.Action != "OPEN" || !cancelable(o.Order.Status) {
+		return false
+	}
+	if o.Signal.IsAdd() {
+		return o.matchesAdd(&p)
+	}
+	return o.Order.ClientID == p.EntryClientID && o.Order.Status == "PARTIALLY_FILLED"
+}
+
 func (d *Desk) ExitPosition(ctx context.Context, e execution.ExitRequest) (*model.Order, float64, error) {
 	d.routeMu.RLock()
 	defer d.routeMu.RUnlock()
+	// A strategy can receive a protective edge after only part of its
+	// entry filled. Cancel only that entry, then re-read the final quantity.
+	if e.TriggerActivity != nil && e.Fraction == 1 && e.ExpectedQty == 0 {
+		d.mu.Lock()
+		var remainder string
+		for id, pending := range d.s.Pending {
+			p := d.s.Open[pending.Ticket.key()].Position
+			if pending.strategyEntry() && p.StrategyID == pending.Signal.StrategyID &&
+				p.EntryClientID == e.EntryClientID && p.EntryTS.Equal(e.EntryTS) && p.Symbol == e.Symbol &&
+				pending.cancellableRemainder(p) {
+				remainder = id
+				break
+			}
+		}
+		d.mu.Unlock()
+		if remainder != "" {
+			if err := d.cancelEntryRemainder(ctx, remainder); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
 	return d.exitPosition(ctx, e)
 }
+
+func (d *Desk) cancelEntryRemainder(ctx context.Context, id string) error {
+	canceled, err := d.cancel(ctx, d.x.mode, id)
+	if err != nil || canceled == nil || active(canceled.Status) {
+		return errors.New("策略退出前无法取消剩余开仓委托，请核对")
+	}
+	return nil
+}
+
 func (d *Desk) exitPosition(ctx context.Context, e execution.ExitRequest) (*model.Order, float64, error) {
 	if !valid(e.Fraction) || e.Fraction > 1 || e.EntryClientID == "" || e.EntryTS.IsZero() {
 		return nil, 0, errors.New("平仓参数不完整")

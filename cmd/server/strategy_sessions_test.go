@@ -54,6 +54,31 @@ func TestLivePrimaryGapRetainsElapsedTimeButNotIndicatorHistory(t *testing.T) {
 	}
 }
 
+func TestFundingExitRestrictsEntriesToVerifiedPerpetuals(t *testing.T) {
+	r, eng, _, _ := setupTestRunner(t, &mockRunnerBroker{mode: "off"})
+	eng.SetUniverse([]model.SymbolMeta{
+		{Symbol: "A", ContractType: "PERPETUAL"},
+		{Symbol: "B", ContractType: "CURRENT_QUARTER"},
+		{Symbol: "C"},
+		{Symbol: "D", ContractType: "PERPETUAL", ExitOnly: true},
+	})
+	def := strategyx.DefaultStrategy(r.cfgMgr.Get())
+	def.Exits.Trigger = &strategyx.Trigger{Type: strategyx.TriggerFunding}
+	for _, scope := range []strategyx.Scope{{Type: "pool"}, {Type: "symbol", Symbols: []string{"A", "B", "C", "D"}}} {
+		def.Scope = scope
+		if got := r.scopeSymbols(def); len(got) != 1 || got[0] != "A" {
+			t.Fatalf("funding exit unavailable: %v", got)
+		}
+	}
+	if snap, ok := eng.EventSnapshot("A"); !ok || !def.SupportsContract(snap.ContractType) {
+		t.Fatalf("lost contract type in event snapshot: %+v", snap)
+	}
+	def.Exits.Trigger = nil
+	if got := r.scopeSymbols(def); len(got) != 3 {
+		t.Fatalf("non-funding rules unexpectedly filtered: %v", got)
+	}
+}
+
 func TestWaitingRulesStayWithOriginalSession(t *testing.T) {
 	r, eng, _, defs := setupTestRunner(t, &mockRunnerBroker{mode: "off"})
 	const sym = "BTCUSDT"

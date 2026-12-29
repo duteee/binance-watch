@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -31,10 +33,10 @@ type strategyManager interface {
 }
 
 // liveRunner 实盘策略运行器：装载已启用策略 × 作用域币种，各（策略×币种）一个会话。
-// 每会话自维护已收盘 K 线缓冲（策略周期），仅在新收盘 bar 到达时用 strategyx 纯函数
-// 状态机评估一次；事件经现有 Manager 执行通道落单（开仓/全平/分批平），
-// 与回测共用同一评估核心（docs/STRATEGY_DESIGN.md `9）。
+// 每个账户串行推进主周期收盘和显式触发事件，异步提交到统一交易通道。
+// 只有成交回执和持仓账本可以改变已成交仓位。
 type liveRunner struct {
+	stopping     atomic.Bool
 	accountID    string
 	accountMode  string
 	publish      func(string, any)
@@ -51,6 +53,8 @@ type liveRunner struct {
 	now          func() time.Time // wall clock for determining completed primary candles
 	references   liveMarket
 	sessionEpoch uint64
+	clocks       eventInbox
+	memory       memoryJournal
 
 	mu           sync.Mutex
 	sessions     map[string]*liveSession
@@ -60,24 +64,40 @@ type liveRunner struct {
 }
 
 type liveSession struct {
+	sourceEpoch     uint64
 	entryID         string     // 当前仓位的开仓编号，异步退出不能认领同名新仓
 	universe        string     // session bars and signals must stay in their source market
 	mu              sync.Mutex // 保护 state 与 candles 的并发确认（执行 goroutine 回写成交）
 	def             *strategyx.Strategy
 	engine          *strategyx.Engine
 	state           *strategyx.State
+	memory          *sessionCheckpoint
 	candles         []model.Candle // 已收盘 bar（策略周期），追加式缓冲
 	lastEvalTS      int64
 	lastEvalWarning string
 	alignEntry      bool // one-time alignment after a fill or ledger restoration
 	exitOnly        bool
+	outsidePool     bool
 	inFlightEntry   bool // 避免异步开仓在途时跨分钟 bar 重复触发信号
+	inFlightExit    bool
+	eventCache      *strategyx.Evaluator
+	eventVersion    int64
+	eventAsOf       int64
+	retryClockAt    int64
+	retryPrimaryAt  int64
+	protectCloseAt  int64 // only protective actions after a partial close batch
+	closeThrough    map[string]int64
+	missingClose    map[string]int64
+	clockWarnings   map[string]string
 }
 
 func newLiveRunner(eng *market.Engine, mgr strategyManager, st store.Store, hub *api.Hub, nt *notify.Notifier, cfgMgr *config.Manager, stratStore strategyx.StrategyStore) *liveRunner {
 	r := &liveRunner{
 		eng: eng, mgr: mgr, st: st, hub: hub, nt: nt, cfgMgr: cfgMgr,
-		stratStore: stratStore, sessions: map[string]*liveSession{}, now: time.Now,
+		stratStore: stratStore, sessions: map[string]*liveSession{}, now: time.Now, clocks: newEventInbox(),
+	}
+	if db, ok := stratStore.(checkpointStore); ok {
+		r.memory.store, r.memory.wake = db, make(chan struct{}, 1)
 	}
 	// 信号序号种子：同订单序号，重启后从历史最大信号 ID 继续，避免 ID 与历史信号重复。
 	if st != nil {
@@ -120,23 +140,51 @@ func (r *liveRunner) run(ctx context.Context) {
 }
 
 func (r *liveRunner) runUntil(ctx context.Context, stop <-chan struct{}) {
+	defer r.memory.start(r.accountID)()
+	defer r.flushSettledMemory()
 	defer r.orders.Wait()
+	defer r.clocks.plan.Store(nil)
+	defer r.stopping.Store(true)
+	select {
+	case <-stop:
+		return
+	default:
+	}
 	r.reload()
+	if desk, ok := r.mgr.(backgroundDesk); ok {
+		child, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r.dispatch(func() { r.backgroundLoop(child, desk) })
+	}
+	r.tickAll(ctx)
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	ticks := 0
-	for {
+	for !r.stopping.Load() {
 		select {
 		case <-stop:
 			return
 		case <-ctx.Done():
 			return
+		case item := <-r.clocks.in:
+			select {
+			case <-stop:
+				if item.ack != nil {
+					item.ack <- false
+				}
+				return
+			default:
+			}
+			r.receive(ctx, item)
+		case <-r.clocks.ready:
+			r.flushObservations(ctx)
 		case <-t.C:
 			ticks++
 			if ticks%5 == 0 {
 				r.reload() // 策略增删/启停每 5s 对账一次
 			}
 			r.tickAll(ctx)
+			r.tickTimers(ctx)
 		}
 	}
 }
@@ -164,26 +212,49 @@ func (r *liveRunner) ActiveTargets() []model.ActiveTarget {
 	r.mu.Unlock()
 
 	out := make([]model.ActiveTarget, 0)
+	now := time.Now()
+	if r.now != nil {
+		now = r.now()
+	}
 	for _, sess := range sessions {
 		sess.mu.Lock()
 		def := sess.def
 		st := sess.state
 		phase := st.Phase()
+		memory := st.Memory
+		exitOnly := sess.exitOnly || sess.outsidePool
+		if exitOnly && st.Position == nil {
+			sess.mu.Unlock()
+			continue
+		}
+		closedAt := strategyx.MarketClosedAt(now.Unix(), def.Timeframe)
+		if memory.ActiveUntil > 0 && (phase == "IDLE" || phase == "ACTIVE") {
+			// A recovered finite window has no relative indices until the
+			// first new primary close. Use its absolute clock in the meantime.
+			phase = "IDLE"
+			if memory.ActiveUntil >= closedAt {
+				phase = "ACTIVE"
+			}
+		}
+		workflowState := memory.StateName(def.Workflow)
+		if def.Workflow != nil && phase == "IDLE" && def.Activation == nil && memory.Current != "" {
+			phase = "ACTIVE"
+		}
 		if phase == "IDLE" {
 			sess.mu.Unlock()
 			continue
 		}
-		if phase == "ACTIVE" && def.Activation == nil {
+		if phase == "ACTIVE" && def.Activation == nil && def.Workflow == nil {
 			sess.mu.Unlock()
 			continue
 		}
 		sym := st.Symbol
 		remainBars := 0
-		if def.Activation != nil && st.ActiveUntilIdx >= 0 && st.LastEvalIdx >= 0 {
-			remainBars = st.ActiveUntilIdx - st.LastEvalIdx
-			if remainBars < 0 {
-				remainBars = 0
-			}
+		period := int64(max(1, strategyx.IntervalMinutes(def.Timeframe))) * 60
+		if memory.ActiveUntil > 0 {
+			remainBars = int(max(0, memory.ActiveUntil-closedAt) / period)
+		} else if def.Activation != nil && !memory.PermanentActive && st.ActiveUntilIdx >= 0 && st.LastEvalIdx >= 0 {
+			remainBars = max(0, st.ActiveUntilIdx-st.LastEvalIdx)
 		}
 		actAt := st.ActivatedAt
 		trigPx := st.ActivatedPrice
@@ -228,15 +299,15 @@ func (r *liveRunner) ActiveTargets() []model.ActiveTarget {
 		if trigPx > 0 && curPx > 0 {
 			chgPct = (curPx - trigPx) / trigPx * 100
 		}
-		mins := strategyx.IntervalMinutes(def.Timeframe)
-		if mins <= 0 {
-			mins = 1
-		}
 		var activatedTime, expiresTime time.Time
 		if actAt > 0 {
 			activatedTime = time.Unix(actAt, 0)
-			if remainBars > 0 {
-				expiresTime = time.Now().Add(time.Duration(remainBars*mins) * time.Minute)
+			expires := closedAt + (int64(remainBars)+1)*period
+			if memory.ActiveUntil > 0 {
+				expires = memory.ActiveUntil + period
+			}
+			if !memory.PermanentActive && (remainBars > 0 || memory.ActiveUntil > 0) && expires < 253402300800 {
+				expiresTime = time.Unix(expires, 0)
 			}
 		}
 		reason := "策略监控中"
@@ -249,7 +320,17 @@ func (r *liveRunner) ActiveTargets() []model.ActiveTarget {
 		case "ARMED":
 			reason = waiting
 		case "ACTIVE":
-			reason = fmt.Sprintf("异动激活 · 剩余 %d 根 (%s)", remainBars, def.Timeframe)
+			if memory.PermanentActive {
+				reason = "永久激活"
+			} else if def.Activation != nil {
+				reason = fmt.Sprintf("异动激活 · 剩余 %d 根 (%s)", remainBars, def.Timeframe)
+			}
+			if def.Activation != nil && def.Activation.FirstSide != "" && !memory.FirstFilled {
+				reason += " · 等待首次开" + strategyx.SideZh(def.Activation.FirstSide)
+			}
+		}
+		if exitOnly {
+			reason = "仅管理原持仓 · " + reason
 		}
 		out = append(out, model.ActiveTarget{
 			StrategyID:       def.ID,
@@ -260,6 +341,9 @@ func (r *liveRunner) ActiveTargets() []model.ActiveTarget {
 			ActivatedAt:      activatedTime,
 			ExpiresAt:        expiresTime,
 			RemainBars:       remainBars,
+			PermanentActive:  memory.PermanentActive && !exitOnly,
+			FirstFilled:      memory.FirstFilled,
+			WorkflowState:    workflowState,
 			TriggerPrice:     trigPx,
 			CurrentPrice:     curPx,
 			ChangeFromActPct: chgPct,
@@ -299,6 +383,7 @@ func (r *liveRunner) broadcastActiveIfChanged() {
 	var b strings.Builder
 	for _, t := range targets {
 		fmt.Fprintf(&b, "%s|%s|%s|%d|%.4f|%q;", t.StrategyID, t.Symbol, t.Phase, t.RemainBars, t.PositionPnLPct, t.Reason)
+		fmt.Fprintf(&b, "%t|%t|%q;", t.PermanentActive, t.FirstFilled, t.WorkflowState)
 	}
 	key := b.String()
 	r.mu.Lock()
@@ -327,7 +412,11 @@ func (r *liveRunner) OnPositionClosed(symbol string) {
 	for _, sess := range matched {
 		sess.mu.Lock()
 		if sess.state.Position != nil {
-			sess.state.ConfirmExit()
+			// 平仓通知只带币种，送达前会话可能已接管同币新仓。
+			// 与 executeEntry 保持相同锁序，核对账本到清仓之间不能插入成交回写。
+			if _, held := r.ownedPosition(universe, symbol, sess.def.ID, sess.entryID); !held {
+				sess.confirmFlat(r.now().UnixMilli())
+			}
 		}
 		sess.mu.Unlock()
 	}
@@ -335,6 +424,7 @@ func (r *liveRunner) OnPositionClosed(symbol string) {
 }
 
 func (r *liveRunner) tickAll(ctx context.Context) {
+	r.flushObservations(ctx)
 	r.mu.Lock()
 	sessions := make([]*liveSession, 0, len(r.sessions))
 	for _, s := range r.sessions {
@@ -365,19 +455,23 @@ func (r *liveRunner) tickSession(ctx context.Context, sess *liveSession) {
 }
 
 func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, data *strategyx.MarketData) {
+	r.evaluatePrimary(ctx, sess, data, false, nil)
+}
+
+func (r *liveRunner) evaluatePrimary(ctx context.Context, sess *liveSession, data *strategyx.MarketData, protection bool, closes []strategyx.MarketEvent) {
 	if sess.universe != "" && sess.universe != r.cfgMgr.Get().Market.Universe {
 		return
 	}
 	sym := sess.state.Symbol
 
 	sess.mu.Lock()
-	if len(sess.candles) == 0 {
+	if len(sess.candles) == 0 || sess.inFlightExit || sess.inFlightEntry && sess.def.UsesEvents() {
 		sess.mu.Unlock()
 		return
 	}
 	idx := len(sess.candles) - 1
 	barTS := sess.candles[idx].TS
-	if barTS == sess.lastEvalTS {
+	if barTS <= sess.lastEvalTS {
 		sess.mu.Unlock()
 		return
 	}
@@ -391,7 +485,7 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 	def := sess.def
 	engine := sess.engine
 	state := sess.state
-	exitOnly := sess.exitOnly
+	exitOnly := sess.exitOnly || protection
 	sess.mu.Unlock()
 
 	now := r.now()
@@ -407,10 +501,10 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 		quote = &snap.QuoteVolume24h
 	}
 	// Filters suppress new risk, never the management of an existing position.
-	if !hasSnap || snap.ExitOnly || def.EntryRestriction(sym, quote) != "" || barEnd < now.Unix()/60*60 {
+	if !hasSnap || snap.ExitOnly || !def.SupportsContract(snap.ContractType) || def.EntryRestriction(sym, quote) != "" || barEnd < now.Unix()/60*60 {
 		exitOnly = true
 	}
-	if exitOnly {
+	if exitOnly && len(closes) == 0 {
 		sess.mu.Lock()
 		if state.Position == nil {
 			state.ResetArmed()
@@ -421,11 +515,8 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 	}
 
 	ev := strategyx.NewEvaluator(candles, strategyExtras(snap))
-	var policyMarket *strategyx.MarketData
 	if data != nil {
 		ev.SetMarket(sym, data)
-		// Async orders only need the frozen membership, never full candle histories.
-		policyMarket = &strategyx.MarketData{Universe: data.Universe, Excluded: data.Excluded}
 	}
 
 	metrics := ev.SnapshotMetrics(idx)
@@ -437,14 +528,13 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 	}
 
 	sess.mu.Lock()
-	prevRuleLast := map[string]int{}
-	for k, v := range state.RuleLastIdx {
-		prevRuleLast[k] = v
+	if hasSnap {
+		sess.observePool(!snap.ExitOnly && def.SupportsContract(snap.ContractType))
 	}
-	prevLastEntry := state.LastEntryIdx
+	decision := sess.decision(now, exitOnly)
 	prevActIdx := state.ActivatedIdx
-	events := engine.StepWithEligibility(state, ev, idx, !exitOnly)
-	entryID := sess.entryID
+	events := engine.StepWithEligibility(state, ev, idx, !exitOnly && !sess.inFlightEntry && !sess.inFlightExit, closes...)
+	sess.checkpoint(barEnd, len(events) > 0)
 	newlyActivated := def.Activation != nil && state.ActivatedIdx == idx && state.ActivatedIdx != prevActIdx
 	observationKey := func(stage int) string {
 		return fmt.Sprintf("%d/%d/%d", def.Version, candles[idx].TS, stage)
@@ -467,10 +557,13 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 	} else {
 		sess.lastEvalWarning = ""
 	}
-	inFlight := sess.inFlightEntry
 	sess.mu.Unlock()
 
 	if newlyActivated {
+		window := fmt.Sprintf("保持%d根%s", def.Activation.HoldBars, def.Timeframe)
+		if def.Activation.Permanent {
+			window = "永久激活"
+		}
 		r.mgr.RecordAudit(model.AuditEvent{
 			Kind:           "ACTIVATED",
 			ObservationKey: observationKey(0),
@@ -478,7 +571,7 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 			Symbol:         sym,
 			StrategyID:     def.ID,
 			Price:          candles[idx].Close,
-			Reason:         fmt.Sprintf("策略%s触发异动激活（保持%d根%s）", def.Name, def.Activation.HoldBars, def.Timeframe),
+			Reason:         fmt.Sprintf("策略%s触发异动激活（%s）", def.Name, window),
 			Metrics:        metrics,
 		})
 	}
@@ -486,27 +579,97 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 		event.Universe = sess.universe
 		r.mgr.RecordAudit(event)
 	}
+	if len(events) > 0 && events[0].TriggerTimeframe != "" {
+		for _, in := range closes {
+			if in.Timeframe == events[0].TriggerTimeframe {
+				metrics = eventMetrics(metrics, in)
+				decision.exitOnly = decision.exitOnly || now.UnixMilli()-in.TimeMS > model.EventEntryTTL.Milliseconds()
+				break
+			}
+		}
+	}
+	decision.snap, decision.hasSnap, decision.metrics = snap, hasSnap, metrics
+	r.submitEvents(ctx, sess, def, ev, events, decision, data)
+}
 
-	if len(events) == 0 {
+type strategyDecision struct {
+	now      time.Time
+	entryID  string
+	exitOnly bool
+	inFlight bool
+	snap     model.Snapshot
+	hasSnap  bool
+	metrics  map[string]float64
+}
+
+// Called under the session lock, before either type of evaluation.
+func (s *liveSession) decision(now time.Time, exitOnly bool) strategyDecision {
+	return strategyDecision{now: now, entryID: s.entryID, exitOnly: exitOnly, inFlight: s.inFlightEntry}
+}
+
+func (r *liveRunner) submitEvents(ctx context.Context, sess *liveSession, def *strategyx.Strategy, ev *strategyx.Evaluator, events []strategyx.Event, decision strategyDecision, data *strategyx.MarketData) {
+	if len(events) == 0 || r.stopping.Load() || ctx.Err() != nil {
 		return
 	}
+	sym := sess.state.Symbol
+	entryID, metrics := decision.entryID, decision.metrics
+	var policyMarket *strategyx.MarketData
+	if data != nil {
+		// Async orders only need the frozen membership, never full candle histories.
+		policyMarket = &strategyx.MarketData{Universe: data.Universe, Excluded: data.Excluded}
+	}
+	// An event may arrive while the broker still owns the previous exit.
+	// Reserve once for the whole exit/reversal/scale-out batch.
+	addsRisk := events[0].Kind == "entry" || events[0].Kind == "add"
+	if !addsRisk {
+		sess.mu.Lock()
+		if sess.inFlightExit || sess.entryID != entryID || sess.state.Position == nil {
+			sess.mu.Unlock()
+			return
+		}
+		sess.inFlightExit = true
+		sess.mu.Unlock()
+	}
+	dispatch := func(job func()) {
+		r.dispatch(func() {
+			defer func() {
+				select {
+				case r.clocks.ready <- struct{}{}:
+				default:
+				}
+			}()
+			if !addsRisk {
+				defer func() {
+					sess.mu.Lock()
+					sess.inFlightExit = false
+					sess.mu.Unlock()
+				}()
+			}
+			job()
+		})
+	}
 
-	halted := r.mgr.Halted() || exitOnly
+	halted := r.mgr.Halted() || decision.exitOnly
 	for i := 0; i < len(events); i++ {
 		e := events[i]
 		switch e.Kind {
-		case "entry":
+		case "entry", "add":
 			if halted {
 				r.suppressed(sess, def, e, "开仓已暂停或标的仅跟踪")
 				slog.Info("strategy entry suppressed while halted", "account", r.accountID, "strategy", def.ID, "symbol", sym)
 				continue
 			}
-			if inFlight {
+			if decision.inFlight {
 				r.suppressed(sess, def, e, "已有开仓请求正在处理")
 				continue
 			}
-			sig := r.buildSignal(def, sess, e, snap, hasSnap, metrics)
-			if !r.recordSignal(sig, def, now) {
+			sig := r.buildSignal(def, sess, e, decision.snap, decision.hasSnap, metrics)
+			usdt := r.sizeEntry(def, ev, e, entryID, &sig)
+			if e.Kind == "add" && !(usdt > 0) {
+				r.suppressed(sess, def, e, "原仓位已变更或剩余加仓预算不足")
+				continue
+			}
+			if !r.recordSignal(sig, def, decision.now) {
 				continue
 			}
 			sess.mu.Lock()
@@ -516,8 +679,7 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 			if r.nt != nil {
 				r.notifySignal("策略信号", fmt.Sprintf("%s %s %s · %s", sym, e.Side, def.Name, sig.Reason))
 			}
-			usdt := strategyx.SizingNotional(def, ev, e.Index, r.mgr.Equity(), e.Price)
-			r.dispatch(func() { r.executeEntry(ctx, sess, def, e, sig, usdt, policyMarket) })
+			dispatch(func() { r.executeEntry(ctx, sess, def, e, sig, usdt, policyMarket) })
 		case "exit":
 			// 反手为 [exit, entry] 组合：必须先平后开，串行同 goroutine 执行。
 			if i+1 < len(events) && events[i+1].Kind == "entry" {
@@ -525,12 +687,12 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 				i++
 				if halted {
 					r.suppressed(sess, def, entryEv, "停开期间只执行反手的退出步骤")
-					r.dispatch(func() { r.executeExitSync(ctx, sess, def, entryID, e, metrics) })
+					dispatch(func() { r.executeExitSync(ctx, sess, def, entryID, e, metrics) })
 					continue
 				}
-				sig := r.buildSignal(def, sess, entryEv, snap, hasSnap, metrics)
-				if !r.recordSignal(sig, def, now) {
-					r.dispatch(func() { r.executeExitSync(ctx, sess, def, entryID, e, metrics) })
+				sig := r.buildSignal(def, sess, entryEv, decision.snap, decision.hasSnap, metrics)
+				if !r.recordSignal(sig, def, decision.now) {
+					dispatch(func() { r.executeExitSync(ctx, sess, def, entryID, e, metrics) })
 					continue
 				}
 				revReason := fmt.Sprintf("反手触发：%s平仓 → 转%s (%s)", e.Side, entryEv.Side, sig.Reason)
@@ -554,35 +716,55 @@ func (r *liveRunner) evaluateSession(ctx context.Context, sess *liveSession, dat
 				sess.mu.Lock()
 				sess.inFlightEntry = true
 				sess.mu.Unlock()
-				usdt := strategyx.SizingNotional(def, ev, entryEv.Index, r.mgr.Equity(), entryEv.Price)
-				r.dispatch(func() {
-					prevLast, prevRule, reqUsdt, m := prevLastEntry, prevRuleLast, usdt, metrics
-					if r.executeExitSync(ctx, sess, def, entryID, e, m) {
-						r.executeEntry(ctx, sess, def, entryEv, sig, reqUsdt, policyMarket)
+				// Freeze the signal's closed bars, never the pre-exit balance.
+				// The runner may reuse its indicator cache during settlement.
+				sizing := strategyx.NewEvaluator(ev.Candles, nil)
+				dispatch(func() {
+					if r.executeExitSync(ctx, sess, def, entryID, e, metrics) {
+						usdt := r.sizeEntry(def, sizing, entryEv, "", &sig)
+						r.executeEntry(ctx, sess, def, entryEv, sig, usdt, policyMarket)
 					} else {
 						r.skipped(sig, "反手退出尚未完成")
 						sess.mu.Lock()
 						sess.inFlightEntry = false
 						// 平仓失败未完成反手：恢复反向规则冷却下标以便下次重试
-						if v, ok := prevRule[entryEv.RuleID]; ok {
-							sess.state.RuleLastIdx[entryEv.RuleID] = v
-						} else {
-							delete(sess.state.RuleLastIdx, entryEv.RuleID)
-						}
-						sess.state.LastEntryIdx = prevLast
+						sess.state.RollbackReverse(entryEv)
+						sess.checkpoint(0, true)
 						sess.mu.Unlock()
 					}
 				})
 				continue
 			}
-			r.dispatch(func() { r.executeExitSync(ctx, sess, def, entryID, e, metrics) })
+			dispatch(func() { r.executeExitSync(ctx, sess, def, entryID, e, metrics) })
 		case "scaleOut":
 			// Step emits only scale-outs in this branch. Apply fractions in order
 			// against the remaining quantity, just like the backtest.
-			r.dispatch(func() { r.executeScaleOuts(ctx, sess, def, entryID, events, metrics) })
+			dispatch(func() { r.executeScaleOuts(ctx, sess, def, entryID, events, metrics) })
 			return
 		}
 	}
+}
+
+func (r *liveRunner) sizeEntry(def *strategyx.Strategy, ev *strategyx.Evaluator, e strategyx.Event, entryID string, sig *model.Signal) float64 {
+	equity := r.mgr.Equity()
+	if e.Kind == "add" {
+		p, ok := r.ownedPosition(sig.Universe, sig.Symbol, def.ID, entryID)
+		if !ok || entryID == "" || p.Side != sig.Side || p.StrategyVersion != def.Version ||
+			p.Reduced || len(p.ScaleOutSteps) != 0 || len(p.ScaleInSteps) != e.ScaleInIdx {
+			return 0
+		}
+		sig.AddEntryID, sig.AddEntryTS, sig.AddStep = entryID, p.EntryTS, e.ScaleInIdx+1
+		// The ledger rechecks the actual cost including contract units under its lock.
+		return def.Position.AdditionNotional(e.ScaleInIdx, p.InitialNotional, equity, p.EntryMetrics[strategyx.RiskLimitMetric], 0)
+	}
+	size := strategyx.SizingNotional(def, ev, e.Index, equity, e.Price)
+	if limit := def.RiskLimitPct(equity, size); limit > 0 {
+		metrics := make(map[string]float64, len(sig.Metrics)+1)
+		maps.Copy(metrics, sig.Metrics)
+		metrics[strategyx.RiskLimitMetric] = limit
+		sig.Metrics = metrics
+	}
+	return size
 }
 
 func (r *liveRunner) recordSignal(sig model.Signal, def *strategyx.Strategy, now time.Time) bool {
@@ -635,12 +817,24 @@ func entrySignal(def *strategyx.Strategy, sess *liveSession, e strategyx.Event) 
 	if tfSec <= 0 {
 		tfSec = 60
 	}
+	ts := time.Unix(e.Time+tfSec, 0)
+	var deadline int64
+	if e.TimeMS > 0 {
+		ts = time.UnixMilli(e.TimeMS)
+	}
+	if e.Kind == "add" {
+		ruleName = e.Detail
+	}
+	if e.TimeMS > 0 || e.Kind == "add" {
+		deadline = ts.Add(model.EventEntryTTL).UnixMilli()
+	}
 	return model.Signal{
-		Symbol: sess.state.Symbol, Universe: sess.universe,
+		EntryDeadlineMS: deadline,
+		Symbol:          sess.state.Symbol, Universe: sess.universe,
 		Type: model.SignalType(ruleName), Side: e.Side, Price: e.Price,
 		Reason:     fmt.Sprintf("策略%s@%d·%s", def.Name, def.Version, ruleName),
 		StrategyID: def.ID, StrategyName: def.Name, StrategyVersion: def.Version, SwitchRevision: def.SwitchRevision, RuleID: e.RuleID,
-		TS: time.Unix(e.Time+tfSec, 0),
+		TS: ts,
 	}
 }
 
@@ -659,14 +853,19 @@ func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *s
 		sess.mu.Lock()
 		sess.inFlightEntry = false
 		sess.mu.Unlock()
+		if sig.IsAdd() {
+			r.clocks.fillsChanged.Store(true)
+		}
 	}()
-	policy, err := strategyx.FreezePolicy(def, data)
-	if err != nil {
-		r.skipped(sig, "冻结退出规则失败")
-		slog.Error("unable to freeze strategy", "account", r.accountID, "err", err)
-		return
+	if !sig.IsAdd() {
+		policy, err := strategyx.FreezePolicy(def, data)
+		if err != nil {
+			r.skipped(sig, "冻结退出规则失败")
+			slog.Error("unable to freeze strategy", "account", r.accountID, "err", err)
+			return
+		}
+		sig.ExitPolicy = policy
 	}
-	sig.ExitPolicy = policy
 	// An account can opt out, or a new version can replace this definition,
 	// between the last periodic reload and dispatch. Frozen exits are separate.
 	if r.stratStore != nil {
@@ -677,7 +876,52 @@ func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *s
 			return
 		}
 	}
+	if r.stopping.Load() || ctx.Err() != nil {
+		r.skipped(sig, "账户策略已停止")
+		return
+	}
+	sess.mu.Lock()
+	exitOnly := sess.exitOnly || sess.outsidePool
+	sess.mu.Unlock()
+	if exitOnly {
+		r.skipped(sig, "原策略已转为仅退出或标的已移出监控池")
+		return
+	}
+	if sess.universe != "" {
+		route, _ := r.currentSource()
+		// The selected market and the feed can change at different times,
+		// especially while a reversal waits for a closing fill.
+		if r.cfgMgr.Get().Market.Universe != sess.universe || route.universe != sess.universe || route.epoch != sess.sourceEpoch {
+			r.skipped(sig, "策略信号的行情市场或数据源已变更")
+			return
+		}
+	}
+	if sig.EntryDeadlineMS != 0 {
+		if err := sig.CheckEntryTime(r.now()); err != nil {
+			r.skipped(sig, err.Error())
+			return
+		}
+	}
+	if usdt <= 0 || math.IsNaN(usdt) || math.IsInf(usdt, 0) {
+		r.skipped(sig, "策略定仓金额无效或风险数据尚未就绪")
+		return
+	}
 	order, err := r.mgr.OpenFromSignalWithSize(ctx, sig, usdt)
+	// A partial fill can accompany a failed remainder. Protect any quantity
+	// the ledger already owns, even when the original call returns an error.
+	if order != nil && order.ClientID != "" {
+		sess.mu.Lock()
+		if sig.IsAdd() {
+			if pos, ok := r.ownedPosition(sess.universe, sig.Symbol, def.ID, sig.AddEntryID); ok &&
+				sess.entryID == sig.AddEntryID && pos.EntryTS.Equal(sig.AddEntryTS) && sess.state.Position != nil {
+				sess.state.Position.SyncFills(pos)
+			}
+		} else if pos, ok := r.ownedPosition(sess.universe, sig.Symbol, def.ID, order.ClientID); ok && sess.state.Position == nil {
+			sess.restoreFill(pos, e.Index)
+		}
+		sess.mu.Unlock()
+		r.broadcastActiveIfChanged()
+	}
 	if err != nil {
 		if order == nil {
 			r.skipped(sig, "开仓未确认，请核对风控和委托记录")
@@ -686,21 +930,13 @@ func (r *liveRunner) executeEntry(ctx context.Context, sess *liveSession, def *s
 		r.broadcast("signalRejected", map[string]any{"symbol": sig.Symbol, "error": err.Error()})
 		return
 	}
-	sess.mu.Lock()
-	if pos, ok := r.ownedPosition(sig.Symbol, def.ID, order.ClientID); ok && sess.state.Position == nil {
-		sess.entryID = order.ClientID
-		sess.alignEntry = true
-		sess.state.RestorePosition(pos, e.Index)
-	}
-	sess.mu.Unlock()
-	r.broadcastActiveIfChanged()
 }
 
 // executeExitSync 执行离场并报告是否已回到空仓状态（反手串行编排用）。
 // 仅允许反手本策略发起且开仓编号匹配的持仓。
 func (r *liveRunner) executeExitSync(ctx context.Context, sess *liveSession, def *strategyx.Strategy, entryID string, e strategyx.Event, metrics map[string]float64) bool {
 	sym := sess.state.Symbol
-	pos, found := r.ownedPosition(sym, def.ID, entryID)
+	pos, found := r.ownedPosition(sess.universe, sym, def.ID, entryID)
 	if !found {
 		return false
 	}
@@ -710,7 +946,11 @@ func (r *liveRunner) executeExitSync(ctx context.Context, sess *liveSession, def
 	}
 	reason := fmt.Sprintf("策略退出:%s·%s", def.Name, detail)
 	trigger := r.exitActivity(pos, e, false)
-	if _, _, err := r.mgr.ExitPosition(ctx, execution.ExitRequest{Symbol: sym, Reason: reason, EntryTS: pos.EntryTS, EntryClientID: entryID, Fraction: 1, Metrics: metrics, TriggerActivity: trigger}); err != nil {
+	order, _, err := r.mgr.ExitPosition(ctx, execution.ExitRequest{Symbol: sym, Reason: reason, EntryTS: pos.EntryTS, EntryClientID: entryID, Fraction: 1, Metrics: metrics, TriggerActivity: trigger})
+	if err == nil {
+		err = r.confirmClosed(sess, entryID, order)
+	}
+	if err != nil {
 		failed := r.exitActivity(pos, e, true)
 		r.mgr.RecordAudit(model.AuditEvent{
 			JournalActivities: exitFacts(trigger, failed),
@@ -725,16 +965,38 @@ func (r *liveRunner) executeExitSync(ctx context.Context, sess *liveSession, def
 			Detail:            err.Error(),
 			Metrics:           metrics,
 		})
-		slog.Warn("strategy exit failed, will retry on next bar", "account", r.accountID, "strategy", def.ID, "symbol", sym, "err", err)
+		slog.Warn("strategy exit not confirmed, check order status", "account", r.accountID, "strategy", def.ID, "symbol", sym, "err", err)
 		return false
 	}
-	// OnPositionClosed clears the session before settlement returns.
 	return true
+}
+
+// A broker acknowledgement can accompany a residual position (for example
+// after lot rounding). Never let it unlock the opening leg of a reversal.
+func (r *liveRunner) confirmClosed(sess *liveSession, entryID string, order *model.Order) error {
+	if order == nil || !(order.FilledQty > 0) {
+		return fmt.Errorf("未确认平仓成交数量")
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.entryID != entryID {
+		return fmt.Errorf("平仓期间持仓身份已变化")
+	}
+	for _, p := range r.mgr.Positions() {
+		if p.Symbol == sess.state.Symbol && (p.Universe == "" || sess.universe == "" || p.Universe == sess.universe) {
+			return fmt.Errorf("账本仍有持仓，取消反手开仓")
+		}
+	}
+	// OnPositionClosed usually performs this step before settlement returns.
+	if sess.state.Position != nil {
+		sess.confirmFlat(r.now().UnixMilli())
+	}
+	return nil
 }
 
 func (r *liveRunner) executeScaleOuts(ctx context.Context, sess *liveSession, def *strategyx.Strategy, entryID string, events []strategyx.Event, metrics map[string]float64) {
 	sym := sess.state.Symbol
-	pos, found := r.ownedPosition(sym, def.ID, entryID)
+	pos, found := r.ownedPosition(sess.universe, sym, def.ID, entryID)
 	if !found {
 		return
 	}
@@ -749,7 +1011,7 @@ func (r *liveRunner) executeScaleOuts(ctx context.Context, sess *liveSession, de
 			Fraction: e.Fraction, ScaleOutStep: e.ScaleOutIdx + 1, Metrics: metrics, TriggerActivity: trigger,
 		})
 		// 部分成交可能同时返回错误。先以原仓位账本核对，未成交的委托不能推进退出公式。
-		current, stillHeld := r.ownedPosition(sym, def.ID, entryID)
+		current, stillHeld := r.ownedPosition(sess.universe, sym, def.ID, entryID)
 		sess.mu.Lock()
 		if stillHeld && sess.state.Position != nil && sess.entryID == entryID {
 			sess.state.Position.RestoreScaleOuts(current.ScaleOutSteps)
@@ -777,9 +1039,9 @@ func (r *liveRunner) executeScaleOuts(ctx context.Context, sess *liveSession, de
 	}
 }
 
-func (r *liveRunner) ownedPosition(symbol, strategyID, entryID string) (model.Position, bool) {
+func (r *liveRunner) ownedPosition(universe, symbol, strategyID, entryID string) (model.Position, bool) {
 	for _, p := range r.mgr.Positions() {
-		if p.Symbol == symbol && p.StrategyID == strategyID && p.EntryClientID == entryID {
+		if (p.Universe == "" || universe == "" || p.Universe == universe) && p.Symbol == symbol && p.StrategyID == strategyID && p.EntryClientID == entryID {
 			return p, true
 		}
 	}

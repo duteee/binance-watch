@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"binance-trader/internal/execution"
 	"binance-trader/internal/model"
 )
 
@@ -209,12 +210,41 @@ func TestHeadlessDeskPollStopsUnmanagedPosition(t *testing.T) {
 	}
 }
 
+func TestStrategyExitCancelsOnlyOwnPartialEntry(t *testing.T) {
+	c := tradingConfig(t, Paper)
+	var price atomic.Int64
+	price.Store(100)
+	d := fakeDesk(t, &c, t.TempDir(), &price)
+	in := ticket(Paper, "spot")
+	in.Type, in.Price, in.TIF, in.Qty = "LIMIT", 100, "GTC", 10
+	o, err := d.submit(t.Context(), in, model.Signal{StrategyID: "opening", StrategyVersion: 1}, 0, false)
+	if err != nil || o.Status != "PARTIALLY_FILLED" {
+		t.Fatal(o, err)
+	}
+	p := d.s.Open[in.key()].Position
+	req := execution.ExitRequest{Symbol: p.Symbol, EntryClientID: o.ClientID, Fraction: 1, TriggerActivity: &model.Activity{}}
+	if _, _, err := d.ExitPosition(t.Context(), req); err == nil || len(d.s.Pending) != 1 {
+		t.Fatal("stale exit canceled the current entry")
+	}
+	req.EntryTS = p.EntryTS
+	exit, _, err := d.ExitPosition(t.Context(), req)
+	if err != nil || exit.FilledQty != o.FilledQty || len(d.s.Open) != 0 || len(d.s.Pending) != 0 {
+		t.Fatalf("failed to protect partial entry: %+v %v", exit, err)
+	}
+}
+
 func TestStopCancelsPartialEntry(t *testing.T) {
 	c := tradingConfig(t, Paper)
 	c.Risk.StopLossPct = 5
 	var price atomic.Int64
 	price.Store(100)
 	d := fakeDesk(t, &c, t.TempDir(), &price)
+	var facts []model.SettledFill
+	d.emit = func(kind string, v any) {
+		if kind == "settledFill" {
+			facts = append(facts, v.(model.SettledFill))
+		}
+	}
 	in := ticket(Paper, "spot")
 	in.Type = "LIMIT"
 	in.Price = 100
@@ -228,5 +258,9 @@ func TestStopCancelsPartialEntry(t *testing.T) {
 	d.pollPosition(context.Background(), in.key(), true)
 	if len(d.Positions()) != 0 || len(d.View().Pending) != 0 || d.View().Recent[1].Status != "CANCELED" {
 		t.Fatal(d.View())
+	}
+	if len(facts) != 2 || facts[0].Order.ClientID != order.ClientID || facts[0].PositionQty != 2 ||
+		!facts[1].PositionChanged || facts[1].PositionQty != 0 || facts[1].Order.ClientID == order.ClientID {
+		t.Fatalf("expected only partial entry and protective exit, no fill for cancellation: %+v", facts)
 	}
 }

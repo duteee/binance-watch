@@ -210,8 +210,5 @@ func (x *exchange) inspectPM(ctx context.Context, t Ticket, i instrument, b book
 	if !matched {
 		return a, errors.New("组合保证金未返回目标合约风险记录")
 	}
-	if t.Action == "OPEN" && a.position != 0 {
-		return a, errors.New("组合保证金已有同方向仓位")
-	}
 	return a, nil
 }

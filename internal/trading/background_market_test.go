@@ -24,7 +24,8 @@ func TestBackgroundMarketLinkedExit(t *testing.T) {
 			d := fakeDesk(t, &c, t.TempDir(), &px)
 			def := &strategyx.Strategy{
 				ID: "linked", Name: "linked", Timeframe: "1m",
-				EntryRules: []strategyx.EntryRule{{ID: "buy", Side: "LONG", WhenExpr: "unrelated"}},
+				EntryRules: []strategyx.EntryRule{{ID: "buy", Side: "LONG", WhenExpr: "unrelated",
+					Trigger: &strategyx.Trigger{Type: strategyx.TriggerBarClose, Timeframe: "15m"}}},
 				Sources: map[string]strategyx.MarketSource{
 					"unrelated": {Symbol: "BNBUSDT", Expr: "close > 0"},
 					"bear":      {Symbol: "ETHUSDT", Timeframe: "1h", Expr: "close < open"},
@@ -58,6 +59,9 @@ func TestBackgroundMarketLinkedExit(t *testing.T) {
 				open, price := end-60, 100
 				switch q.Get("symbol") {
 				case "BTCUSDT":
+					if q.Get("interval") == "15m" {
+						t.Error("background exit fetched an entry-only close")
+					}
 					if scenario == "stop" {
 						price = 90
 					}

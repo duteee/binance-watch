@@ -19,11 +19,17 @@ async function main() {
   };
   const dialog = page.getByRole("dialog", { name: "策略库" });
   const button = (root, name) => root.getByRole("button", { name, exact: true });
+  const chooseTemplate = async name => {
+    await button(dialog, "新建").click();
+    const picker = page.getByRole("dialog", { name: "新建策略", exact: true });
+    await button(picker, name).click();
+    await picker.waitFor({ state: "hidden" });
+  };
   const field = (name) => dialog.getByLabel(name, { exact: true });
   try {
     await page.goto(base);
     await button(page.locator("header"), "策略库").first().click();
-    await button(dialog, "多阶段模板").click();
+    await chooseTemplate("多阶段 · 突破回踩");
     const fast = field("fastLine 的公式");
     assert.equal(await fast.inputValue(), "ma($fast)");
     await button(dialog, "校验草稿").click();
@@ -76,7 +82,7 @@ async function main() {
     assert.equal(saved.variables.fastLine, "ma(8)");
     assert.equal(saved.entryRules[0].stages.length, 2);
     assert.equal(saved.entryRules[0].when.all[1].atom.rightBarsAgo, 1);
-    await button(dialog, "联动排名模板").click();
+    await chooseTemplate("联动排名 · 强度选币");
     await button(dialog, "联动与排名").click();
     const score = field("strengthRank 的评分表达式");
     assert.equal(await score.inputValue(), "changePct(1)");

@@ -28,6 +28,7 @@ const CODE_LABEL_MAP: Record<string, (s: string) => string> = {
   trailing: (s) => `触发移动止盈平${s}`,
   timeStop: (s) => `时间止损平${s}（持仓超时）`,
   scaleOut: (s) => `分批止盈平${s}`,
+  liquidation: (s) => `逐仓强平${s}`,
   endOfData: (s) => `回测结束强制平${s}`,
   activation: (s) => `入池异动触发当场开${s}`,
   signal: (s) => `满足策略规则开${s}`,

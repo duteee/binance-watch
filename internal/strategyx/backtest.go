@@ -10,34 +10,43 @@ import (
 
 // BacktestOptions 回测参数。FeeRate==0 取默认 0.001（与影子账本一致），负数视为 0。
 type BacktestOptions struct {
-	StartTime   int64
-	EndTime     int64
-	Market      *MarketData
-	Capital     float64
-	FeeRate     float64
-	SlippageBps float64
+	EventReplay          *EventReplay
+	Execution            *ReplayExecution
+	AdditionalStrategies []*CompiledStrategy
+	StartTime            int64
+	EndTime              int64
+	Market               *MarketData
+	Capital              float64
+	FeeRate              float64
+	SlippageBps          float64
 }
 
 type Trade struct {
-	Side          string  `json:"side"`
-	RuleID        string  `json:"ruleId,omitempty"`
-	RuleName      string  `json:"ruleName,omitempty"`
-	EntryTime     int64   `json:"entryTime"`
-	EntryIndex    int     `json:"entryIndex"`
-	EntryPrice    float64 `json:"entryPrice"`
-	ExitTime      int64   `json:"exitTime"`
-	ExitIndex     int     `json:"exitIndex"`
-	ExitPrice     float64 `json:"exitPrice"`
-	Qty           float64 `json:"qty"`
-	EntryNotional float64 `json:"entryNotionalUsdt"`
-	EntryReason   string  `json:"entryReason"`
-	EntryDetail   string  `json:"entryDetail,omitempty"`
-	ExitReason    string  `json:"exitReason"`
-	ExitDetail    string  `json:"exitDetail,omitempty"`
-	PnL           float64 `json:"pnlUsdt"`
-	PnLPct        float64 `json:"pnlPct"`
-	Fees          float64 `json:"feesUsdt"`
-	BarsHeld      int     `json:"barsHeld"`
+	StrategyID        string  `json:"strategyId,omitempty"`
+	Funding           float64 `json:"fundingUsdt,omitempty"`
+	EntrySignalTimeMS int64   `json:"entrySignalTimeMs,omitempty"`
+	ExitSignalTimeMS  int64   `json:"exitSignalTimeMs,omitempty"`
+	EntryTimeMS       int64   `json:"entryTimeMs,omitempty"`
+	ExitTimeMS        int64   `json:"exitTimeMs,omitempty"`
+	Side              string  `json:"side"`
+	RuleID            string  `json:"ruleId,omitempty"`
+	RuleName          string  `json:"ruleName,omitempty"`
+	EntryTime         int64   `json:"entryTime"`
+	EntryIndex        int     `json:"entryIndex"`
+	EntryPrice        float64 `json:"entryPrice"`
+	ExitTime          int64   `json:"exitTime"`
+	ExitIndex         int     `json:"exitIndex"`
+	ExitPrice         float64 `json:"exitPrice"`
+	Qty               float64 `json:"qty"`
+	EntryNotional     float64 `json:"entryNotionalUsdt"`
+	EntryReason       string  `json:"entryReason"`
+	EntryDetail       string  `json:"entryDetail,omitempty"`
+	ExitReason        string  `json:"exitReason"`
+	ExitDetail        string  `json:"exitDetail,omitempty"`
+	PnL               float64 `json:"pnlUsdt"`
+	PnLPct            float64 `json:"pnlPct"`
+	Fees              float64 `json:"feesUsdt"`
+	BarsHeld          int     `json:"barsHeld"`
 }
 
 // Marker 图表交易标记（前端据此构建 lightweight-charts markers）。
@@ -62,6 +71,7 @@ type ActivationRecord struct {
 	EndTime      int64   `json:"endTime,omitempty"`
 	EndIndex     int     `json:"endIndex,omitempty"`
 	HoldBars     int     `json:"holdBars"`
+	Permanent    bool    `json:"permanent,omitempty"`
 	TradesDuring int     `json:"tradesDuring"`
 	Reason       string  `json:"reason"`
 }
@@ -89,6 +99,7 @@ type Metrics struct {
 }
 
 type BacktestResult struct {
+	ExecutionReport
 	MembershipMode    string             `json:"membershipMode,omitempty"`
 	Membership        []PoolSnapshot     `json:"membership,omitempty"`
 	UnknownBars       int                `json:"unknownBars,omitempty"`
@@ -124,6 +135,14 @@ func RunBacktest(cs *CompiledStrategy, symbol string, candles []model.Candle, op
 func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string, candles []model.Candle, opts BacktestOptions) (*BacktestResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if len(opts.AdditionalStrategies) != 0 {
+		return nil, fmt.Errorf("多策略共享资金请使用组合回测")
+	}
+	// 只在选定区间内建立状态和图表下标。辅助行情的预热段仍由 Market 提供。
+	candles = replayBars(candles, opts.StartTime, opts.EndTime)
+	if cs.Def.UsesEvents() || opts.EventReplay != nil || opts.Execution != nil {
+		return singleEventReplay(ctx, cs, symbol, candles, opts)
 	}
 	capital, feeRate, slip := backtestSettings(opts)
 
@@ -167,11 +186,13 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 		ev.warn(warning)
 	}
 	st := NewState(marketSymbol(symbol))
+	st.trace = &res.ExecutionReport
 	var gate poolGate
 	minutes := IntervalMinutes(cs.Def.Timeframe)
 	var volume quoteWindow
 	cash := capital
 	var fill backtestFill
+	var risk riskBudgetReport
 	var pending []Event
 	inPosBars := 0
 	activeRecIdx := -1
@@ -197,6 +218,7 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 		if trade.Qty <= 0 {
 			return
 		}
+		risk.observe(fill)
 		if period > 0 {
 			// 图表下标不含缺失的 K 线，持仓时长与时间止损仍按真实经过的周期计算。
 			trade.BarsHeld = int((trade.ExitTime - trade.EntryTime) / period)
@@ -229,10 +251,15 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if cs.Def.UsesMemory() && candles[i].FromTicks {
+			return nil, fmt.Errorf("%s 存在未确认的主周期行情", symbol)
+		}
 		if i == 0 || candles[i].TS != candles[i-1].TS+period {
 			if i > 0 {
 				st.RestartWindow(int((candles[i].TS - candles[base].TS) / period))
-				activeRecIdx = -1
+				if !cs.Def.UsesMemory() {
+					activeRecIdx = -1
+				}
 				ev.warn("主行情断档，指标及入场确认重新预热")
 			}
 			base = i
@@ -259,10 +286,8 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 					continue
 				}
 				eq := cash
-				notional := SizingNotional(cs.Def, ev, e.Index, eq, openPx)
-				if notional > eq {
-					notional = eq
-				}
+				requested := SizingNotional(cs.Def, ev, e.Index, eq, openPx)
+				notional := min(requested, eq)
 				if e.Side == SideLong && feeRate > 0 && notional*(1+feeRate) > cash {
 					notional = cash / (1 + feeRate)
 				}
@@ -272,11 +297,13 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 				adverseUp := e.Side == SideLong
 				fx := backtestPrice(openPx, slip, adverseUp)
 				fill = newBacktestFill(e, i, notional, fx, feeRate)
+				fill.setRiskBudget(cs.Def.Position.Sizing, eq)
 				cash -= notional
 				if e.Side == SideLong {
 					cash -= fill.openingFee
 				}
-				st.ConfirmEntry(e.Side, e.RuleID, idx-1, candles[i].TS, fx)
+				st.confirmReplayEntry(e, idx-1, candles[i].TS, candles[i].TS*1000, fx)
+				st.Position.SetRiskLimit(cs.Def, eq, requested)
 				if activeRecIdx >= 0 && activeRecIdx < len(res.Activations) {
 					res.Activations[activeRecIdx].TradesDuring++
 				}
@@ -307,7 +334,7 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 				if e.Reason == ReasonReverse && len(res.Markers) > beforeLen {
 					revExitMarkerIdx = len(res.Markers) - 1
 				}
-				st.ConfirmExit()
+				st.confirmReplayExit(candles[i].TS * 1000)
 				fill = backtestFill{}
 			case "scaleOut":
 				if st.Position == nil || e.Fraction <= 0 {
@@ -321,18 +348,19 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 					st.Position.ConfirmScaleOut(e.ScaleOutIdx)
 				}
 				if fill.qty <= 1e-12 {
-					st.ConfirmExit()
+					st.confirmReplayExit(candles[i].TS * 1000)
 					fill = backtestFill{}
 				}
 			}
 		}
 		if revExitMarkerIdx >= 0 && st.Position == nil {
 			res.Trades[len(res.Trades)-1].unfilledReverse()
+			res.Markers[revExitMarkerIdx].Reason = ReasonSignalExit
 		}
 		pending = nil
 
-		// 2) 已收盘 bar 判定（最后一根不判定：无次根可成交）。
-		if i < len(candles)-1 {
+		// 2) 末根空仓时仍能激活或切换状态。无下一根开盘，不会产生新成交。
+		if i < len(candles)-1 || st.Position == nil && cs.Def.UsesMemory() {
 			prevActIdx := st.ActivatedIdx
 			var quote *float64
 			if min := cs.Def.Filters.MinQuoteVolume24h; min != nil && *min > 0 {
@@ -355,7 +383,7 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 			pending = eng.StepWithEligibility(st, ev, idx, restriction == "")
 			if cs.Def.Activation != nil {
 				if st.ActivatedIdx == idx && st.ActivatedIdx != prevActIdx {
-					actReason := fmt.Sprintf("异动入池（保持%d根）", cs.Def.Activation.HoldBars)
+					actReason := cs.Def.Activation.description()
 					res.Markers = append(res.Markers, Marker{
 						Time: candles[i].TS, Index: i, Kind: "activated",
 						Price: candles[i].Close, Reason: actReason,
@@ -363,7 +391,7 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 					res.Activations = append(res.Activations, ActivationRecord{
 						Time: candles[i].TS, Index: i, Price: candles[i].Close,
 						EndTime: candles[i].TS, EndIndex: i,
-						HoldBars: cs.Def.Activation.HoldBars, Reason: actReason,
+						HoldBars: cs.Def.Activation.HoldBars, Permanent: cs.Def.Activation.Permanent, Reason: actReason,
 					})
 					activeRecIdx = len(res.Activations) - 1
 				}
@@ -407,7 +435,7 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 	if len(cs.inputs) > 0 && len(candles) > 0 {
 		res.MarketSnapshot = cs.marketSnapshot(ev, len(ev.Candles)-1)
 	}
-	res.Warnings = ev.Warnings()
+	res.Warnings = risk.warnings(ev.Warnings())
 	res.FinalEquity = cash
 	if len(candles) > 0 {
 		res.EquityCurve[len(res.EquityCurve)-1].Equity = cash
@@ -422,15 +450,15 @@ func RunBacktestContext(ctx context.Context, cs *CompiledStrategy, symbol string
 // SizingNotional 统一仓位定容计算（回测与实盘共用）：
 //   - fixedUsdt: 固定名义金额
 //   - pctEquity: 按账户权益百分比
-//   - riskPct:   以损定仓（单笔最大亏损 = 权益 × riskPct%，按固定%或 ATR(14) 止损距离反推名义金额）
+//   - riskPct:   以损定仓（目标风险预算 = 权益 × riskPct%，实际亏损可能超过预算）
 func SizingNotional(def *Strategy, ev *Evaluator, idx int, equity, price float64) float64 {
-	if def == nil || equity <= 0 {
+	if def == nil || equity <= 0 || !formulaFinite(equity) {
 		return 0
 	}
 	s := def.Position.Sizing
 	switch s.Mode {
 	case "pctEquity":
-		return equity * s.Value / 100
+		return def.Position.FirstNotional(equity * s.Value / 100)
 	case "riskPct":
 		if def.Exits.StopLoss == nil || def.Exits.StopLoss.Value <= 0 || s.Value <= 0 {
 			return 0
@@ -451,13 +479,13 @@ func SizingNotional(def *Strategy, ev *Evaluator, idx int, equity, price float64
 		if stopPct <= 0 {
 			return 0
 		}
-		return equity * (s.Value / 100) / (stopPct / 100)
+		return def.Position.FirstNotional(equity * (s.Value / (stopPct + s.RiskBufferPct)))
 	default: // fixedUsdt（缺省）
 		v := s.Value
 		if v <= 0 {
 			v = equity
 		}
-		return v
+		return def.Position.FirstNotional(v)
 	}
 }
 
@@ -470,6 +498,15 @@ func pctOf(pnl, base float64) float64 {
 
 func computeMetrics(trades []Trade, equity []EquityPoint, inPosBars, totalBars int, tf string) Metrics {
 	return summarizeMetrics(len(trades), func(i int) Trade { return trades[i] }, equity, inPosBars, totalBars, tf)
+}
+
+type drawdown struct{ peak, maxPct float64 }
+
+func (d *drawdown) observe(equity float64) {
+	d.peak = max(d.peak, equity)
+	if d.peak > 0 {
+		d.maxPct = max(d.maxPct, (d.peak-equity)/d.peak*100)
+	}
 }
 
 func summarizeMetrics(count int, trade func(int) Trade, equity []EquityPoint, inPosBars, totalBars int, tf string) Metrics {
@@ -505,19 +542,11 @@ func summarizeMetrics(count int, trade func(int) Trade, equity []EquityPoint, in
 		m.ProfitFactor = m.GrossProfit / m.GrossLoss
 	}
 	// 最大回撤（权益曲线峰谷）。
-	peak, maxDD := 0.0, 0.0
+	var dd drawdown
 	for _, p := range equity {
-		if p.Equity > peak {
-			peak = p.Equity
-		}
-		if peak > 0 {
-			dd := (peak - p.Equity) / peak * 100
-			if dd > maxDD {
-				maxDD = dd
-			}
-		}
+		dd.observe(p.Equity)
 	}
-	m.MaxDrawdownPct = maxDD
+	m.MaxDrawdownPct = dd.maxPct
 	if totalBars > 0 {
 		m.ExposurePct = float64(inPosBars) / float64(totalBars) * 100
 	}

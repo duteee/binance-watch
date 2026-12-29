@@ -30,7 +30,9 @@ async function main() {
   const frame = () => ({ status: status(), symbols: [], positions: [] });
   let sockets = 0, connection;
   let tested = 0;
+  let strategyUpdates = 0;
   let unsettled = true;
+  page.on("dialog", popup => { errors.push("Unexpected native " + popup.type()); void popup.dismiss(); });
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(6000);
   const button = (scope, name) => scope.getByRole("button", { name, exact: true });
@@ -77,6 +79,14 @@ async function main() {
       }
       if (p === "/api/config") return send({ market: { universe: "spot" }, risk: {}, scanner: {}, execution: {} });
       if (p === "/api/strategies") return send([shared]);
+      if (p === "/api/strategies/validate") return send({ ok: true });
+      if (p === "/api/strategies/shared" && req.method() === "PUT") {
+        assert.equal(req.headers()["x-account-revision"], "rev-d");
+        assert.equal(req.postDataJSON().expectedEnabled, false);
+        assert.equal(req.postDataJSON().enabled, true);
+        strategyUpdates++;
+        return send({ ...shared, enabled: true, version: shared.version + 1 });
+      }
       if (p === "/api/strategies/shared" && req.method() === "DELETE") {
         assert.equal(new URL(req.url()).search, "?version=0");
         assert.equal(req.headers()["x-account-revision"], group.revision);
@@ -140,8 +150,19 @@ async function main() {
     await button(page.locator("header"), "策略库").click();
     const library = page.getByRole("dialog", { name: "策略库" });
     await library.getByText("共享策略", { exact: true }).waitFor();
-    page.once("dialog", popup => popup.accept());
+    const deletion = page.getByRole("dialog", { name: "删除策略", exact: true });
+    const remove = library.getByTitle("删除策略", { exact: true });
+    await remove.click();
+    await deletion.getByText(/所有账户/).waitFor();
+    await deletion.getByText("v0", { exact: true }).waitFor();
+    assert(await deletion.evaluate(el => el.matches(":modal") && el.contains(document.activeElement)));
+    await snap("strategy-delete");
+    await page.keyboard.press("Escape");
+    await deletion.waitFor({ state: "hidden" });
+    assert(await remove.evaluate(el => el === document.activeElement));
+    assert.equal(shared.version, 0);
     await library.getByTitle("删除策略", { exact: true }).click();
+    await button(deletion, "确认删除").click();
     await library.getByText(/共享策略已变更，请重新核对/).waitFor();
     await library.getByText("已更新的共享版本", { exact: true }).waitFor();
     await library.getByText("当前版本 v0", { exact: true }).waitFor();
@@ -280,6 +301,21 @@ async function main() {
     await page.getByText(/策略自动开仓已开启/).waitFor();
     assert.equal(group.autoTrade,true);
     await button(page, "关闭设置").click();
+    await button(page.locator("header"), "策略库").click();
+    await library.getByText("已更新的共享版本", { exact: true }).click();
+    await library.getByRole("switch", { name: "启用扫描" }).click();
+    const liveSave = page.getByRole("dialog", { name: "保存实盘策略", exact: true });
+    await button(library, "保存策略").click();
+    await liveSave.getByText(/主账户.*真实资金/).waitFor();
+    assert(await liveSave.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await snap("strategy-live-mobile");
+    await button(liveSave, "取消").click();
+    assert.equal(strategyUpdates, 0);
+    await button(library, "保存策略").click();
+    await button(liveSave, "确认保存").click();
+    await liveSave.waitFor({ state: "hidden" });
+    assert.equal(strategyUpdates, 1);
+    await button(library, "关闭策略库").click();
     await open();
     await button(profile("本地沙盒"), "切换").click();
     await dialog.getByText(/原实盘账户切走后仍会在后台运行/).waitFor();

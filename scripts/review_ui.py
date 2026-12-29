@@ -163,12 +163,18 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         print("settings rejected blank loss limit and saved complete offline form OK")
         click("关闭风控中心")
         click("策略库", "header button")
-        click("新建", "button")
+        library = 'dialog[open][aria-label="策略库"]'
+
+        def choose_template(name):
+            click("新建", library + " button")
+            click(name, 'dialog[open][aria-label="新建策略"] button')
+
+        choose_template("基础策略")
         assert js("document.body.innerText.includes('新建策略') && document.body.innerText.includes('条件组')")
-        click("异动模板", "button")
-        assert js("""[...document.querySelectorAll("aside input")].some(e => e.value === "小盘异动 5m 双均线反手")""")
+        choose_template("异动激活 · 均线反手")
+        assert js("""[...document.querySelectorAll("#strategy-basic input")].some(e => e.value === "小盘异动 5m 双均线反手")""")
         assert js("""(() => {
-            const period = [...document.querySelectorAll('select')].find(s => s.querySelector('option[value="1w"]'));
+            const period = [...document.querySelectorAll('#strategy-basic select')].find(s => s.querySelector('option[value="1w"]'));
             if (!period || period.value !== '5m') return false;
             period.value = '1w';
             period.dispatchEvent(new Event('change', {bubbles: true}));
@@ -177,16 +183,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         time.sleep(0.15)
         assert js("""[...document.querySelectorAll('[role="switch"]')].some(s =>
             s.parentElement.innerText.includes("启用扫描") && s.disabled && s.getAttribute("aria-checked") === "false")""")
-        click("创建策略", "aside button")
-        click("", 'aside button[title="复制策略"]')
-        copied = """[...document.querySelectorAll("aside input")].some(e =>
+        click("创建策略", library + " button")
+        click("", library + ' button[title="复制策略"]')
+        copied = """[...document.querySelectorAll("#strategy-basic input")].some(e =>
                     e.value === "小盘异动 5m 双均线反手 副本")"""
         for _ in range(40):
             if js(copied):
                 break
             time.sleep(0.1)
-        assert js(copied), js("document.querySelector('aside').innerText.slice(0, 400)")
-        click("关闭", "aside button")
+        assert js(copied), js("document.querySelector('#strategy-basic').innerText.slice(0, 400)")
+        click("关闭", library + " button")
         print("new draft, strategy template, weekly interval and clone selection OK")
         call("Page.navigate", url=addr + "/#risk")
         time.sleep(0.9)

@@ -11,13 +11,15 @@ import (
 // Evaluator 单次评估会话：持有 K 线窗口与指标计算缓存，对某根 bar 求值条件树。
 // Extra 为实盘快照上下文（指标名 → 值，如 spreadPct），回测中可为空。
 type Evaluator struct {
-	market   *marketBinding
-	Candles  []model.Candle
-	Extra    map[string]float64
-	cache    map[string][][]float64
-	derived  map[*formulaSeries][]float64
-	position *PosState
-	warnings []string
+	event      *eventFrame
+	clockCache map[string]*Evaluator
+	market     *marketBinding
+	Candles    []model.Candle
+	Extra      map[string]float64
+	cache      map[string][][]float64
+	derived    map[*formulaSeries][]float64
+	position   *PosState
+	warnings   []string
 }
 
 func NewEvaluator(candles []model.Candle, extra map[string]float64) *Evaluator {
@@ -27,7 +29,15 @@ func NewEvaluator(candles []model.Candle, extra map[string]float64) *Evaluator {
 // Warnings 汇总不同原因，避免长回测逐根累积相同提示。
 func (e *Evaluator) Warnings() []string { return slices.Clone(e.warnings) }
 
+// ClearWarnings 供实盘复用指标缓存时开始新一轮诊断。历史回测可继续汇总。
+func (e *Evaluator) ClearWarnings() { e.warnings = e.warnings[:0] }
+
 func (e *Evaluator) warn(msg string) {
+	// 同一收盘的多个视图共享诊断，确认阶段的提示也必须回到调用方。
+	if e.event != nil && e.event.owner != nil {
+		e.event.owner.warn(msg)
+		return
+	}
 	if msg == "" || len(e.warnings) >= 12 {
 		return
 	}

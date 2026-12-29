@@ -13,6 +13,13 @@
 | 边界 | 责任 |
 | --- | --- |
 | [策略草稿](../frontend/src/lib/strategyDraft.ts) | 保留编辑中的写法，按当前模式提交条件。试跑只访问校验和回测接口。 |
+| [事件订阅](../internal/market/strategy_stream.go)与[账户路由](../cmd/server/events.go) | 多个账户共享公开行情连接，各账户独立消费。成交和持仓事件按发生账户分发。旧市场、旧版本或已停用账户的事件不能开启新仓。 |
+| [事件判定](../internal/strategyx/events.go)与[滚动窗口](../internal/strategyx/event_window.go) | 主周期和同时确认的显式收盘一起交给 `StepWithEligibility`。独立收盘和盘中事件走 `StepEvent`。同一轮已确认的同刻收盘先统一评估，信号退出优先于反手，入场按优先级和定义顺序选择。实时、持仓后台和回放共用相同求值器。断线时清空连续观察的依据，保留已发信号的冷却与去重记录。 |
+| [事件回放](../internal/strategyx/event_replay.go) | 合并事件文件与各周期收盘。同一毫秒不同标的的成交共享资金，同一标的按记录顺序逐笔推进。主周期与盘中撮合共用资金分配和费用计算。 |
+| [仓位计划](../internal/strategyx/position_plan.go)与[加仓检查](../internal/execution/scale_in.go) | 预算先拆分，再按首笔成交额计算档位。两套交易账本复用原仓身份、版本、方向、浮盈和额度校验。加仓更新原仓均价和档位，沿用最初冻结的退出规则。 |
+| [盘中价格保护](../cmd/server/price_protection.go) | 正常逐笔与收盘共用价格退出判断。行情不连续时重置公式窗口，保留价格极值和末价用于退出，禁止用积压的价格证据开仓或反手。 |
+| [撮合和结算](../internal/strategyx/replay_execution.go) | 单币与组合共用可选历史深度、参与率、资金费与线性逐仓模拟。多个策略独立判定，同批共享资金、标的仓位和剩余深度。 |
+| [模型授权](../internal/modelsignal/store.go)与[模型接口](../internal/api/model_signals.go) | 外部进程只读绑定行情、提交数值特征。先保存上报水位，再交由原账户策略评估。模型令牌不授予交易台操作权限。 |
 | [编译器](../internal/strategyx/compile.go) | 将激活、入场、确认与退出交给同一条件编译器。条件树和[公式](../internal/strategyx/formula.go)复用[指标目录](../internal/strategyx/indicators.go)，公式依赖在编译期检查。 |
 | [行情依赖](../internal/strategyx/market_plan.go) | 按实际使用的别名收集交易对、周期与历史窗口。进入后台后只保留退出和反手所需依赖。 |
 | [行情对齐](../internal/strategyx/market_data.go)与[横截面排名](../internal/strategyx/market_rank.go) | 每批 `MarketData` 只属于一个市场。按预期收盘时间精确取值，将断档分成独立的指标窗口。同一时点的所有目标共享比较组、过滤结果和名次。 |
@@ -24,7 +31,9 @@
 | [开仓限制](../internal/strategyx/eligibility.go)与[阶段推进](../internal/strategyx/stages.go) | 策略会话独立维护每条规则的进度。空仓开仓、持仓反手共用阶段判断。失去开仓资格时保留退出能力。 |
 | [持仓事实](../internal/strategyx/fills.go) | 执行器将成交均价和已成交档位同步回会话。[回测](../internal/strategyx/backtest.go)、[前台](../cmd/server/sessions.go)和[后台](../internal/trading/background.go)统一以成交前最后一次收盘为计时起点。 |
 
-用法和迁移细节见[策略编写指南](STRATEGY_RULES.md)与[组合回测指南](PORTFOLIO_BACKTEST.md)。
+用法和迁移细节见[策略编写指南](STRATEGY_RULES.md)、[组合回测指南](PORTFOLIO_BACKTEST.md)和 [Python 模型接入](PYTHON_MODELS.md)。
+
+同一账户的决策按序推进。交易请求由独立任务提交，先到的成交或在途委托期间的退出事件等待原委托返回后再核对。异步执行前复查账户、行情来源、策略版本和开关，退出须匹配原持仓。显式开仓在预留和发送前校验期限，已发委托仍按原编号核账。账本提交后，只有新增成交才发出内部 `settledFill` 事件，持仓数量取自同一次账本更新。后台仅为被开仓余单撤销步骤挡住、尚未尝试提交的显式全平信号保留重试，持仓身份改变时丢弃。策略信号、提交、拒绝、成交分别记录。后端持续运行才会接收新事件，服务重启恢复持仓和冻结规则，滚动窗口重新积累。
 
 ## 一笔委托经过哪些模块
 
@@ -110,11 +119,15 @@ WebSocket 订阅数量不控制行情、持仓监控和策略会话的生命周�
 
 在仓库根目录使用已安装的依赖。前端单测使用能直接加载 TypeScript 的 Node.js，本轮使用 Node 24。证书测试需要本机 OpenSSL。
 
+`make verify` 包含静态检查、普通 Go 测试、全量竞态检测、前后端构建与类型检查。竞态检测单独启用 CGO，需要[安装 C 编译器](../README.md)。检测只覆盖实际执行的代码路径。需要分别检查各模块时可使用以下命令。
+
 ```sh
 go vet ./...
 go test -count=1 -cover ./...
+make test-race
 go build ./...
 make test-frontend
+make test-models
 make test-qlib
 npm --prefix frontend run typecheck
 npm --prefix frontend run build

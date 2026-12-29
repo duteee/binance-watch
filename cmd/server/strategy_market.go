@@ -25,8 +25,8 @@ func (r *liveRunner) currentSource() (strategyRoute, api.KlinesFetcher) {
 	return strategyRoute{universe: r.cfgMgr.Get().Market.Universe}, nil
 }
 
-// Only the runner loop owns this cache. Reference candles are never fed to the
-// scanner, the session clock, or the position manager.
+// Only the runner loop owns this cache. Workflows consume their own confirmed
+// primary series here without altering the shared scanner or the price feed.
 type liveMarket struct {
 	route strategyRoute
 	asOf  int64
@@ -55,11 +55,24 @@ func (r *liveRunner) tickSessions(ctx context.Context, sessions []*liveSession) 
 		if sess.universe != "" && sess.universe != route.universe {
 			continue
 		}
-		r.pollNewBarsBefore(sess, sess.state.Symbol, asOf, primary)
+		confirmed := sess.def.UsesMemory()
+		if !confirmed {
+			r.pollNewBarsBefore(sess, sess.state.Symbol, asOf, primary)
+		}
 		sess.mu.Lock()
-		due := len(sess.candles) > 0 && sess.candles[len(sess.candles)-1].TS != sess.lastEvalTS
-		dependent := len(sess.def.Sources)+len(sess.def.Rankings) > 0
-		if due && dependent {
+		due := len(sess.candles) > 0 && sess.candles[len(sess.candles)-1].TS > sess.lastEvalTS
+		if confirmed && sess.retryPrimaryAt <= r.now().Unix() {
+			end := strategyx.MarketClosedAt(asOf, sess.def.Timeframe)
+			period := int64(strategyx.IntervalMinutes(sess.def.Timeframe)) * 60
+			due = due || len(sess.candles) == 0 || sess.lastEvalTS+period < end
+		}
+		dependent := confirmed || len(sess.def.Sources)+len(sess.def.Rankings) > 0
+		eventDue := sess.def.UsesEvents() && (sess.eventAsOf != asOf || sess.retryClockAt != 0 && sess.retryClockAt <= r.now().Unix())
+		if eventDue {
+			sess.eventAsOf = asOf
+			dependent = true
+		}
+		if due && dependent && !eventDue && !confirmed {
 			end := sess.candles[len(sess.candles)-1].TS + int64(strategyx.IntervalMinutes(sess.def.Timeframe))*60
 			if end < asOf {
 				dependent = sess.state.Position != nil
@@ -69,7 +82,7 @@ func (r *liveRunner) tickSessions(ctx context.Context, sessions []*liveSession) 
 			}
 		}
 		sess.mu.Unlock()
-		if !due {
+		if !due && !eventDue {
 			continue
 		}
 		if dependent {
@@ -107,7 +120,12 @@ func (r *liveRunner) tickSessions(ctx context.Context, sessions []*liveSession) 
 			// Backfill can extend an existing series for an earlier position
 			// close. Current ranks keep their original view of that series.
 			m.data.Series = maps.Clone(historical.Series)
-			maps.Copy(m.data.Series, previous.Series)
+			for key, bars := range previous.Series {
+				end := strategyx.MarketClosedAt(asOf, key.Timeframe)
+				if _, complete := strategyx.CloseInput(key.Symbol, key.Timeframe, end, bars); complete {
+					m.data.Series[key] = bars
+				}
+			}
 		}
 	}
 	for _, sess := range pending {
@@ -116,10 +134,38 @@ func (r *liveRunner) tickSessions(ctx context.Context, sessions []*liveSession) 
 			return
 		}
 		data := m.data
+		if sess.def.UsesMemory() {
+			r.installConfirmedPrimary(sess, data, asOf)
+		}
 		if _, old := late[sess]; old {
 			data = historical
 		}
-		r.evaluateSession(ctx, sess, data)
+		if sess.def.UsesEvents() && data != nil {
+			r.evaluateCloses(ctx, sess, asOf, data)
+		} else {
+			r.evaluateSession(ctx, sess, data)
+		}
+	}
+}
+
+// A sampled ticker can miss a wick, have a different open, or understate
+// volume. None of those approximations may latch a permanent workflow.
+func (r *liveRunner) installConfirmedPrimary(s *liveSession, data *strategyx.MarketData, asOf int64) {
+	tf, sym := s.def.Timeframe, s.state.Symbol
+	end := strategyx.MarketClosedAt(asOf, tf)
+	input, ok := strategyx.CloseInput(sym, tf, end, data.Series[strategyx.SeriesKey{Symbol: sym, Timeframe: tf}])
+	s.mu.Lock()
+	if ok {
+		s.retryPrimaryAt = 0
+		s.appendClosed(input.Candles, int64(strategyx.IntervalMinutes(tf))*60)
+	} else {
+		s.retryPrimaryAt = r.now().Unix() + 3
+	}
+	s.mu.Unlock()
+	if !ok {
+		r.clockWarning(s, "primary", "缺少 "+tf+" 主周期确认收盘行情，等待补齐后再判断编排")
+	} else {
+		r.clockWarning(s, "primary", "")
 	}
 }
 
@@ -134,16 +180,45 @@ func (r *liveRunner) referenceNeeds(pending []*liveSession, late map[*liveSessio
 	}
 	due := make(map[*liveSession]bool, len(pending))
 	groups := make(map[group][]string)
+	clockNeeds := map[strategyx.SeriesKey]bool{}
+	lag := map[strategyx.SeriesKey]int{}
+	needs := make(map[strategyx.SeriesKey]int)
 	for _, sess := range pending {
 		due[sess] = true
+		if sess.def.UsesMemory() {
+			key := strategyx.SeriesKey{Symbol: sess.state.Symbol, Timeframe: sess.def.Timeframe}
+			needs[key] = max(needs[key], sess.engine.PrimaryHistory())
+		}
+		if sess.def.UsesEvents() {
+			sess.mu.Lock()
+			for _, tr := range sess.def.Triggers() {
+				if tr.Type != strategyx.TriggerBarClose {
+					continue
+				}
+				end := strategyx.MarketClosedAt(m.asOf, tr.Timeframe)
+				if sess.needsClose(tr.Timeframe, end) && (m.asOf == end || sess.state.Position != nil) {
+					key := strategyx.SeriesKey{Symbol: sess.state.Symbol, Timeframe: tr.Timeframe}
+					clockNeeds[key] = true
+					if sess.state.Position != nil {
+						lag[key] = max(lag[key], strategyx.CloseBacklog(tr.Timeframe, sess.catchUpAfter(tr.Timeframe), end))
+					}
+				}
+			}
+			sess.mu.Unlock()
+		}
 		g := group{sess.engine, late[sess]}
 		groups[g] = append(groups[g], sess.state.Symbol)
 	}
-	needs := make(map[strategyx.SeriesKey]int)
 	collect := func(extendOnly bool) {
 		for g, symbols := range groups {
 			for _, key := range g.engine.MarketRequestsFor(symbols, m.data) {
-				_, frozen := m.data.Series[key]
+				if !extendOnly && g.engine.OnlyClockInputs() && !clockNeeds[key] {
+					continue
+				}
+				series, frozen := m.data.Series[key]
+				if frozen && g.engine.UsesCloseClock(key.Timeframe) {
+					_, frozen = strategyx.CloseInput(key.Symbol, key.Timeframe, strategyx.MarketClosedAt(m.asOf, key.Timeframe), series)
+				}
 				if (frozen && g.closedAt == 0) || (extendOnly && needs[key] == 0) {
 					continue
 				}
@@ -156,7 +231,7 @@ func (r *liveRunner) referenceNeeds(pending []*liveSession, late map[*liveSessio
 					age := strategyx.MarketClosedAt(m.asOf, key.Timeframe) - strategyx.MarketClosedAt(g.closedAt, key.Timeframe)
 					n = min(n, liveBufferMax) + int(age/(int64(strategyx.IntervalMinutes(key.Timeframe))*60))
 				}
-				needs[key] = max(needs[key], min(n, liveBufferMax))
+				needs[key] = max(needs[key], min(min(n, liveBufferMax)+lag[key], liveBufferMax))
 			}
 		}
 	}
@@ -168,7 +243,7 @@ func (r *liveRunner) referenceNeeds(pending []*liveSession, late map[*liveSessio
 	r.mu.Lock()
 	for _, sess := range r.sessions {
 		foreign := sess.universe != "" && sess.universe != m.route.universe
-		if due[sess] || foreign || len(sess.def.Sources)+len(sess.def.Rankings) == 0 {
+		if due[sess] || foreign || len(sess.def.Sources)+len(sess.def.Rankings) == 0 && !sess.def.UsesEvents() {
 			continue
 		}
 		g := group{sess.engine, 0}
@@ -270,7 +345,7 @@ func (r *liveRunner) fillReferences(ctx context.Context, source api.KlinesFetche
 	if source != nil && len(windows) > 0 {
 		fetch, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		work := make(chan *referenceWindow)
+		work := make(chan *referenceWindow, len(windows))
 		var wg sync.WaitGroup
 		for range min(8, len(windows)) {
 			wg.Add(1)
@@ -285,7 +360,24 @@ func (r *liveRunner) fillReferences(ctx context.Context, source api.KlinesFetche
 			work <- &windows[i]
 		}
 		close(work)
-		wg.Wait()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		// Continue to process intrabar signals during slow REST backfill.
+		// Only publish fetched timelines after all providers have finished.
+	wait:
+		for {
+			select {
+			case <-done:
+				break wait
+			case item := <-r.clocks.in:
+				r.receive(ctx, item)
+			case <-r.clocks.ready:
+				r.flushObservations(ctx)
+			}
+		}
+		if m.data != nil {
+			m.data = &strategyx.MarketData{Series: maps.Clone(m.data.Series), Universe: m.data.Universe, Excluded: m.data.Excluded, QuoteVolume24h: m.data.QuoteVolume24h}
+		}
 	}
 	for _, w := range windows {
 		// Keep older complete bars available to delayed exits. The evaluator

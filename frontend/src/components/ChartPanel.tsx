@@ -8,8 +8,9 @@ import {
 } from "lightweight-charts";
 import { api } from "../lib/api";
 import { MarketSnapshotPanel } from "./MarketSnapshotPanel";
-import { backtestRange, BT_RANGE_OPTS, chartPaneSizes, mapBtMarkers, MAX_BARS, mergePage, type BtRangeKey, type CandleWindow } from "../lib/chartData";
+import { backtestEndNote, backtestRange, BT_RANGE_OPTS, chartPaneSizes, mapBtMarkers, MAX_BARS, mergePage, type BtRangeKey, type CandleWindow } from "../lib/chartData";
 import { TF_SECONDS } from "../lib/timeframes";
+import { needsReplay } from "../lib/eventReplay";
 import { fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTick, fmtUsdt, fmtVol, tickDecimals } from "../lib/format";
 import type { BtActivation, BtTrade, Candle } from "../lib/types";
 import { atr as calcAtr, bollinger as calcBollinger, kdj as calcKdj, macd as calcMacd, smaSeries, smaValues } from "../lib/indicators";
@@ -355,10 +356,11 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   const strategiesQ = useQuery({ queryKey: ["strategies"], queryFn: api.strategies, refetchInterval: 30000 });
   const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config });
   const btStratDef = strategiesQ.data?.find((s) => s.id === btStrategyId);
+  const manualReplay = !!btStratDef && needsReplay(btStratDef);
   const btInterval = btStratDef?.timeframe || undefined;
   // 自定义历史模式仅当回测周期与图表周期一致时接管图表（回测 K 线即图表周期）；
   // 两者不一致时图表照常走实时/轮询 K 线，回测只驱动明细列表、不回灌不同周期的 K 线。
-  const isCustomHist = !!btStrategyId && btRangeKey === "custom" && (!btInterval || btInterval === tf);
+  const isCustomHist = !!btStrategyId && !manualReplay && btRangeKey === "custom" && (!btInterval || btInterval === tf);
   const isCustomHistRef = useRef(isCustomHist);
   isCustomHistRef.current = isCustomHist;
   const prevCustomHistRef = useRef(isCustomHist);
@@ -372,7 +374,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       btRangeKey === "custom" ? appliedCustom.startSec : 0,
       btRangeKey === "custom" ? appliedCustom.endSec : 0,
     ],
-    enabled: !!universe && !!btStrategyId && !!selected && !!btInterval,
+    enabled: !!universe && !!btStrategyId && !!selected && !!btInterval && !manualReplay,
     refetchInterval: btRangeKey === "custom" ? false : 300000,
     queryFn: () => {
       const { startTime, endTime } = backtestRange(btRangeKey, btInterval ?? "", appliedCustom, Math.floor(Date.now() / 1000));
@@ -1058,10 +1060,11 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
             <Badge
               key={`${t.strategyId}|${t.symbol}`}
               tone={t.phase === "IN_POSITION" ? (t.positionSide === "SHORT" ? "down" : "up") : t.phase === "ARMED" ? "warn" : "accent"}
-              title={`${t.strategyName} · ${t.reason ?? ""}${t.triggerPrice > 0 ? ` · 激活价 ${fmtPriceTick(t.triggerPrice, snap?.tickSize)}` : ""}`}
+              title={`${t.strategyName} · ${t.reason ?? ""}${t.workflowState ? " · " + t.workflowState : ""}${t.triggerPrice > 0 ? ` · 激活价 ${fmtPriceTick(t.triggerPrice, snap?.tickSize)}` : ""}`}
             >
               <Flame className="w-3 h-3 mr-0.5 inline" />
-              {t.phase === "IN_POSITION" ? "池内持仓" : t.phase === "ARMED" ? "池内观察" : `活跃池 · 余${t.remainBars}根`}
+              {t.phase === "IN_POSITION" ? "池内持仓" : t.phase === "ARMED" ? "池内观察" :
+                t.permanentActive ? "永久激活" : t.workflowState && !t.triggerPrice ? "编排中" : `活跃池 · 余${t.remainBars}根`}
             </Badge>
           ))}
           {selPos ? (
@@ -1373,7 +1376,9 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       </div>
       {btStrategyId ? (
         <div className="shrink-0 border-t border-line px-3 py-1.5 text-[11px] tabular-nums bg-panel">
-          {btQ.isLoading ? (
+          {manualReplay ? (
+            <span className="text-warn">此策略依赖盘中事件，请在策略库选择事件回放方式后运行草稿或组合回测。</span>
+          ) : btQ.isLoading ? (
             <span className="text-faint">回测计算中…（拉取历史 K 线）</span>
           ) : btQ.isError ? (
             <span className="text-danger">回测失败：{btQ.error instanceof Error ? btQ.error.message : String(btQ.error)}</span>
@@ -1475,7 +1480,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
                       "",
                       "",
                       "",
-                      a.holdBars,
+                      a.permanent ? "永久" : a.holdBars,
                       `${a.reason} | 池内交易${a.tradesDuring}笔`,
                       "—",
                     ].map(cell).join(","));
@@ -1526,7 +1531,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
                     {(acts.length > 0 || selStrat?.activation) ? (
                       <span className="text-accent">入池 {acts.length} 次</span>
                     ) : null}
-                    {bt.openAtEnd ? <span className="text-warn">末尾持仓已强制平仓</span> : null}
+                    {bt.openAtEnd ? <span className="text-warn">{backtestEndNote(bt)}</span> : null}
                     {m.tradeCount < 10 ? <span className="text-warn">样本不足 {m.tradeCount} 笔，指标仅供参考</span> : null}
                     <span className="ml-auto text-[10px] text-faint">
                       标记: <b className="text-up">B</b>开多 <b className="text-down">S</b>开空 <b className="text-up">反多</b>/<b className="text-down">反空</b> 平多/平空 <b className="text-accent">入池</b> <span style={{ color: "#a855f7" }}>观</span>

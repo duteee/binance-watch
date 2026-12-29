@@ -24,8 +24,9 @@ type Strategy struct {
 	Timeframe      string                  `json:"timeframe"`
 	Scope          Scope                   `json:"scope"`
 	Activation     *ActivationConfig       `json:"activation,omitempty"` // 动态异动激活（Hot Pool）：命中后维持 HoldBars 根 K 线活跃期
-	Params         map[string]float64      `json:"params,omitempty"`     // 命名参数池（供 "$name" 引用）
-	Variables      map[string]string       `json:"variables,omitempty"`  // 命名公式，按依赖编译，可供多个条件引用
+	Workflow       *Workflow               `json:"workflow,omitempty"`
+	Params         map[string]float64      `json:"params,omitempty"`    // 命名参数池（供 "$name" 引用）
+	Variables      map[string]string       `json:"variables,omitempty"` // 命名公式，按依赖编译，可供多个条件引用
 	Sources        map[string]MarketSource `json:"sources,omitempty"`
 	Rankings       map[string]Ranking      `json:"rankings,omitempty"`
 	EntryRules     []EntryRule             `json:"entryRules"`
@@ -52,9 +53,8 @@ type Ranking struct {
 	MinMembers int      `json:"minMembers,omitempty"`
 }
 
-// symbol 和 symbols 分别控制数据来源与比较组。将拼错的字段静默忽略会
-// 改用主标的或整个监控池，所以仅对这两个新增配置对象严格检查字段。
-func decodeMarketField(raw []byte, out any) error {
+// 拼错选池、触发或编排字段会改变实际下单行为，不能退回默认值。
+func decodeStrictField(raw []byte, out any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	return dec.Decode(out)
@@ -62,12 +62,12 @@ func decodeMarketField(raw []byte, out any) error {
 
 func (s *MarketSource) UnmarshalJSON(raw []byte) error {
 	type source MarketSource
-	return decodeMarketField(raw, (*source)(s))
+	return decodeStrictField(raw, (*source)(s))
 }
 
 func (r *Ranking) UnmarshalJSON(raw []byte) error {
 	type ranking Ranking
-	return decodeMarketField(raw, (*ranking)(r))
+	return decodeStrictField(raw, (*ranking)(r))
 }
 
 // ActivationConfig 动态异动激活（Hot Pool）：
@@ -84,8 +84,15 @@ type ActivationConfig struct {
 	LongWhenExpr  string     `json:"longWhenExpr,omitempty"`
 	ShortWhen     *Condition `json:"shortWhen,omitempty"`
 	ShortWhenExpr string     `json:"shortWhenExpr,omitempty"`
-	HoldBars      int        `json:"holdBars"`
+	HoldBars      int        `json:"holdBars,omitempty"`
+	Permanent     bool       `json:"permanent,omitempty"`
+	FirstSide     string     `json:"firstSide,omitempty"`
 	EntrySide     string     `json:"entrySide,omitempty"`
+}
+
+func (a *ActivationConfig) UnmarshalJSON(raw []byte) error {
+	type config ActivationConfig
+	return decodeStrictField(raw, (*config)(a))
 }
 
 // Scope 策略作用域：universe=监控池全量扫描；symbol=仅指定币种（图表回测/单币盯盘）。
@@ -96,6 +103,7 @@ type Scope struct {
 
 // EntryRule 一条入场规则：方向 + 条件（条件树或表达式，二选一）+ 可选二次确认（ARMED 观察窗口）+ 冷却。
 type EntryRule struct {
+	Trigger           *Trigger     `json:"trigger,omitempty"`
 	ID                string       `json:"id"`
 	Name              string       `json:"name"`
 	Side              string       `json:"side"` // LONG | SHORT
@@ -105,12 +113,13 @@ type EntryRule struct {
 	Confirm           *Condition   `json:"confirm,omitempty"`           // 可选二次确认条件（配置后先进入 ARMED 观察期）
 	ConfirmExpr       string       `json:"confirmExpr,omitempty"`       // 可选二次确认表达式
 	ConfirmWithinBars int          `json:"confirmWithinBars,omitempty"` // 观察窗口长度（K线根数，含触发后等待的最多根数）
+	ConfirmClock      string       `json:"confirmClock,omitempty"`      // 默认 bar，显式触发器可选 event
 	Stages            []EntryStage `json:"stages,omitempty"`            // 在初始条件及可选的二次确认之后依次等待
 	CooldownMin       int          `json:"cooldownMin,omitempty"`
 	Note              string       `json:"note,omitempty"`
 }
 
-// EntryStage 从前一阶段命中后的下一根 K 线开始等待，最后一根也可确认。
+// EntryStage 从下一根主周期 K 线或下一次匹配事件开始等待，最后一根也可确认。
 type EntryStage struct {
 	Name       string     `json:"name,omitempty"`
 	WithinBars int        `json:"withinBars"`
@@ -120,6 +129,8 @@ type EntryStage struct {
 
 // ExitRules 退出规则集（结构化而非散规则）：任一触发即离场，实际判定顺序见 Engine.Step。
 type ExitRules struct {
+	Intrabar     bool       `json:"intrabar,omitempty"`   // 在主周期之外用最新成交价检查价格保护
+	Trigger      *Trigger   `json:"trigger,omitempty"`    // 仅决定 onSignal 的求值时机
 	TakeProfit   *PriceRule `json:"takeProfit,omitempty"` // mode percent|atr，value 为 %
 	StopLoss     *PriceRule `json:"stopLoss,omitempty"`
 	Trailing     *Trailing  `json:"trailing,omitempty"`
@@ -148,16 +159,21 @@ type ScaleOut struct {
 	Fraction float64 `json:"fraction"` // 0~1，本档平掉当前剩余仓位比例
 }
 
+// ScaleIn 与减仓使用相同的阈值结构。加仓比例以首笔名义为基准。
+type ScaleIn = ScaleOut
+
 // PositionConfig 仓位与重复信号语义。
 type PositionConfig struct {
-	Sizing            Sizing `json:"sizing"`
-	AllowPyramid      bool   `json:"allowPyramid"`      // 持仓中同向信号是否加仓（实盘与回测当前均按单仓位执行，保留字段待加仓实现）
-	ReverseOnOpposite bool   `json:"reverseOnOpposite"` // 反向规则通过全部确认后平仓，允许开仓时反手
+	Sizing            Sizing    `json:"sizing"`
+	AllowPyramid      bool      `json:"allowPyramid"`
+	ScaleIn           []ScaleIn `json:"scaleIn,omitempty"`
+	ReverseOnOpposite bool      `json:"reverseOnOpposite"` // 反向规则通过全部确认后平仓，允许开仓时反手
 }
 
 type Sizing struct {
-	Mode  string  `json:"mode"` // fixedUsdt | pctEquity | riskPct
-	Value float64 `json:"value"`
+	RiskBufferPct float64 `json:"riskBufferPct,omitempty"` // 双边费用和不利滑点的合计预留，占名义的百分比
+	Mode          string  `json:"mode"`                    // fixedUsdt | pctEquity | riskPct
+	Value         float64 `json:"value"`
 }
 
 // Filters 只过滤新增仓位，保留已持仓的退出判定。
@@ -268,5 +284,6 @@ const (
 	ReasonSignalExit = "signalExit"
 	ReasonReverse    = "reverse"
 	ReasonScaleOut   = "scaleOut"
+	ReasonScaleIn    = "scaleIn"
 	ReasonEndOfData  = "endOfData"
 )

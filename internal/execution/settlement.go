@@ -35,6 +35,11 @@ func checkEntry(sig model.Signal) func(*sql.Tx, string) error {
 func (m *Manager) reserveLocked(in *model.OrderIntent, cfg config.Config) error {
 	in.ClientID = newClientID()
 	in.TS = time.Now()
+	if in.Kind == "OPEN" {
+		if err := in.Signal.CheckEntryTime(in.TS); err != nil {
+			return err
+		}
+	}
 	in.Universe = cfg.Market.Universe
 	in.Mode = m.broker.Mode()
 	in.OrderType = cfg.Execution.OrderType
@@ -85,6 +90,12 @@ func (m *Manager) submitReserved(ctx context.Context, in model.OrderIntent, metr
 	submitting := intentActivity(in, owner, model.Order{Status: "SUBMITTING"})
 	submitting.Original = new(model.ActivityPublication)
 	m.emit("activity", submitting)
+	if in.Kind == "OPEN" {
+		if err := in.Signal.CheckEntryTime(time.Now()); err != nil {
+			o.Status = "CANCELED"
+			return m.settle(ctx, in, o, err, metrics, append(prior, submitting)...)
+		}
+	}
 	if b, ok := m.broker.(*BinanceBroker); ok {
 		o, err = b.Submit(ctx, in)
 	} else if b, ok := m.broker.(SmartBroker); ok {
@@ -95,6 +106,15 @@ func (m *Manager) submitReserved(ctx context.Context, in model.OrderIntent, metr
 	return m.settle(ctx, in, o, err, metrics, append(prior, submitting)...)
 }
 
+// PublishStrategyClose runs outside the ledger lock after a committed full
+// close. An imported exit or expiry also ends the workflow's holding, without
+// generating a tradable fill event.
+func PublishStrategyClose(emit func(string, any), p model.Position, at time.Time) {
+	if p.StrategyID != "" && len(p.ExitPolicy) != 0 {
+		emit("strategyPositionClosed", model.StrategyClose{Position: p.Clone(), At: at})
+	}
+}
+
 // settle is shared by synchronous reports and subsequent lookup by client ID.
 // Nonterminal reports retain their reservation. No provisional shadow fills.
 func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Order, err error, metrics map[string]float64, prior ...model.Activity) (*model.Order, float64, error) {
@@ -102,6 +122,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	opening := in.Kind == "OPEN"
 	cfg := m.cfg()
 	o.Symbol, o.Side, o.Qty, o.Price = sym, in.Side, in.Qty, in.RefPrice
+	o.Universe = in.Universe
 	o.Type, o.Mode, o.ClientID, o.Reason = in.OrderType, in.Mode, in.ClientID, in.Reason
 	m.mu.Lock()
 	// ImportExit already owns the symbol. A verified external fill must never
@@ -119,7 +140,9 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	pos := m.positions[sym]
 	owner := m.orderOwnerLocked(in)
 	m.revision++
-	if err == nil && (!positive(o.FilledPx) || !positive(o.FilledQty) || o.FilledQty > in.Qty || opening != (pos == nil)) {
+	adding := opening && sig.IsAdd()
+	if err == nil && (!positive(o.FilledPx) || !positive(o.FilledQty) || o.FilledQty > in.Qty ||
+		(opening && !adding) != (pos == nil) || adding && !sig.MatchesScaleIn(pos, false)) {
 		err = errUnknown
 	}
 	if err == nil && o.BaseFeeQty > 0 {
@@ -181,6 +204,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	o = m.recordOrder(o)
 	var realized float64
 	var trade *model.TradeRecord
+	var closed *model.Position
 	if opening {
 		short := sig.Side == "SHORT"
 		if o.BaseFeeQty > 0 {
@@ -188,31 +212,43 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 		} else {
 			m.ledger.OpenCharge(sym, q, px, short)
 		}
-		pos = &model.Position{Symbol: sym, Universe: in.Universe, Side: sig.Side, Qty: q, EntryClientID: in.ClientID, EntryPrice: px, CurrentPrice: px, HighestPrice: px, LowestPrice: px, TickSize: in.TickSize, EntryTS: in.TS,
-			SignalType: string(sig.Type), EntryReason: sig.Reason, EntryMetrics: cloneMetrics(sig.Metrics), StrategyID: sig.StrategyID,
-			StrategyName: sig.StrategyName, StrategyVersion: sig.StrategyVersion, RuleID: sig.RuleID, ExitPolicy: sig.ExitPolicy, Protection: "none"}
-		if sig.StrategyID != "" {
-			pos.Protection = "strategy"
+		if adding {
+			total := addQty(pos.Qty, q)
+			pos.EntryPrice = (pos.Qty*pos.EntryPrice + q*px) / total
+			pos.Qty = total
+			pos.ScaleInSteps = append(slices.Clone(pos.ScaleInSteps), sig.AddStep)
+			refreshPosition(pos, px)
 		} else {
-			direction := 1.0
-			if short {
-				direction = -1
+			// An order reservation can precede confirmation by multiple closes.
+			// Start position clocks at the ledger's fill observation, not reservation.
+			pos = &model.Position{Symbol: sym, Universe: in.Universe, Side: sig.Side, Qty: q, EntryClientID: in.ClientID, EntryPrice: px, CurrentPrice: px, HighestPrice: px, LowestPrice: px, TickSize: in.TickSize, EntryTS: o.UpdateTS,
+				InitialQty: q, InitialPrice: px, InitialNotional: q * px,
+				SignalType: string(sig.Type), EntryReason: sig.Reason, EntryMetrics: cloneMetrics(sig.Metrics), StrategyID: sig.StrategyID,
+				StrategyName: sig.StrategyName, StrategyVersion: sig.StrategyVersion, RuleID: sig.RuleID, ExitPolicy: slices.Clone(sig.ExitPolicy), Protection: "none"}
+			if sig.StrategyID != "" {
+				pos.Protection = "strategy"
+			} else {
+				direction := 1.0
+				if short {
+					direction = -1
+				}
+				if tp := cfg.Risk.TakeProfitPct; tp > 0 {
+					pos.TPPrice = RoundPrice(px*(1+direction*tp/100), in.TickSize)
+				}
+				if sl := cfg.Risk.StopLossPct; sl > 0 {
+					pos.SLPrice = RoundPrice(px*(1-direction*sl/100), in.TickSize)
+				}
 			}
-			if tp := cfg.Risk.TakeProfitPct; tp > 0 {
-				pos.TPPrice = RoundPrice(px*(1+direction*tp/100), in.TickSize)
+			if q > 0 {
+				m.positions[sym] = pos
+			} else {
+				pos = nil
 			}
-			if sl := cfg.Risk.StopLossPct; sl > 0 {
-				pos.SLPrice = RoundPrice(px*(1-direction*sl/100), in.TickSize)
-			}
-		}
-		if q > 0 {
-			m.positions[sym] = pos
-		} else {
-			pos = nil
 		}
 	} else {
 		before := *pos
 		if q == pos.Qty {
+			closed = &before
 			realized = m.ledger.SettleClose(sym, pos.Side, q, pos.EntryPrice, px)
 			delete(m.positions, sym)
 			delete(m.locks, "residual:"+sym)
@@ -221,6 +257,7 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 		} else {
 			realized = m.ledger.SettlePartial(sym, pos.Side, q, pos.EntryPrice, px)
 			pos.Qty = remainingQty(pos.Qty, q)
+			pos.Reduced = true
 			if in.ScaleOutStep > 0 {
 				// Publish a fresh slice: Positions and RiskSnapshot hand out value copies.
 				pos.ScaleOutSteps = append(slices.Clone(pos.ScaleOutSteps), in.ScaleOutStep)
@@ -252,7 +289,17 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 	notices := OrderActivities(intentActivity(in, owner, report), 0)
 	journal := JournalOrder(o, prior, notices)
 	saveErr := m.persistReportLocked(&journal, trade, nil)
+	fill := model.SettledFill{Order: o, Price: px, PositionChanged: !opening || q > 0}
+	if pos != nil {
+		fill.PositionQty = pos.Qty
+	}
 	m.mu.Unlock()
+	if saveErr == nil && closed != nil {
+		PublishStrategyClose(m.emit, *closed, o.UpdateTS)
+	}
+	if saveErr == nil && in.Kind != "IMPORT" {
+		m.emit("settledFill", fill)
+	}
 	var protection []model.Activity
 	if protect {
 		var protectionErr error

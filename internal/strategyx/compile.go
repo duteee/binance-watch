@@ -14,11 +14,15 @@ import (
 // CompiledStrategy 策略编译产物：参数引用已解析、指标参数已校验、表达式已编译。
 // 回测与实盘共用；并发评估表达式时按表达式加锁（函数闭包绑定运行时持有器）。
 type CompiledStrategy struct {
+	primaryBars         int
+	exitWindow          windowPlan
+	eventWindows        map[eventKey]windowPlan
 	inputs              marketInputs
 	exitInputs          marketInputs
 	Warnings            []string
 	FrozenWarning       string // 仅旧持仓恢复时使用，非空时禁止新增仓位。
 	Def                 *Strategy
+	moves               []compiledMove
 	ActivationCond      *CompiledCondition
 	ActivationExpr      *compiledExpr
 	ActivationLongCond  *CompiledCondition
@@ -32,12 +36,14 @@ type CompiledStrategy struct {
 }
 
 type CompiledRule struct {
-	Rule        EntryRule
-	When        *CompiledCondition
-	Expr        *compiledExpr
-	Confirm     *CompiledCondition
-	ConfirmExpr *compiledExpr
-	Stages      []CompiledStage
+	route          *WorkflowRoute
+	Rule           EntryRule
+	When           *CompiledCondition
+	Expr           *compiledExpr
+	Confirm        *CompiledCondition
+	ConfirmExpr    *compiledExpr
+	Stages         []CompiledStage
+	stageObservers []*compiledExpr
 }
 
 type CompiledStage struct {
@@ -127,8 +133,8 @@ func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 	default:
 		return nil, fmt.Errorf("position.sizing.mode %q unsupported (fixedUsdt|pctEquity|riskPct)", def.Position.Sizing.Mode)
 	}
-	if def.Position.AllowPyramid {
-		return nil, fmt.Errorf("position.allowPyramid is not supported yet (single position per symbol)")
+	if err := def.Position.validatePlan(); err != nil {
+		return nil, err
 	}
 
 	if err := validateEligibility(def); err != nil {
@@ -143,8 +149,11 @@ func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 
 	hasActEntry := false
 	if act := def.Activation; act != nil {
-		if act.HoldBars < 1 {
-			return nil, fmt.Errorf("activation.holdBars must be >= 1")
+		if act.Permanent && act.HoldBars != 0 {
+			return nil, fmt.Errorf("activation.holdBars 永久激活不能同时设置有效根数")
+		}
+		if !act.Permanent && (act.HoldBars < 1 || act.HoldBars > math.MaxInt32) {
+			return nil, fmt.Errorf("activation.holdBars must be >= 1 and <= 2147483647")
 		}
 		switch act.EntrySide {
 		case "", ActivationEntryNone, ActivationEntryLong, ActivationEntryShort, ActivationEntryAuto:
@@ -206,6 +215,22 @@ func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 		if r.CooldownMin < 0 {
 			return nil, fmt.Errorf("%s.cooldownMin must be >= 0", path)
 		}
+		if err := r.Trigger.validate(); err != nil {
+			return nil, fmt.Errorf("%s.%w", path, err)
+		}
+		if r.Trigger != nil && r.Trigger.ProfitOnly {
+			return nil, fmt.Errorf("%s.trigger.profitOnly is only valid for exits", path)
+		}
+		switch r.ConfirmClock {
+		case "", "bar":
+		case "event":
+			if r.Trigger == nil {
+				return nil, fmt.Errorf("%s.confirmClock event requires an explicit trigger", path)
+			}
+		default:
+			return nil, fmt.Errorf("%s.confirmClock must be bar or event", path)
+		}
+		conditions.trigger, conditions.window = r.Trigger, windowPlan{}
 		cr := CompiledRule{Rule: r}
 		if r.When == nil && r.WhenExpr == "" {
 			return nil, fmt.Errorf("%s must set exactly one of when / whenExpr", path)
@@ -217,6 +242,7 @@ func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 		if r.ConfirmWithinBars < 0 || (r.Confirm != nil || r.ConfirmExpr != "") && r.ConfirmWithinBars < 1 {
 			return nil, fmt.Errorf("%s.confirmWithinBars must be nonnegative and >= 1 when confirm is set", path)
 		}
+		conditions.observers = nil
 		cr.Confirm, cr.ConfirmExpr, err = conditions.pair(r.Confirm, r.ConfirmExpr, path+".confirm")
 		if err != nil {
 			return nil, err
@@ -235,21 +261,37 @@ func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 			}
 			cr.Stages = append(cr.Stages, CompiledStage{Stage: stage, When: when, Expr: expr})
 		}
+		cr.stageObservers = conditions.observers
+		conditions.observers = nil
 		cs.EntryByIdx[r.ID] = i
 		cs.Entry = append(cs.Entry, cr)
+		cs.noteEventWindow(r.Trigger, conditions.window)
 	}
 	cs.SortEntryByPriority()
 	for i := range cs.Entry {
 		cs.EntryByIdx[cs.Entry[i].Rule.ID] = i
+	}
+	if err := cs.compileWorkflow(&conditions, hasActEntry); err != nil {
+		return nil, err
 	}
 	entryHistory := conditions.history
 	cs.inputs = conditions.inputs
 	conditions.inputs = nil
 	conditions.history = 0
 	conditions.compileExpr = formulas.compileExit
+	if err := cs.compileMoves(&conditions, WorkflowClosePosition); err != nil {
+		return nil, err
+	}
+	conditions.trigger, conditions.window = def.Exits.Trigger, windowPlan{}
 	cs.ExitCond, cs.ExitExpr, err = conditions.pair(def.Exits.OnSignal, def.Exits.OnSignalExpr, "exits.onSignal")
 	if err != nil {
 		return nil, err
+	}
+	cs.exitWindow = conditions.window
+	cs.primaryBars = conditions.primaryBars
+	cs.noteEventWindow(def.Exits.Trigger, cs.exitWindow)
+	if def.Exits.Intrabar {
+		cs.noteEventWindow(&Trigger{Type: TriggerTrade}, windowPlan{})
 	}
 	cs.noteHistory(entryHistory, conditions.history)
 	cs.exitInputs = conditions.inputs
@@ -262,6 +304,15 @@ func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 }
 
 func validateExits(e ExitRules) error {
+	if e.Intrabar && e.StopLoss == nil && e.TakeProfit == nil && e.Trailing == nil {
+		return fmt.Errorf("exits.intrabar 请至少配置止损、止盈或移动保护")
+	}
+	if err := e.Trigger.validate(); err != nil {
+		return fmt.Errorf("exits.%w", err)
+	}
+	if e.Trigger != nil && e.OnSignal == nil && e.OnSignalExpr == "" {
+		return fmt.Errorf("exits.trigger requires onSignal or onSignalExpr")
+	}
 	price := func(name string, r *PriceRule) error {
 		if r == nil {
 			return nil
@@ -269,7 +320,7 @@ func validateExits(e ExitRules) error {
 		if r.Mode != "percent" && r.Mode != "atr" {
 			return fmt.Errorf("exits.%s.mode %q unsupported (percent|atr)", name, r.Mode)
 		}
-		if r.Value <= 0 {
+		if !formulaFinite(r.Value) || r.Value <= 0 {
 			return fmt.Errorf("exits.%s.value must be > 0", name)
 		}
 		return nil
@@ -280,14 +331,15 @@ func validateExits(e ExitRules) error {
 	if err := price("stopLoss", e.StopLoss); err != nil {
 		return err
 	}
-	if e.Trailing != nil && (e.Trailing.ActivationPct <= 0 || e.Trailing.RetracePct <= 0) {
+	if e.Trailing != nil && (!formulaFinite(e.Trailing.ActivationPct) || !formulaFinite(e.Trailing.RetracePct) ||
+		e.Trailing.ActivationPct <= 0 || e.Trailing.RetracePct <= 0) {
 		return fmt.Errorf("exits.trailing activationPct/retracePct must be > 0")
 	}
 	if e.TimeStop != nil && e.TimeStop.Bars < 0 {
 		return fmt.Errorf("exits.timeStop.bars must be >= 0")
 	}
 	for i, s := range e.ScaleOut {
-		if s.AtPct <= 0 || s.Fraction <= 0 || s.Fraction > 1 {
+		if !formulaFinite(s.AtPct) || !formulaFinite(s.Fraction) || s.AtPct <= 0 || s.Fraction <= 0 || s.Fraction > 1 {
 			return fmt.Errorf("exits.scaleOut[%d] requires atPct>0 and 0<fraction<=1", i)
 		}
 	}
@@ -301,6 +353,10 @@ const (
 
 // 所有条件共用同一份叶节点预算。整段表达式与树中的表达式叶节点走同一编译入口。
 type conditionCompiler struct {
+	primaryBars int
+	observers   []*compiledExpr
+	trigger     *Trigger
+	window      windowPlan
 	inputs      marketInputs
 	params      map[string]float64
 	compileExpr func(string) (*compiledExpr, error)
@@ -369,15 +425,45 @@ func (cc *conditionCompiler) tree(c *Condition, depth int) (*CompiledCondition, 
 			return nil, err
 		}
 		out.Kind, out.Expr = "expr", ce
+		if len(ce.holder.observations) != 0 || len(ce.holder.observeVars) != 0 {
+			cc.observers = append(cc.observers, ce)
+		}
+		if ce.holder.needsEvent && cc.trigger == nil {
+			return nil, fmt.Errorf("event expressions require an explicit trigger")
+		}
+		if ce.holder.needsFeature && cc.trigger.Type != TriggerExternal {
+			return nil, fmt.Errorf("feature() 只能用于外部模型触发的条件")
+		}
+		if ce.holder.needsValue {
+			switch cc.trigger.Type {
+			case TriggerTrade:
+				cc.window.tradeValue = true
+			case TriggerMark, TriggerFill, TriggerPosition, TriggerFunding:
+			default:
+				return nil, fmt.Errorf("当前触发事件不提供 eventValue")
+			}
+		}
+		if ce.holder.window.ms > 0 {
+			if cc.trigger == nil || cc.trigger.Type != TriggerTrade && cc.trigger.Type != TriggerMark {
+				return nil, fmt.Errorf("rolling price windows require a trade or mark trigger")
+			}
+			if ce.holder.window.volume && cc.trigger.Type != TriggerTrade {
+				return nil, fmt.Errorf("按时间计算 volumeRatio 需要最新成交事件")
+			}
+			cc.window = cc.window.merge(ce.holder.window)
+		}
 		cc.inputs.merge(ce.holder.inputs)
-		cc.history = max(cc.history, ce.holder.history)
+		cc.noteHistory(ce.holder.historyPlan)
 	case c.Atom != nil:
 		a, err := compileAtom(c.Atom, cc.params)
 		if err != nil {
 			return nil, err
 		}
 		out.Kind, out.Atom = "atom", a
-		cc.history = max(cc.history, a.window())
+		h := historyPlan{history: a.window()}
+		h.noteIndicator(a.Indicator, a.Params, a.OutputIdx)
+		h.noteIndicator(a.RightInd, a.RightParams, a.RightOutputIdx)
+		cc.noteHistory(h)
 	case c.Not != nil:
 		ch, err := cc.tree(c.Not, depth+1)
 		if err != nil {

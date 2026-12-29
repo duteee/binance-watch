@@ -2,6 +2,7 @@ package trading
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -16,12 +17,29 @@ import (
 func (s *backgroundSession) exitMarket(ctx context.Context, x *exchange, r route, p model.Position, plan *strategyx.CompiledStrategy, policy *strategyx.FrozenPolicy, main []model.Candle, end int64) *strategyx.MarketData {
 	data := &strategyx.MarketData{Universe: policy.MonitorSymbols, Excluded: policy.MonitorExcluded, Series: make(map[strategyx.SeriesKey][]model.Candle)}
 	keys := plan.MarketRequests(p.Symbol, data)
+	// A frozen model may continue to read only its own public source minutes
+	// after a switch. This pull belongs to the desk, never to a model request.
+	minutes := strategyx.SeriesKey{Symbol: p.Symbol, Timeframe: "1m"}
+	needMinutes := plan.Def.Timeframe != "1m" && slices.ContainsFunc(s.triggers, func(t strategyx.Trigger) bool { return t.Type == strategyx.TriggerExternal })
+	if needMinutes && !slices.Contains(keys, minutes) {
+		keys = append(keys, minutes)
+	}
+	history := func(key strategyx.SeriesKey) int {
+		n := plan.MarketHistory(key)
+		if key.Symbol == p.Symbol && s.lastClose[key.Timeframe] != 0 {
+			n = min(n, model.MinuteHistoryLimit) + strategyx.CloseBacklog(key.Timeframe, s.lastClose[key.Timeframe], strategyx.MarketClosedAt(end, key.Timeframe))
+		}
+		if needMinutes && key == minutes {
+			n = max(300, n)
+		}
+		return n
+	}
 	if len(keys) == 0 && !plan.UsesMarketUniverse() {
 		return nil
 	}
 	pending := make([]strategyx.SeriesKey, 0, len(keys))
 	for _, key := range keys {
-		if key.Symbol == p.Symbol && key.Timeframe == plan.Def.Timeframe && len(main) >= plan.MarketHistory(key) {
+		if key.Symbol == p.Symbol && key.Timeframe == plan.Def.Timeframe && len(main) >= history(key) {
 			data.Series[key] = main
 			continue
 		}
@@ -49,7 +67,7 @@ func (s *backgroundSession) exitMarket(ctx context.Context, x *exchange, r route
 			defer wg.Done()
 			for i := w; i < len(pending) && fetch.Err() == nil; i += workers {
 				key := pending[i]
-				results[i] = x.exitHistory(fetch, r, p.Universe, key, end, plan.MarketHistory(key))
+				results[i] = x.exitHistory(fetch, r, p.Universe, key, end, history(key))
 			}
 		}()
 	}

@@ -160,6 +160,7 @@ type exchangeInfoResp struct {
 		BaseAsset    string   `json:"baseAsset"`
 		QuoteAsset   string   `json:"quoteAsset"`
 		ContractSize any      `json:"contractSize"`
+		ContractType string   `json:"contractType"`
 		Status       string   `json:"status"`
 		Permissions  []string `json:"permissions"`
 		Filters      []struct {
@@ -237,7 +238,7 @@ func (f *BinanceFeed) DiscoverAll(ctx context.Context) ([]model.SymbolMeta, erro
 		sizes = make(map[string]float64, len(ei.Symbols))
 	}
 	for _, s := range ei.Symbols {
-		m := model.SymbolMeta{Symbol: s.Symbol, BaseAsset: s.BaseAsset, QuoteAsset: s.QuoteAsset, Status: s.Status, Permissions: s.Permissions}
+		m := model.SymbolMeta{Symbol: s.Symbol, BaseAsset: s.BaseAsset, QuoteAsset: s.QuoteAsset, Status: s.Status, Permissions: s.Permissions, ContractType: s.ContractType}
 		for _, fl := range s.Filters {
 			switch fl.FilterType {
 			case "PRICE_FILTER":

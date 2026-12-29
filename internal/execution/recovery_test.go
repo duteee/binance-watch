@@ -104,11 +104,15 @@ func TestRestartLooksUpUnknownOrderExactlyOnce(t *testing.T) {
 	if m.Resume("while pending") == nil {
 		t.Fatal("resumed while pending")
 	}
+	beforeConfirmation := time.Now()
 	m.Reconcile(ctx)
 	m.Reconcile(ctx)
 	r := m.RiskSnapshot()
 	if submits.Load() != 1 || queries.Load() != 2 || len(r.Pending) != 0 || len(r.Positions) != 1 || r.Positions[0].Qty != 4 || r.Positions[0].EntryPrice != 101 || r.Locks["review"] == "" {
 		t.Fatal(r, submits.Load(), queries.Load())
+	}
+	if r.Positions[0].EntryTS.Before(beforeConfirmation) {
+		t.Fatal("a reservation started the position clock before its fill was confirmed", r.Positions[0].EntryTS)
 	}
 	if len(activity) != 4 || activity[0].Kind != "order.submitting" || activity[1].Kind != "order.unknown" ||
 		activity[2].Kind != "order.partial" || activity[2].Status != "EXPIRED" || activity[2].FilledQty != 4 ||

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 
@@ -56,11 +57,19 @@ func invalidReplay(format string, args ...any) error {
 	return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf(format, args...))
 }
 
-// 外部区间沿用主周期开盘时间，成分变更与参与资格按收盘时刻查询。所有目标共享同一根时钟。
-type replayWindow struct{ first, last, period int64 }
+// 外部区间沿用主周期开盘时间。事件回放从第一根开盘起读取成分，普通回测从第一次收盘开始。
+type replayWindow struct {
+	first, last, period int64
+	events              bool
+}
 
-func (w replayWindow) from() int64 { return w.first + w.period }
-func (w replayWindow) to() int64   { return w.last + w.period }
+func (w replayWindow) from() int64 {
+	if w.events {
+		return w.first
+	}
+	return w.first + w.period
+}
+func (w replayWindow) to() int64 { return w.last + w.period }
 
 func replayBounds(req backtestRequest, tf string, now int64) (replayWindow, error) {
 	w := replayWindow{period: int64(strategyx.IntervalMinutes(tf)) * 60}
@@ -128,23 +137,34 @@ func (req backtestRequest) replaySettings() (membershipRequest, error) {
 	return m, nil
 }
 
-// 先解析完整时间线再按主周期收盘采样，避免裁剪时把原本已结束的成分延续到更晚。
+// 先解析完整时间线再裁剪，避免把原本已结束的成分延续到更晚。
 func (h *backtestHistory) attachHistory(rows []strategyx.PoolSnapshot, w replayWindow) error {
 	full, err := strategyx.NewPoolHistory(rows)
 	if err != nil {
 		return invalidReplay("监控池历史成分无效，%v", err)
 	}
-	effective, unknown := full.Timeline(w.from(), w.to(), w.period)
-	if int64(unknown) == (w.last-w.first)/w.period+1 {
+	if w.events {
+		h.market.History = full.EventWindow(w.from(), w.to())
+	} else {
+		effective, _ := full.Timeline(w.from(), w.to(), w.period)
+		h.market.History, err = strategyx.NewPoolHistory(effective)
+		if err != nil {
+			return err
+		}
+	}
+	if !h.market.History.HasKnown(w.from(), w.to()) {
 		return invalidReplay("回测期间没有可用的历史监控池成分，请调整时间段、提供 inline 快照或用 rebuild 指定候选标的并补齐 24 小时成交额历史")
 	}
-	h.market.History, err = strategyx.NewPoolHistory(effective)
-	return err
+	return nil
 }
 
 func (s *Server) replayHistory(m membershipRequest, universe string, w replayWindow) (*backtestHistory, error) {
 	h := &backtestHistory{market: &strategyx.MarketData{}}
 	switch m.Mode {
+	case "rebuild":
+		if w.events && (w.to()-w.from())/w.period >= backtestMaxBars {
+			return nil, invalidReplay("事件回放重建监控池需额外计算首根开盘时的成分，最多支持 %d 根主周期 K 线，请缩短回测区间", backtestMaxBars-1)
+		}
 	case "inline":
 		return h, h.attachHistory(m.Snapshots, w)
 	case "recorded":
@@ -161,6 +181,19 @@ func (s *Server) replayHistory(m membershipRequest, universe string, w replayWin
 	return h, nil
 }
 
+// 有效期空洞在报告中显式标为未知。若展开后超过导入上限，可只导出带
+// until 的有效段，重新导入时仍会还原相同的未知时段。
+func (h *backtestHistory) exportMembership(rows []strategyx.PoolSnapshot) []strategyx.PoolSnapshot {
+	if len(rows) <= backtestMaxBars {
+		return rows
+	}
+	rows = slices.DeleteFunc(rows, func(row strategyx.PoolSnapshot) bool { return row.Unknown })
+	if len(rows) > backtestMaxBars {
+		h.warnings = append(h.warnings, "历史成分超过导入上限，请分段导出后回放")
+	}
+	return rows
+}
+
 func (req backtestRequest) replayTargets(m membershipRequest, cs *strategyx.CompiledStrategy, h *backtestHistory, w replayWindow) ([]string, error) {
 	symbols := []string{req.Symbol}
 	if p := req.Portfolio; p != nil {
@@ -171,8 +204,19 @@ func (req backtestRequest) replayTargets(m membershipRequest, cs *strategyx.Comp
 			}
 			switch m.Mode {
 			case "fixed":
-				if cs.Def.Scope.Type == "symbol" {
-					symbols = cs.Def.Scope.Symbols
+				for _, current := range append([]*strategyx.CompiledStrategy{cs}, req.AdditionalStrategies...) {
+					if current.Def.Scope.Type == "symbol" {
+						symbols = append(symbols, current.Def.Scope.Symbols...)
+					}
+				}
+				if len(req.AdditionalStrategies) > 0 {
+					// Explicit scopes may overlap. Only the execution plan is
+					// deduplicated, each definition keeps its original scope.
+					for i, sym := range symbols {
+						symbols[i] = strings.ToUpper(strings.TrimSpace(sym))
+					}
+					slices.Sort(symbols)
+					symbols = slices.Compact(symbols)
 				}
 			case "rebuild":
 				symbols = m.Candidates
@@ -205,6 +249,7 @@ func (s *Server) runPoolBacktest(ctx context.Context, kf KlinesFetcher, cs *stra
 		return nil, err
 	}
 	w, err := replayBounds(req, cs.Def.Timeframe, now)
+	w.events = cs.Def.UsesEvents() || slices.ContainsFunc(req.AdditionalStrategies, func(c *strategyx.CompiledStrategy) bool { return c.Def.UsesEvents() })
 	if err != nil {
 		return nil, err
 	}
@@ -230,14 +275,14 @@ func (s *Server) runPoolBacktest(ctx context.Context, kf KlinesFetcher, cs *stra
 			return nil, err
 		}
 	}
-	candles, err := h.loadReplay(ctx, kf, cs, cfg, w, targets, m.Candidates)
+	candles, err := h.loadReplay(ctx, kf, cs, cfg, w, targets, m.Candidates, req.AdditionalStrategies...)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	opts := strategyx.BacktestOptions{Market: h.market, Capital: req.Capital, FeeRate: req.FeeRate, SlippageBps: req.SlippageBps, StartTime: w.first, EndTime: w.last}
+	opts := strategyx.BacktestOptions{EventReplay: req.EventReplay, Execution: req.Execution, AdditionalStrategies: req.AdditionalStrategies, Market: h.market, Capital: req.Capital, FeeRate: req.FeeRate, SlippageBps: req.SlippageBps, StartTime: w.first, EndTime: w.last}
 	if p := req.Portfolio; p != nil {
 		if deriveTargets {
 			p.Symbols = h.market.History.Symbols(w.from(), w.to())
@@ -255,6 +300,7 @@ func (s *Server) runPoolBacktest(ctx context.Context, kf KlinesFetcher, cs *stra
 			return nil, invalidReplay("组合回测失败，%v", err)
 		}
 		result.MembershipMode = m.Mode
+		result.Membership = h.exportMembership(result.Membership)
 		result.Warnings = append(h.warnings, result.Warnings...)
 		return result, nil
 	}
@@ -265,7 +311,12 @@ func (s *Server) runPoolBacktest(ctx context.Context, kf KlinesFetcher, cs *stra
 	// 单标的只回测实际行情。有记录的时刻若都落在上市前或行情缺口，不能返回一次看似有效的零交易回测。
 	covered := false
 	for _, c := range main {
-		if _, ok := h.market.History.At(c.TS + w.period); ok {
+		// 文件事件和独立小周期收盘都可能落在两次主周期收盘之间。
+		from := c.TS + w.period
+		if w.events {
+			from = c.TS
+		}
+		if h.market.History.HasKnown(from, c.TS+w.period) {
 			covered = true
 			break
 		}
@@ -275,9 +326,13 @@ func (s *Server) runPoolBacktest(ctx context.Context, kf KlinesFetcher, cs *stra
 	}
 	result, err := strategyx.RunBacktestContext(ctx, cs, req.Symbol, main, opts)
 	if err != nil {
+		if cs.Def.UsesEvents() || req.Execution != nil {
+			return nil, invalidReplay("事件回放失败，%v", err)
+		}
 		return nil, err
 	}
 	result.MembershipMode = m.Mode
+	result.Membership = h.exportMembership(result.Membership)
 	if req.IncludeCandles {
 		result.Candles = main
 	}

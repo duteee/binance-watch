@@ -81,7 +81,7 @@ func (m *Manager) RiskSnapshot() RiskSnapshot {
 	for _, p := range m.positions {
 		cp := *p
 		cp.ExitPolicy = nil
-		s.Positions = append(s.Positions, cp)
+		s.Positions = append(s.Positions, cp.Clone())
 		n := p.Qty * p.CurrentPrice
 		s.Gross += n
 		if p.Side == "SHORT" {
@@ -334,7 +334,7 @@ func (m *Manager) Reconcile(ctx context.Context) int {
 				continue
 			}
 		}
-		if duplicate || p == nil || !positive(ep.Qty) || math.Abs(ep.Qty-p.Qty) > 1e-9*max(p.Qty, ep.Qty) || (p.Side != ep.Side && !(p.Side == "LONG" && ep.Side == "SPOT")) {
+		if duplicate || !matchesQuantity(p, ep) {
 			m.locks["discrepancy:"+sym] = fmt.Sprintf("交易所 %s %s 数量 %g 与本地不符", sym, ep.Side, ep.Qty)
 			issues++
 		}
@@ -359,4 +359,26 @@ func (m *Manager) Reconcile(ctx context.Context) int {
 	m.lastReconcile = time.Now()
 	m.persistStateLocked()
 	return issues
+}
+
+func matchesQuantity(p *model.Position, ep model.ExchangePosition) bool {
+	return p != nil && positive(ep.Qty) && math.Abs(ep.Qty-p.Qty) <= 1e-9*max(p.Qty, ep.Qty) &&
+		(p.Side == ep.Side || p.Side == "LONG" && ep.Side == "SPOT")
+}
+
+func (m *Manager) matchesRemoteLocked(p *model.Position, remote []model.ExchangePosition) bool {
+	found := false
+	for _, ep := range remote {
+		if ep.Symbol != p.Symbol {
+			continue
+		}
+		if ep.Side == "SPOT" {
+			ep.Qty = remainingQty(ep.Qty, m.spotDust[p.Symbol].Qty)
+		}
+		if found || !matchesQuantity(p, ep) {
+			return false
+		}
+		found = true
+	}
+	return found
 }

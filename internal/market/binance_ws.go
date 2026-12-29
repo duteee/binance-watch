@@ -62,8 +62,7 @@ func (f *BinanceFeed) dialWS(ctx context.Context, url string) (*websocket.Conn, 
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if err := c.WriteMessage(websocket.PingMessage, []byte("ping")); err != nil {
+				if err := c.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(10*time.Second)); err != nil {
 					return
 				}
 			}

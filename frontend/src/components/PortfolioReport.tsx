@@ -1,11 +1,13 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
-import type { PortfolioResult } from "../lib/types";
-import { fmtPct, fmtTaipeiFull, fmtUsdt } from "../lib/format";
+import type { BtTrade, PortfolioResult } from "../lib/types";
+import { fmtPct, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTime, fmtUsdt } from "../lib/format";
 import { formatBtEntryReason, formatBtExitReason, sideLabelZh, tradeNotional } from "../lib/tradeFormat";
 import { allocationNames, membershipNames } from "../lib/portfolio";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
+import { ExecutionSummary } from "./ReplaySettings";
+import { WorkflowTrace } from "./WorkflowTrace";
 
 const money = (v: number) => v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const sign = (v: number) => v > 0 ? "text-up" : v < 0 ? "text-down" : "text-primary";
@@ -120,9 +122,29 @@ function PageTable<T>({ title, headers, rows, cells }: {
   );
 }
 
+function tradeClock(seconds: number, signal?: number, fill?: number) {
+  const stamp = (ms: number) => fmtTaipeiDate(ms / 1000) + " " + fmtTaipeiTime(ms / 1000, true) + "." + String(ms % 1000).padStart(3, "0");
+  return <span className="inline-block sm:min-w-17 whitespace-normal tabular-nums">
+    {signal && <span className="block text-muted">信号 {stamp(signal)}</span>}
+    {fill ? "模拟成交 " + stamp(fill) : fmtTaipeiFull(seconds)}
+  </span>;
+}
+
+export function EventTradeTimes({ trades }: { trades?: BtTrade[] }) {
+  if (!trades?.some(row => row.entryTimeMs || row.exitTimeMs)) return null;
+  return <details className="text-[11px]">
+    <summary className="text-accent cursor-pointer mb-1">信号与模拟成交 · UTC+8</summary>
+    <PageTable title="信号与模拟成交" rows={trades} headers={["方向", "开仓", "平仓", "平仓依据"]}
+      cells={r => [sideLabelZh(r.side), tradeClock(r.entryTime, r.entrySignalTimeMs, r.entryTimeMs),
+        tradeClock(r.exitTime, r.exitSignalTimeMs, r.exitTimeMs), <span className="whitespace-normal">{formatBtExitReason(r)}</span>]} />
+  </details>;
+}
+
 function Ledger({ result }: { result: PortfolioResult }) {
   const [tab, setTab] = useState<Tab>("contributions");
   const showFloating = result.unclosedPositions > 0;
+  const instrument = (r: { symbol: string; strategyId?: string }) =>
+    result.strategyIds?.length && r.strategyId ? r.symbol + " · " + r.strategyId : r.symbol;
   return (
     <section className="space-y-2">
       <nav className="flex gap-x-2 gap-y-1 flex-wrap text-[11px] border-b border-line2" aria-label="组合明细">
@@ -134,17 +156,17 @@ function Ledger({ result }: { result: PortfolioResult }) {
       </nav>
       {tab === "contributions" && <PageTable key={tab} title={tabNames[tab]} rows={result.contributions ?? []}
         headers={["标的", "盈亏", ...(showFloating ? ["其中未实现"] : []), "手续费", "峰值名义金额", "开仓", "平仓", "跳过"]}
-        cells={(r) => [r.symbol, <span className={sign(r.pnlUsdt)}>{fmtUsdt(r.pnlUsdt)}</span>,
+        cells={(r) => [instrument(r), <span className={sign(r.pnlUsdt)}>{fmtUsdt(r.pnlUsdt)}</span>,
           ...(showFloating ? [fmtUsdt(r.unrealizedUsdt ?? 0)] : []), money(r.feesUsdt), money(r.peakNotionalUsdt),
           r.entries, r.tradeCount, r.skipped]} />}
       {tab === "allocations" && <PageTable key={tab} title={tabNames[tab]} rows={result.allocations ?? []}
         headers={["时间", "标的", "方向", "申请金额", "实际分配", "说明"]}
-        cells={(r) => [fmtTaipeiFull(r.time), r.symbol, sideLabelZh(r.side), money(r.requestedUsdt), money(r.allocatedUsdt),
+        cells={(r) => [fmtTaipeiFull(r.time), instrument(r), (r.kind === "add" ? "加仓 · " : "") + sideLabelZh(r.side), money(r.requestedUsdt), money(r.allocatedUsdt),
           <span className={cn("whitespace-normal", r.allocatedUsdt === 0 && "text-warn")}>{r.reason || (r.allocatedUsdt > 0 ? "已分配" : "未分配")}</span>]} />}
       {tab === "trades" && <PageTable key={tab} title={tabNames[tab]} rows={result.trades ?? []}
         headers={["标的", "开仓", "平仓", "名义金额", "盈亏", "手续费", "开仓依据", "平仓依据"]}
-        cells={(r) => [r.symbol + " · " + sideLabelZh(r.side), <span className="inline-block sm:min-w-17 whitespace-normal">{fmtTaipeiFull(r.entryTime)}</span>,
-          <span className="inline-block sm:min-w-17 whitespace-normal">{fmtTaipeiFull(r.exitTime)}</span>, money(tradeNotional(r)),
+        cells={(r) => [instrument(r) + " · " + sideLabelZh(r.side), tradeClock(r.entryTime, r.entrySignalTimeMs, r.entryTimeMs),
+          tradeClock(r.exitTime, r.exitSignalTimeMs, r.exitTimeMs), money(tradeNotional(r)),
           <span className={sign(r.pnlUsdt)}>{fmtUsdt(r.pnlUsdt)}</span>, money(r.feesUsdt),
           <span className="whitespace-normal">{formatBtEntryReason(r)}</span>, <span className="whitespace-normal">{formatBtExitReason(r)}</span>]} />}
       {tab === "membership" && <>
@@ -198,7 +220,9 @@ export function PortfolioReport({ result }: { result: PortfolioResult }) {
         ))}
       </dl>
       <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-muted">
-        <span>期初 {money(result.initialCapital)}</span><span>持仓时间占比 {metrics.exposurePct.toFixed(2)}%</span>
+        <span>期初 {money(result.initialCapital)}</span><span>持仓 K 线占比 {metrics.exposurePct.toFixed(2)}%</span>
+        {result.strategyIds && <span>{result.strategyIds.length} 个策略共用资金</span>}
+        <ExecutionSummary result={result} />
         <span className={result.unknownBars ? "text-warn" : ""}>成分缺失 {result.unknownBars} 根</span>
         {result.unclosedPositions > 0 ? <span className="text-warn">期末仍有 {result.unclosedPositions} 个未平仓位，按最近收盘估值，盈亏含未实现部分</span>
           : result.openAtEnd && <span className="text-warn">期末持仓已按收盘价结算</span>}
@@ -207,6 +231,7 @@ export function PortfolioReport({ result }: { result: PortfolioResult }) {
         {result.warnings.map((warning, i) => <p key={i}>{warning}</p>)}
       </div>}
       <EquityCurve result={result} />
+      <WorkflowTrace report={result} />
       <Ledger result={result} />
     </section>
   );

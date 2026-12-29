@@ -114,7 +114,9 @@ export default function ActivePoolPanel() {
                     ) : t.phase === "ARMED" ? (
                       <Badge tone="warn" className="shrink-0">观察待确认</Badge>
                     ) : (
-                      <Badge tone="accent" className="shrink-0">活跃 · 余{t.remainBars}根</Badge>
+                      <Badge tone="accent" className="shrink-0">
+                        {t.permanentActive ? "永久激活" : t.workflowState && !t.triggerPrice ? "编排中" : "活跃 · 余" + t.remainBars + "根"}
+                      </Badge>
                     )}
                   </div>
                   <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px]">
@@ -127,9 +129,14 @@ export default function ActivePoolPanel() {
                       </span>
                     </span>
                   </div>
+                  {(t.workflowState || t.permanentActive || t.firstFilled) && <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px]">
+                    {t.workflowState && <span className="break-all text-accent">状态 · {t.workflowState}</span>}
+                    {t.permanentActive && t.phase !== "ACTIVE" && <span className="text-muted">永久激活</span>}
+                    {(t.permanentActive || t.firstFilled) && <span className="text-muted">{t.firstFilled ? "首笔已成交" : "等待首笔成交"}</span>}
+                  </div>}
                   <div className="mt-0.5 flex items-center justify-between text-[9px] text-faint">
                     <span className="truncate" title={t.reason}>{t.reason}</span>
-                    {t.activatedAt ? <span className="shrink-0 tabular-nums">{fmtTime(t.activatedAt)}</span> : null}
+                    {t.activatedAt && !t.activatedAt.startsWith("0001-") ? <span className="shrink-0 tabular-nums">{fmtTime(t.activatedAt)}</span> : null}
                   </div>
                 </button>
               );

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 
 	"binance-trader/internal/config"
 	"binance-trader/internal/model"
@@ -17,6 +18,7 @@ type RiskContext struct {
 	Halted        bool
 	OpenPositions int
 	HasSymbol     bool
+	scaleIn       bool
 	Bid, Ask      float64
 	RefPrice      float64
 	Meta          model.SymbolMeta
@@ -102,13 +104,25 @@ type PositionLimitRiskRule struct{}
 func (PositionLimitRiskRule) Name() string { return "position_limit" }
 
 func (PositionLimitRiskRule) Check(rc *RiskContext) error {
-	if rc.HasSymbol {
+	if rc.HasSymbol && !rc.scaleIn {
 		return fmt.Errorf("该币种已有持仓，跳过重复下单")
 	}
-	if rc.OpenPositions >= rc.Cfg.Risk.MaxOpenPositions {
+	if rc.OpenPositions > rc.Cfg.Risk.MaxOpenPositions || !rc.scaleIn && rc.OpenPositions == rc.Cfg.Risk.MaxOpenPositions {
 		return fmt.Errorf("已达最大同时持仓数 %d", rc.Cfg.Risk.MaxOpenPositions)
 	}
 	return nil
+}
+
+// EntryExcluded is checked at reservation even while the market pool is
+// refreshing. Retained symbols can still be used to exit a position.
+func EntryExcluded(excluded []string, symbol, base string) bool {
+	for _, raw := range excluded {
+		v := strings.TrimSpace(raw)
+		if v != "" && (strings.EqualFold(v, symbol) || strings.EqualFold(v, base)) {
+			return true
+		}
+	}
+	return false
 }
 
 // UniverseSideRiskRule 现货/杠杆实盘禁止做空。

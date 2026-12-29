@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"binance-trader/internal/execution"
 	"binance-trader/internal/model"
 	"binance-trader/internal/store"
 )
@@ -338,6 +339,7 @@ func (d *Desk) settleExpired(ctx context.Context, key string, h holding) {
 	delete(d.problems, key)
 	delete(d.nextSettlement, key)
 	d.mu.Unlock()
+	execution.PublishStrategyClose(d.emit, p, time.Now())
 	if st, ok := d.st.(store.AuditStore); d.portfolioStore == nil && ok && st.AppendTrade(trade) != nil {
 		d.failLog()
 	}

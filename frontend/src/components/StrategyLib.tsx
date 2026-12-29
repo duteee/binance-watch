@@ -1,22 +1,30 @@
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChartNoAxesColumn, Copy, Download, List, Plus, Trash2, Upload, X } from "lucide-react";
+import { Copy, Download, List, Plus, Trash2, Upload, X } from "lucide-react";
 import { api, APIError } from "../lib/api";
 import { useStore } from "../lib/store";
 import { num, selCls } from "./ConditionEditor";
-import { activationThreshold, defaultActivation, defaultAtom, templateStrategy, hotPoolMaStrategy, linkedStrategy, stagedStrategy } from "../lib/strategyTemplates";
+import { activationThreshold, defaultActivation, defaultAtom, maCross } from "../lib/strategyTemplates";
+import { StrategyTemplatePicker } from "./StrategyTemplatePicker";
+import { opensImmediately, workflowImportError, workflowForRules } from "../lib/strategyWorkflow";
+import { WorkflowEditor } from "./WorkflowEditor";
 import { strategyIntervals, supportsLive } from "../lib/timeframes";
 import type {
   ActivationConfig, EntryRule, IndicatorMeta, StrategyDef,
 } from "../lib/types";
 import { Button } from "./ui/button";
 import { Dialog, ModalSurface } from "./ui/dialog";
+import ConfirmDialog from "./ConfirmDialog";
 import { FormulaContext } from "./ExprInput";
 import { ConditionField, EntryConditions, NamedFields } from "./StrategyConditions";
 import { StrategyPreview } from "./StrategyPreview";
+import { RuleTriggerEditor, TriggerContext } from "./RuleTriggerEditor";
 import { BacktestHistory } from "./BacktestHistory";
+import { ModelAccess } from "./ModelAccess";
 import { StrategyMarketInputs, SymbolList } from "./StrategyMarketInputs";
 import { marketError } from "../lib/strategyMarket";
+import { assertUniqueFields } from "../lib/eventReplay";
+import { triggerError } from "../lib/eventRules";
 import { hasCondition, indicatorCatalog, newDraft, nextName, splitActivation, switchActivation, validateDraft } from "../lib/strategyDraft";
 import { Input } from "./ui/input";
 import { Switch } from "./ui/switch";
@@ -56,24 +64,34 @@ export default function StrategyLib({ onClose }: { onClose: () => void }) {
   );
 }
 
+function strategyScope({ status }: ReturnType<typeof useStore.getState>) {
+  return status ? JSON.stringify([status.accountId, status.accountRevision, status.universe, status.execMode]) : "";
+}
+
 function StrategyEditor({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
   const accountName = useStore(s => s.status?.accountName);
   const mode = useStore(s => s.status?.execMode);
+  const accountScope = useStore(strategyScope);
   const listQ = useQuery({ queryKey: ["strategies"], queryFn: api.strategies });
   const indQ = useQuery({ queryKey: ["indicators"], queryFn: api.indicators, retry: false });
   const metas = useMemo(() => indicatorCatalog(indQ.isError ? undefined : indQ.data), [indQ.data, indQ.isError]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [draft, setDraft] = useState<StrategyDef | null>(null);
   const [expectedEnabled, setExpectedEnabled] = useState(false);
+  const [review, setReview] = useState<{ action: "delete" | "save"; def: StrategyDef; scope: string }>();
   const [draftKey, setDraftKey] = useState(0);
   const [showList, setShowList] = useState(true);
+  const [choosingTemplate, setChoosingTemplate] = useState(false);
   const [isNew, setIsNew] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const importRef = useRef<HTMLInputElement>(null);
+  const sizingByMode = useRef(new Map<string, StrategyDef["position"]["sizing"]>());
 
   const strategies = useMemo(() => listQ.data ?? [], [listQ.data]);
   function openDraft(def: StrategyDef, creating = false, keepList = false) {
+    setReview(undefined);
+    sizingByMode.current.clear();
     if (!keepList) setShowList(false);
     // 账户开关可独立于共享策略版本变更。只在明确打开策略时记录原值。
     setExpectedEnabled(!creating && !!def.enabled);
@@ -106,13 +124,17 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
   };
   const existingIds = isNew ? strategies.map((s) => s.id) : [];
   const onMutationError = (e: Error) => {
+    setReview(undefined);
     setErrMsg(e.message);
     // 刷新共享列表，不用新版本覆盖尚未保存的本地草稿。
     if (e instanceof APIError && (e.status === 409 || e.status === 404)) invalidate();
   };
   const saveMut = useMutation({
-    mutationFn: async ({ def, original }: { def: StrategyDef; original: boolean }) => {
+    mutationFn: async ({ def, original, scope }: { def: StrategyDef; original: boolean; scope: string }) => {
       await validateDraft(def, existingIds);
+      // Validation is a separate request. A live confirmation and the market's
+      // short-entry permissions only apply to the context the author reviewed.
+      if (!scope || scope !== strategyScope(useStore.getState())) throw new Error("账户或市场已变更，请核对后重新保存");
       return isNew ? api.createStrategy(def) : api.updateStrategy(def, original);
     },
     onSuccess: onSaved,
@@ -126,6 +148,7 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
   const deleteMut = useMutation({
     mutationFn: ({ id, version }: Pick<StrategyDef, "id" | "version">) => api.deleteStrategy(id, version),
     onSuccess: (_d, { id }) => {
+      setReview(undefined);
       qc.setQueryData<StrategyDef[]>(["strategies"], (list = []) => list.filter((s) => s.id !== id));
       if (selectedId === id) { setSelectedId(""); setDraft(null); setShowList(true); }
       invalidate();
@@ -133,12 +156,21 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
     onError: onMutationError,
   });
 
+  const submitting = saveMut.isPending || deleteMut.isPending;
+  const deleting = review?.action === "delete";
+  const save = (def: StrategyDef) => {
+    setErrMsg("");
+    saveMut.mutate({ def, original: expectedEnabled, scope: accountScope });
+  };
   const patch = (p: Partial<StrategyDef>) => {
     setErrMsg("");
     setDraft((d) => (d ? { ...d, ...p } : d));
   };
   const patchRule = (idx: number, p: Partial<EntryRule>) =>
     patch({ entryRules: (draft?.entryRules ?? []).map((r, i) => (i === idx ? { ...r, ...p } : r)) });
+  const replaceRules = (entryRules: EntryRule[]) => patch({
+    entryRules, workflow: draft?.workflow && workflowForRules(entryRules, draft.workflow),
+  });
 
   const onImport = (f: File | undefined) => {
     if (!f) return;
@@ -146,18 +178,20 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
     f.text().then((t) => {
       try {
         const def = JSON.parse(t) as StrategyDef;
+        assertUniqueFields(t);
         if (!def?.id || !def.scope || !def.exits || !def.position?.sizing || (def.entryRules && !Array.isArray(def.entryRules))) {
           setErrMsg("导入失败，请检查策略 ID、作用域、入场、退出和仓位设置。");
           return;
         }
-        const issue = marketError(def);
+        const issue = marketError(def) || workflowImportError(def) || triggerError(def.exits.trigger, true) ||
+          def.entryRules?.map(r => triggerError(r.trigger)).find(Boolean);
         if (issue) {
           setErrMsg("导入失败，" + issue);
           return;
         }
         openDraft(def, true);
       } catch (e) {
-        setErrMsg("导入失败：JSON 解析错误 " + String(e));
+        setErrMsg("导入失败，" + String(e));
       }
     }).catch(() => setErrMsg("读取文件失败"));
   };
@@ -180,24 +214,16 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
         {/* 策略列表 */}
         <div className={cn("w-full lg:w-56 shrink-0 lg:border-r border-line lg:flex flex-col", showList ? "flex" : "hidden")}>
           <div className="px-3 h-12 border-b border-line flex items-center justify-between gap-1 shrink-0">
-            <span className="font-bold text-[11px] tracking-[0.14em] uppercase">策略库</span>
-            <div className="ml-auto flex gap-1 lg:hidden">
-              {draft && <Button size="sm" variant="ghost" onClick={() => setShowList(false)}>返回编辑</Button>}
-              <Button size="sm" variant="ghost" onClick={() => importRef.current?.click()}>导入</Button>
+            <div className="mr-auto flex items-center gap-2">
+              <span className="font-bold text-[11px] tracking-[0.14em] uppercase">策略库</span>
+              {listQ.isSuccess && <span className="text-[11px] text-muted">{strategies.length}</span>}
             </div>
-            <Button size="xs" variant="outline" className="max-lg:h-7" onClick={() => openDraft(templateStrategy(), true)}>
+            {draft && <Button size="sm" variant="ghost" className="lg:hidden" onClick={() => setShowList(false)}>返回编辑</Button>}
+            <Button size="sm" title="新建策略、选择模板或导入 JSON" aria-haspopup="dialog"
+              disabled={submitting || cloneMut.isPending} onClick={() => setChoosingTemplate(true)}>
               <Plus className="w-3 h-3" /> 新建
             </Button>
             <Button size="icon" variant="ghost" aria-label="关闭策略库" className="lg:hidden" onClick={onClose}><X size={16} /></Button>
-          </div>
-          <div className="grid grid-cols-2 gap-1.5 p-2 border-b border-line">
-            <Button size="sm" variant="outline" title="小盘异动激活与双均线反手"
-              onClick={() => openDraft(hotPoolMaStrategy(), true)}>异动模板</Button>
-            <Button size="sm" variant="secondary" title="命名公式、混合条件与分阶段确认"
-              onClick={() => openDraft(stagedStrategy(), true)}>多阶段模板</Button>
-            <Button size="sm" variant="outline" className="col-span-2 text-accent" title="多周期联动、跨币种引用与横截面排名"
-              onClick={() => openDraft(linkedStrategy(), true)}><ChartNoAxesColumn size={13} /> 联动排名模板</Button>
-              <BacktestHistory />
           </div>
           <div className="flex-1 overflow-auto p-1.5 space-y-1">
             {listQ.isLoading ? <div className="text-[11px] text-faint p-2">加载中…</div> : null}
@@ -217,8 +243,12 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
               </button>
             ))}
             {!listQ.isLoading && strategies.length === 0 ? (
-              <div className="text-[11px] text-faint p-2">暂无策略，点击新建创建。</div>
+              <div className="text-[11px] text-muted p-2">暂无策略。点「新建」选择模板或导入 JSON。</div>
             ) : null}
+          </div>
+          <div className="grid shrink-0 grid-cols-2 divide-x divide-line border-t border-line py-1.5">
+            <ModelAccess strategies={strategies} selectedId={selectedId} />
+            <BacktestHistory />
           </div>
           <div className="p-2 border-t border-line text-[10px] text-faint leading-relaxed">
             {accountName ? "扫描开关只影响当前账户。其他账户正在启用的策略不能修改或删除，可复制另存，或先在其他账户停用。" : "启用后参与当前市场的信号扫描。"}
@@ -246,12 +276,9 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
                 onClick={() => draft && cloneMut.mutate(draft.id)} title="复制策略">
                 <Copy className="w-3.5 h-3.5" />
               </Button>
-              <Button size="xs" variant="ghost" disabled={!draft || isNew || deleteMut.isPending || saveMut.isPending}
-                onClick={() => {
-                  if (draft && window.confirm(`删除${accountName ? "所有账户共享的" : ""}策略「${draft.name}」v${draft.version}？`)) {
-                    deleteMut.mutate({ id: draft.id, version: draft.version });
-                  }
-                }} title="删除策略">
+              <Button size="xs" variant="ghost" disabled={!draft || isNew || submitting || cloneMut.isPending}
+                onClick={() => draft && setReview({ action: "delete", def: draft, scope: accountScope })}
+                title="删除策略" aria-label="删除策略" aria-haspopup="dialog">
                 <Trash2 className="w-3.5 h-3.5" />
               </Button>
               <Button size="icon" variant="ghost" aria-label="关闭策略库" onClick={onClose}><X className="w-4 h-4" /></Button>
@@ -278,7 +305,7 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
                 </div>
               )}
               <nav aria-label="策略分区" className="flex items-center flex-wrap justify-between sm:justify-start sm:gap-2 px-1 sm:px-3 py-1 border-b border-line bg-panel2/50">
-                {Object.entries({ basic: "基本", params: "参数与公式", market: "联动与排名", activation: "激活", entryRules: "入场", exits: "退出", position: "仓位" }).map(([id, label]) => (
+                {Object.entries({ basic: "基本", params: "参数与公式", market: "联动与排名", activation: "激活", workflow: "编排", entryRules: "入场", exits: "退出", position: "仓位" }).map(([id, label]) => (
                   <Button key={id} size="xs" variant="ghost" className="h-6 max-sm:px-1 text-[11px] text-muted hover:text-accent"
                     onClick={() => document.getElementById("strategy-" + id)?.scrollIntoView({ block: "start" })}>{label}</Button>
                 ))}
@@ -303,13 +330,13 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
                   </label>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="inline-flex items-center gap-1.5">
-                      <Switch checked={draft.enabled} disabled={isNew || (!supportsLive(draft.timeframe) && !draft.enabled)} onChange={(v) => patch({ enabled: v })} />
+                      <Switch aria-label="启用扫描" checked={draft.enabled} disabled={isNew || (!supportsLive(draft.timeframe) && !draft.enabled)} onChange={(v) => patch({ enabled: v })} />
                       <span className="text-faint">启用扫描</span>
                       {accountName && <span className="text-accent max-w-32 truncate" title={accountName}>· {accountName}</span>}
                     </span>
                     {expectedEnabled && !draft.enabled && <span className="text-warn">保存后会尝试撤销该策略的开仓余单，已有持仓继续执行退出规则。</span>}
                     <label className="inline-flex items-center gap-1.5 text-faint">
-                      周期
+                      主周期
                       <select className={selCls} value={draft.timeframe} onChange={(e) => patch({ timeframe: e.target.value, enabled: supportsLive(e.target.value) && draft.enabled })}>
                         {strategyIntervals.map((t) => <option key={t} value={t}>{supportsLive(t) ? t : t + "（仅回测）"}</option>)}
                       </select>
@@ -350,19 +377,21 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
 
                 <StrategyMarketInputs draft={draft} patch={patch} />
 
-                <ActivationEditor value={draft.activation} metas={metas} onChange={(activation) => patch({ activation })} />
+                <ActivationEditor value={draft.activation} metas={metas} workflow={!!draft.workflow}
+                  onChange={activation => patch({ activation: activation && draft.workflow ? { ...activation, entrySide: "NONE" } : activation })} />
+
+                <WorkflowEditor draft={draft} metas={metas} onChange={workflow => patch({ workflow })}
+                  onSide={(idx, side) => patchRule(idx, { side })} />
 
                 {/* 入场规则 */}
                 <section id="strategy-entryRules" className="space-y-3">
                   <div className="flex items-center justify-between">
                     <CtlLabel>入场规则（开多 / 开空）</CtlLabel>
                     <Button size="xs" variant="outline"
-                      onClick={() => patch({
-                        entryRules: [...(draft.entryRules ?? []), {
+                      onClick={() => replaceRules([...(draft.entryRules ?? []), {
                           id: nextName("rule-", (draft.entryRules ?? []).map((r) => r.id)), name: "新规则", side: "LONG",
                           priority: 0, cooldownMin: 10, when: { atom: defaultAtom() },
-                        }],
-                      })}>
+                        }])}>
                       <Plus className="w-3 h-3" /> 加规则
                     </Button>
                   </div>
@@ -380,7 +409,7 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
                         </span>
                         <Input className="w-36 h-6 text-[11px]" value={rule.name}
                           onChange={(e) => patchRule(idx, { name: e.target.value })} placeholder="规则名" />
-                        <select className={selCls} value={rule.side}
+                        <select className={selCls} value={rule.side} aria-label={"入场规则 " + (idx + 1) + " 方向"}
                           onChange={(e) => patchRule(idx, { side: e.target.value })}>
                           <option value="LONG">开多 LONG</option>
                           <option value="SHORT">开空 SHORT</option>
@@ -394,11 +423,15 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
                             onChange={(e) => patchRule(idx, { cooldownMin: Math.round(num(e.target.value)) })} />
                         </label>
                         <Button size="icon" variant="ghost" className="ml-auto" title="删除入场规则"
-                          onClick={() => patch({ entryRules: draft.entryRules.filter((_, i) => i !== idx) })}>
+                          onClick={() => replaceRules(draft.entryRules.filter((_, i) => i !== idx))}>
                           <Trash2 className="w-3.5 h-3.5" />
                         </Button>
                       </div>
-                      <EntryConditions rule={rule} index={idx} metas={metas} onChange={(p) => patchRule(idx, p)} />
+                      {draft.workflow && <Button variant="ghost" size="xs" className="text-accent"
+                        onClick={() => document.getElementById("strategy-route-" + idx)?.scrollIntoView({ block: "center" })}>
+                        返回编排 · 设置此规则的起点和终点
+                      </Button>}
+                      <EntryConditions rule={rule} timeframe={draft.timeframe} index={idx} metas={metas} onChange={(p) => patchRule(idx, p)} />
                     </div>
                   ))}
                 </section>
@@ -413,20 +446,45 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
                     <label className="inline-flex items-center gap-1.5 text-faint">
                       下单模式
                       <select className={selCls} value={draft.position.sizing.mode}
-                        onChange={(e) => patch({ position: { ...draft.position, sizing: { ...draft.position.sizing, mode: e.target.value } } })}>
+                        onChange={e => {
+                          const mode = e.target.value;
+                          const previous = draft.position.sizing;
+                          sizingByMode.current.set(previous.mode, previous);
+                          // A fixed 100 USDT must never turn into a 100% risk budget.
+                          patch({ position: { ...draft.position, sizing: sizingByMode.current.get(mode) ?? { mode, value: 0 } } });
+                        }}>
                         <option value="fixedUsdt">固定金额 USDT</option>
                         <option value="pctEquity">权益比例 %</option>
-                        <option value="riskPct">以损定仓（单笔最大风险 %）</option>
+                        <option value="riskPct">以损定仓（风险预算 %）</option>
                       </select>
                     </label>
-                    <Input className="w-28 h-6 text-[11px]" type="number" value={String(draft.position.sizing.value)}
+                    <Input aria-label="定仓数值" className="w-28 h-6 text-[11px]" type="number" min="0" step="any"
+                      placeholder={draft.position.sizing.mode === "fixedUsdt" ? "填写 USDT" : "填写百分比"} value={draft.position.sizing.value || ""}
                       onChange={(e) => patch({ position: { ...draft.position, sizing: { ...draft.position.sizing, value: num(e.target.value) } } })} />
+                    {draft.position.sizing.mode === "riskPct" && (
+                      <label className="inline-flex items-center gap-1 text-faint">往返成本预留 %
+                        <Input className="w-20 h-6 text-[11px]" type="number" min="0" step="0.01" value={draft.position.sizing.riskBufferPct ?? 0}
+                          onChange={e => patch({ position: { ...draft.position, sizing: { ...draft.position.sizing, riskBufferPct: num(e.target.value) || undefined } } })} />
+                      </label>
+                    )}
+                    <span className="inline-flex items-center gap-1.5 text-faint">
+                      <Switch aria-label="分批加仓" checked={!!draft.position.allowPyramid}
+                        onChange={v => patch({ position: { ...draft.position, allowPyramid: v || undefined,
+                          scaleIn: v ? [{ atPct: 2, fraction: 0.5 }] : undefined } })} />
+                      分批加仓
+                    </span>
                     <span className="inline-flex items-center gap-1.5">
-                      <Switch checked={!!draft.position.reverseOnOpposite}
+                      <Switch aria-label="反向规则确认后反手" checked={!!draft.position.reverseOnOpposite}
                         onChange={(v) => patch({ position: { ...draft.position, reverseOnOpposite: v } })} />
                       <span className="text-faint">反向规则确认后反手</span>
                     </span>
                   </div>
+                  {draft.position.sizing.mode === "riskPct" && (
+                    <p className="text-warn">按止损距离加往返费用与滑点预留估算总仓位。预留按成交金额计，跳空或成交延迟仍可能使实际亏损超过预算。</p>
+                  )}
+                  {draft.position.allowPyramid && <TierEditor add tiers={draft.position.scaleIn}
+                    onChange={scaleIn => patch({ position: { ...draft.position, allowPyramid: scaleIn.length > 0 || undefined,
+                      scaleIn: scaleIn.length ? scaleIn : undefined } })} />}
                   <div className="text-[10px] text-faint leading-relaxed">
                     持仓时跳过同向入场信号。启用反手后，反向规则须完成全部确认，才会先平仓再反向开仓。
                     活跃期已结束或当前禁止开仓时，只平仓。分批止盈在退出规则中设置。
@@ -434,19 +492,46 @@ function StrategyEditor({ onClose }: { onClose: () => void }) {
                 </section>
 
               </div>
-              <StrategyPreview draft={draft} existingIds={existingIds} saving={saveMut.isPending} isNew={isNew}
+              <StrategyPreview draft={draft} existingIds={existingIds} saving={submitting || cloneMut.isPending} isNew={isNew}
                 error={errMsg} clearError={() => setErrMsg("")} onClose={onClose}
                 onSave={() => {
-                  if (draft.enabled && mode === "live" && !window.confirm(
-                    `实盘账户「${accountName ?? "当前账户"}」将启用策略「${draft.name}」。已获自动交易授权时可能使用真实资金下单。确认保存？`
-                  )) return;
-                  setErrMsg("");
-                  saveMut.mutate({ def: draft, original: expectedEnabled });
+                  if (draft.enabled && mode === "live") setReview({ action: "save", def: draft, scope: accountScope });
+                  else save(draft);
                 }} />
             </FormulaContext.Provider>
           )}
         </div>
       </div>
+      {choosingTemplate && <StrategyTemplatePicker
+        onClose={() => setChoosingTemplate(false)}
+        onImport={() => {
+          setChoosingTemplate(false);
+          importRef.current?.click();
+        }}
+        onChoose={(def, section) => {
+          setChoosingTemplate(false);
+          openDraft(def, true);
+          requestAnimationFrame(() => document.getElementById("strategy-" + section)?.scrollIntoView({ block: "start" }));
+        }} />}
+      {review && review.def === draft && review.scope === accountScope && (
+        <ConfirmDialog open danger loading={submitting}
+          title={deleting ? "删除策略" : "保存实盘策略"}
+          subject={<>
+            {deleting ? strategies.find(s => s.id === draft.id && s.version === draft.version)?.name ?? draft.name : draft.name}
+            <span className="ml-2 text-muted font-normal">v{draft.version}</span>
+            <span className="block font-mono font-normal text-[11px] text-muted">{draft.id}</span>
+          </>}
+          description={deleting
+            ? (accountName ? "这会从所有账户的策略库中删除该策略，未保存的修改也会丢失。" : "删除后无法撤销，未保存的修改也会丢失。")
+            : `保存后，实盘账户「${accountName || "当前账户"}」将启用该策略。已获自动交易授权时，策略可能使用真实资金下单。`}
+          confirmText={deleting ? "确认删除" : "确认保存"}
+          onClose={() => { if (!submitting) setReview(undefined); }}
+          onConfirm={() => {
+            if (submitting) return;
+            if (deleting) deleteMut.mutate({ id: draft.id, version: draft.version });
+            else save(draft);
+          }} />
+      )}
     </ModalSurface>
   );
 }
@@ -455,14 +540,16 @@ function CtlLabel({ children }: { children: React.ReactNode }) {
   return <h4 className="text-[11px] font-bold tracking-[0.14em] text-body uppercase"><span className="inline-block w-1.5 h-3 bg-accent mr-2 align-[-2px]"></span>{children}</h4>;
 }
 
-function ActivationEditor({ value, metas, onChange }: {
+function ActivationEditor({ value, metas, onChange, workflow }: {
   value?: ActivationConfig;
+  workflow: boolean;
   metas: IndicatorMeta[];
   onChange: (next?: ActivationConfig) => void;
 }) {
   // The keyed strategy provider resets these references only when a different draft opens.
   const paused = useRef<ActivationConfig | undefined>(undefined);
   const alternate = useRef<ActivationConfig | undefined>(undefined);
+  const priorWindow = useRef(48);
   const split = !!value && splitActivation(value);
   const changeMode = (toSplit: boolean) => {
     if (!value || split === toSplit) return;
@@ -481,7 +568,7 @@ function ActivationEditor({ value, metas, onChange }: {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <CtlLabel>动态异动激活池（过滤横盘 · 支持入池即开仓）</CtlLabel>
         <span className="inline-flex items-center gap-1.5">
-          <Switch checked={!!value} onChange={(active) => {
+          <Switch aria-label="动态异动激活池" checked={!!value} onChange={(active) => {
             if (!active) paused.current = value;
             onChange(active ? paused.current ?? defaultActivation() : undefined);
           }} />
@@ -493,11 +580,18 @@ function ActivationEditor({ value, metas, onChange }: {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-1.5 text-faint">
+            <span className="inline-flex items-center gap-1.5">
+              <Switch aria-label="永久激活" checked={!!value.permanent} onChange={active => {
+                if (active) priorWindow.current = value.holdBars || 48;
+                update(active ? { permanent: true, holdBars: undefined } : { permanent: undefined, holdBars: priorWindow.current });
+              }} />
+              永久激活
+            </span>
+            {!value.permanent && <label className="inline-flex items-center gap-1.5 text-faint">
               激活后保持活跃（K 线根数）
               <Input className="w-20 h-6 text-[11px]" type="number" min="1" value={value.holdBars ?? 48}
                 onChange={(e) => update({ holdBars: Math.max(1, Math.round(num(e.target.value))) })} />
-            </label>
+            </label>}
             <div className="inline-flex items-center gap-1 ml-auto">
               <Button size="xs" variant={!split ? "default" : "outline"} aria-pressed={!split}
                 onClick={() => changeMode(false)}>统一条件</Button>
@@ -509,9 +603,23 @@ function ActivationEditor({ value, metas, onChange }: {
             <span className="text-muted font-semibold mr-1 shrink-0">入池时动作</span>
             {actions.map(([side, label]) => (
               <Button key={side} size="xs" variant={(value.entrySide || (split ? "AUTO" : "NONE")) === side ? "default" : "outline"}
-                onClick={() => update({ entrySide: side })}>{label}</Button>
+                disabled={workflow && side !== "NONE"}
+                onClick={() => update({ entrySide: side, firstSide: side === "NONE" ? value.firstSide : undefined })}>{label}</Button>
             ))}
+            {workflow && <span className="text-faint">策略编排通过规则开仓</span>}
           </div>
+          {!opensImmediately(value) && <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-2 text-muted">
+              首次入场方向
+              <select className={selCls} aria-label="首次入场方向" value={value.firstSide ?? ""}
+                onChange={e => update({ firstSide: (e.target.value || undefined) as ActivationConfig["firstSide"] })}>
+                <option value="">任意方向</option>
+                <option value="LONG">仅开多 LONG</option>
+                <option value="SHORT">仅开空 SHORT</option>
+              </select>
+            </label>
+            <span className="text-faint">每轮激活只限制首笔成交，拒单继续等，平仓后不重置。</span>
+          </div>}
         </>
       )}
       <ConditionField title="统一入池条件" visible={!!value && !split}
@@ -530,8 +638,8 @@ function ActivationEditor({ value, metas, onChange }: {
         onChange={(next) => update({ shortWhen: next.when, shortWhenExpr: next.whenExpr })} />
       {value && (
         <p className="text-[10px] text-faint leading-relaxed">
-          命中入池条件后，标的在设定窗口内保持活跃。选择「仅入池」时仍需等待入场规则。
-          活跃期结束后继续管理已有持仓。若已启用反手，反向规则完成全部确认后只平仓，不开新仓。
+          按主周期收盘判断，选择「仅入池」时同根满足入场规则也能触发。
+          {value.permanent ? "永久激活不随 K 线到期。" : "再次满足可延长活跃期。到期后继续管理持仓，反向规则确认后只平仓，不开新仓。"}
         </p>
       )}
     </section>
@@ -546,10 +654,35 @@ function ExitEditor({
   metas: IndicatorMeta[];
 }) {
   const ex = draft.exits;
-  const setEx = (next: StrategyDef["exits"]) => patch({ exits: next });
+  const pausedTrigger = useRef(ex.trigger);
+  const setEx = (next: StrategyDef["exits"]) => patch({ exits: next.takeProfit || next.stopLoss || next.trailing
+    ? next : { ...next, intrabar: undefined } });
   return (
     <section id="strategy-exits" className="space-y-2">
       <CtlLabel>退出规则（离场）</CtlLabel>
+      <div className="border border-line2 bg-panel p-3 space-y-2">
+        {hasCondition(ex.onSignal, ex.onSignalExpr) && <RuleTriggerEditor exit timeframe={draft.timeframe} value={ex.trigger}
+          onChange={trigger => setEx({ ...ex, trigger })} />}
+        <TriggerContext.Provider value={ex.trigger}>
+          <ConditionField title="信号离场" exit optional initial={{ atom: maCross(true) }}
+            when={ex.onSignal} whenExpr={ex.onSignalExpr} defaultExpr="crossDown(maS(5), maS(20))" metas={metas}
+            onChange={({ when, whenExpr }) => {
+              const enabled = hasCondition(when, whenExpr);
+              if (!enabled) pausedTrigger.current = ex.trigger;
+              const trigger = hasCondition(ex.onSignal, ex.onSignalExpr) ? ex.trigger : pausedTrigger.current;
+              setEx({ ...ex, onSignal: when, onSignalExpr: whenExpr, trigger: enabled ? trigger : undefined });
+            }} />
+        </TriggerContext.Provider>
+        <p className="text-faint">已有持仓沿用开仓时的退出规则。固定止盈、止损和移动保护在主周期（{draft.timeframe}）收盘时检查。信号触发后仍需核对委托成交。</p>
+        {(ex.takeProfit || ex.stopLoss || ex.trailing) && <div className="flex flex-wrap items-center gap-2 text-muted">
+          <Switch aria-label="盘中价格保护" checked={!!ex.intrabar} onChange={v => setEx({ ...ex, intrabar: v || undefined })} />
+          盘中价格保护
+          {ex.intrabar && <span className="text-faint">收到逐笔成交时也检查。依赖服务在线和行情连续，回测需成交事件。</span>}
+        </div>}
+        {ex.trigger?.profitOnly && !ex.stopLoss && (
+          <p className="text-warn">仅浮盈时平仓已开启，且未配置独立止损。亏损时该信号无法平仓。</p>
+        )}
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <PriceRuleEditor label="止盈" rule={ex.takeProfit}
           onChange={(r) => setEx({ ...ex, takeProfit: r })} />
@@ -582,42 +715,46 @@ function ExitEditor({
             }} />
         </label>
       </div>
-      <ConditionField title="信号离场" exit optional
-        when={ex.onSignal} whenExpr={ex.onSignalExpr} defaultExpr="close < ma(20)" metas={metas}
-        onChange={(next) => setEx({ ...ex, onSignal: next.when, onSignalExpr: next.whenExpr })} />
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between">
-          <span className="text-faint text-[10px]">分批止盈（浮盈达阈值时平掉比例）</span>
-          <Button size="xs" variant="outline"
-            onClick={() => setEx({ ...ex, scaleOut: [...(ex.scaleOut ?? []), { atPct: 3, fraction: 0.5 }] })}>
-            <Plus className="w-3 h-3" /> 加一档
-          </Button>
-        </div>
-        {(ex.scaleOut ?? []).map((so, i) => (
-          <div key={i} className="flex flex-wrap items-center gap-1.5">
-            <span className="text-muted">第 {i + 1} 档</span>
-            <label className="inline-flex items-center gap-1 text-faint">浮盈%
-              <Input className="w-16 h-6 text-[11px]" type="number" value={String(so.atPct)}
-                onChange={(e) => setEx({
-                  ...ex,
-                  scaleOut: (ex.scaleOut ?? []).map((x, j) => (j === i ? { ...x, atPct: num(e.target.value) } : x)),
-                })} />
-            </label>
-            <label className="inline-flex items-center gap-1 text-faint">平掉比例(0~1)
-              <Input className="w-16 h-6 text-[11px]" type="number" step="0.1" value={String(so.fraction)}
-                onChange={(e) => setEx({
-                  ...ex,
-                  scaleOut: (ex.scaleOut ?? []).map((x, j) => (j === i ? { ...x, fraction: num(e.target.value) } : x)),
-                })} />
-            </label>
-            <Button size="icon" variant="ghost"
-              onClick={() => setEx({ ...ex, scaleOut: (ex.scaleOut ?? []).filter((_, j) => j !== i) })}>
-              <Trash2 className="w-3.5 h-3.5" />
-            </Button>
-          </div>
-        ))}
-      </div>
+      <TierEditor tiers={ex.scaleOut} onChange={scaleOut => setEx({ ...ex, scaleOut })} />
     </section>
+  );
+}
+
+type Tiers = NonNullable<StrategyDef["position"]["scaleIn"]>;
+
+function TierEditor({ tiers = [], add = false, onChange }: { tiers?: Tiers; add?: boolean; onChange: (tiers: Tiers) => void }) {
+  function update(index: number, change: Partial<Tiers[number]>) {
+    onChange(tiers.map((tier, i) => i === index ? { ...tier, ...change } : tier));
+  }
+  const firstPct = 100 / tiers.reduce((sum, t) => sum + t.fraction, 1);
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="text-faint text-[10px]">{add
+          ? <>{tiers.length > 0 && <>首笔占预算 {firstPct.toFixed(1)}%，其余预留加仓。</>}按均价浮盈，每根主周期收盘最多加一档，减仓后停止。</>
+          : "分批止盈（浮盈达阈值时平掉比例）"}</span>
+        <Button size="xs" variant="outline" disabled={add && tiers.length >= 8}
+          onClick={() => onChange([...tiers, { atPct: (tiers.at(-1)?.atPct ?? 0) + (add ? 2 : 3), fraction: 0.5 }])}>
+          <Plus className="w-3 h-3" /> 加一档
+        </Button>
+      </div>
+      {tiers.map((tier, i) => (
+        <div key={i} className="flex flex-wrap items-center gap-1.5">
+          <span className="text-muted">第 {i + 1} 档</span>
+          <label className="inline-flex items-center gap-1 text-faint">浮盈%
+            <Input className="w-16 h-6 text-[11px]" type="number" min="0" step="0.1" value={tier.atPct}
+              onChange={e => update(i, { atPct: num(e.target.value) })} />
+          </label>
+          <label className="inline-flex items-center gap-1 text-faint">{add ? "加首笔的 %" : "平掉比例(0~1)"}
+            <Input className="w-16 h-6 text-[11px]" type="number" min="0" max={add ? 100 : 1} step={add ? 1 : 0.1}
+              value={add ? +(tier.fraction * 100).toFixed(8) : tier.fraction}
+              onChange={e => update(i, { fraction: num(e.target.value) / (add ? 100 : 1) })} />
+          </label>
+          <Button size="icon" variant="ghost" aria-label={add ? "删除加仓档位" : "删除止盈档位"}
+            onClick={() => onChange(tiers.filter((_, j) => j !== i))}><Trash2 className="w-3.5 h-3.5" /></Button>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -630,7 +767,7 @@ function PriceRuleEditor({
 }) {
   return (
     <div className="border border-line p-2 flex flex-wrap items-center gap-2">
-      <Switch checked={!!rule} onChange={(v) => onChange(v ? { mode: "percent", value: label === "止盈" ? 5 : 2 } : undefined)} />
+      <Switch aria-label={label} checked={!!rule} onChange={(v) => onChange(v ? { mode: "percent", value: label === "止盈" ? 5 : 2 } : undefined)} />
       <span className="text-faint">{label}</span>
       {rule ? (
         <>

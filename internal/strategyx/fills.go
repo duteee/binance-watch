@@ -9,11 +9,19 @@ import (
 // RestorePosition 从原仓位恢复事实。lastClose 表示成交时最后一根已收盘 K 线。
 func (s *State) RestorePosition(p model.Position, lastClose int) {
 	s.ConfirmEntry(p.Side, p.RuleID, lastClose, p.EntryTS.Unix(), p.EntryPrice)
+	s.Position.EntryTimeMS = p.EntryTS.UnixMilli()
 	s.Position.SyncFills(p)
 }
 
 // SyncFills 同一开仓委托可能多次成交。更新均价和分批事实，保留观察进度及已收盘的峰谷。
 func (pos *PosState) SyncFills(p model.Position) {
+	pos.Reduced = pos.Reduced || p.Reduced
+	if limit := p.EntryMetrics[RiskLimitMetric]; limit > 0 && formulaFinite(limit) {
+		pos.RiskLimitPct = limit
+	}
+	for _, step := range p.ScaleInSteps {
+		pos.ConfirmScaleIn(step - 1)
+	}
 	if p.EntryPrice > 0 {
 		pos.EntryPrice = p.EntryPrice
 	}
@@ -39,6 +47,7 @@ func CompileFrozen(def *Strategy) (*CompiledStrategy, error) {
 	frozen := *def
 	frozen.EntryRules = nil
 	frozen.Activation = nil
+	frozen.Workflow = nil
 	// 原作用域和过滤条件仍定义离场排名的比较组，不能因无关入场规则失效而丢弃。
 	if validateEligibility(def) != nil {
 		frozen.Scope = Scope{}
@@ -53,6 +62,7 @@ func CompileFrozen(def *Strategy) (*CompiledStrategy, error) {
 		frozen.Sources, frozen.Rankings = nil, nil
 		frozen.Params = nil
 		frozen.Exits.OnSignal, frozen.Exits.OnSignalExpr = nil, ""
+		frozen.Exits.Trigger = nil
 		exits := frozen.Exits
 		if exits.TakeProfit == nil && exits.StopLoss == nil && exits.Trailing == nil && (exits.TimeStop == nil || exits.TimeStop.Bars <= 0) && len(exits.ScaleOut) == 0 {
 			return nil, fmt.Errorf("无法恢复有效的持仓退出规则: %w", exitErr)

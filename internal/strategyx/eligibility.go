@@ -38,6 +38,23 @@ func hasSymbol(list []string, symbol string) bool {
 	return false
 }
 
+// SupportsContract gates new exposure only. A required funding clock must
+// also exist when it is used exclusively by a future exit.
+func (s *Strategy) SupportsContract(contractType string) bool {
+	if contractType == "PERPETUAL" {
+		return true
+	}
+	if t := s.Exits.Trigger; t != nil && t.Type == TriggerFunding {
+		return false
+	}
+	for i := range s.EntryRules {
+		if t := s.EntryRules[i].Trigger; t != nil && t.Type == TriggerFunding {
+			return false
+		}
+	}
+	return true
+}
+
 // EntryRestriction 只限制开仓，持仓的止损、减仓及其他退出仍需执行。
 func (s *Strategy) EntryRestriction(symbol string, quoteVolume24h *float64) string {
 	if s.Scope.Type == "symbol" && !hasSymbol(s.Scope.Symbols, symbol) {

@@ -98,6 +98,10 @@ func (s *Server) strategies() strategyx.StrategyStore {
 func (s *Server) accountGuard(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		path := c.Path()
+		if modelEndpoint(c) {
+			// Model credentials pin their own running account, even in background.
+			return next(c)
+		}
 		if path == "/ws" || path == "/api/health" || path == "/api/logs" || path == "/api/strategies/validate" || path == "/api/backtests" || path == "/api/backtests/membership" || strings.HasSuffix(path, "/klines") {
 			return next(c)
 		}
@@ -109,7 +113,7 @@ func (s *Server) accountGuard(next echo.HandlerFunc) echo.HandlerFunc {
 			if strings.HasPrefix(path, "/api/notifications") {
 				limit = 128 << 10
 			}
-			if strings.HasPrefix(path, "/api/accounts") || strings.HasPrefix(path, "/api/control/") || strings.HasPrefix(path, "/api/trading/") {
+			if strings.HasPrefix(path, "/api/accounts") || strings.HasPrefix(path, "/api/control/") || strings.HasPrefix(path, "/api/trading/") || strings.HasPrefix(path, "/api/models") {
 				limit = 8192
 			}
 			body, err := io.ReadAll(http.MaxBytesReader(c.Response(), r.Body, limit))

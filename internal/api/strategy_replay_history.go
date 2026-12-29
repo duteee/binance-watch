@@ -16,7 +16,7 @@ import (
 
 // 同一交易对和周期只取一次，主图、排名、参考行情、成分重建共享最长预热。
 // 重建时还没有历史名单，先以全部历史候选规划数据，不能根据今日可交易标的缩小集合。
-func replayJobs(cs *strategyx.CompiledStrategy, m *strategyx.MarketData, w replayWindow, targets, candidates []string) ([]historyJob, error) {
+func replayJobs(cs *strategyx.CompiledStrategy, m *strategyx.MarketData, w replayWindow, targets, candidates []string, additional ...*strategyx.CompiledStrategy) ([]historyJob, error) {
 	if len(candidates) > 0 {
 		potential, err := strategyx.NewPoolHistory([]strategyx.PoolSnapshot{{At: w.from(), Symbols: candidates}})
 		if err != nil {
@@ -25,15 +25,22 @@ func replayJobs(cs *strategyx.CompiledStrategy, m *strategyx.MarketData, w repla
 		m = &strategyx.MarketData{History: potential}
 	}
 	windows := map[strategyx.SeriesKey]int{}
-	for _, key := range cs.MarketRequestsFor(targets, m) {
-		windows[key] = cs.MarketHistory(key)
+	strategies := append([]*strategyx.CompiledStrategy{cs}, additional...)
+	needsVolume := false
+	for _, c := range strategies {
+		for _, key := range c.MarketRequestsFor(targets, m) {
+			windows[key] = max(windows[key], c.MarketHistory(key))
+		}
+		if threshold := c.Def.Filters.MinQuoteVolume24h; threshold != nil && *threshold > 0 {
+			needsVolume = true
+		}
 	}
 	tf := volumeTimeframe(cs.Def.Timeframe)
 	day := 1440 / strategyx.IntervalMinutes(tf)
 	for _, s := range targets {
 		k := strategyx.SeriesKey{Symbol: s, Timeframe: cs.Def.Timeframe}
 		windows[k] = max(windows[k], 1)
-		if threshold := cs.Def.Filters.MinQuoteVolume24h; threshold != nil && *threshold > 0 {
+		if needsVolume {
 			k.Timeframe = tf
 			windows[k] = max(windows[k], day)
 		}
@@ -71,8 +78,8 @@ func volumeTimeframe(tf string) string {
 	return tf
 }
 
-func (h *backtestHistory) loadReplay(ctx context.Context, kf KlinesFetcher, cs *strategyx.CompiledStrategy, cfg config.Config, w replayWindow, targets, candidates []string) (map[string][]model.Candle, error) {
-	jobs, err := replayJobs(cs, h.market, w, targets, candidates)
+func (h *backtestHistory) loadReplay(ctx context.Context, kf KlinesFetcher, cs *strategyx.CompiledStrategy, cfg config.Config, w replayWindow, targets, candidates []string, additional ...*strategyx.CompiledStrategy) (map[string][]model.Candle, error) {
+	jobs, err := replayJobs(cs, h.market, w, targets, candidates, additional...)
 	if err != nil {
 		return nil, err
 	}

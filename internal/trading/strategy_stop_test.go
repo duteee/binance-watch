@@ -60,6 +60,17 @@ func stopAndRestart(t *testing.T, lib *strategyx.SQLiteStore, def *strategyx.Str
 	}
 }
 
+func TestExpiredEventCannotReserveNewExposure(t *testing.T) {
+	d, _, _, sig, _ := strategyOrderFixture(t, Paper)
+	sig.EntryDeadlineMS = time.Now().Add(-time.Second).UnixMilli()
+	if _, err := d.OpenFromSignalWithSize(t.Context(), sig, 100); err == nil || err.Error() != sig.CheckEntryTime(time.Now()).Error() {
+		t.Fatalf("expired signal should stop at reservation, got %v", err)
+	}
+	if len(d.Positions()) != 0 || len(d.View().Pending) != 0 {
+		t.Fatal(d.View())
+	}
+}
+
 func TestStrategyStopAfterReservationBeforeDispatch(t *testing.T) {
 	for _, mode := range []string{Live, Paper} {
 		t.Run(mode, func(t *testing.T) {

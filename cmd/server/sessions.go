@@ -19,15 +19,23 @@ func (r *liveRunner) reload() {
 	if err != nil {
 		slog.Warn("strategy list failed", "account", r.accountID, "err", err)
 	}
+	memoryErr := r.memory.load()
+	if memoryErr != nil {
+		slog.Error("策略状态读取失败，暂停依赖记忆的策略入场", "account", r.accountID, "err", memoryErr)
+	}
 	desired := map[string]*strategyx.Strategy{}
 	compiled := map[string]*strategyx.Engine{}
 	order := []string{}
 	for _, def := range list {
-		if !def.Enabled {
+		if !def.Enabled || memoryErr != nil && def.UsesMemory() {
 			continue
 		}
 		if err := def.ValidateLiveTimeframe(); err != nil {
 			slog.Warn("unsupported live timeframe", "account", r.accountID, "id", def.ID, "err", err)
+			continue
+		}
+		if err := def.ValidateLiveTriggers(universe); err != nil {
+			slog.Warn("策略不支持当前市场，暂停入场", "account", r.accountID, "id", def.ID, "err", err)
 			continue
 		}
 		cs, err := strategyx.Compile(def)
@@ -77,34 +85,59 @@ func (r *liveRunner) reload() {
 		for _, sym := range r.scopeSymbols(def) {
 			key := id + "|" + sym
 			desiredKeys[key] = true
-			if sess, ok := r.sessions[key]; ok {
+			sess := r.sessions[key]
+			if sess != nil {
 				sess.mu.Lock()
 				if p, held := posBySym[sym]; !held || p.StrategyID != id {
 					if sess.inFlightEntry {
 						sess.mu.Unlock()
 						continue
 					}
-					if sess.def.Timeframe != def.Timeframe {
-						// Bar indices, armed rules and cooldown all refer to the old period.
-						r.sessions[key] = &liveSession{universe: universe, def: def, engine: engine, state: strategyx.NewState(sym)}
+					if sess.state.Position != nil {
+						// The ledger can change between the positions snapshot and
+						// acquiring this session lock. Don't erase a newer fill.
+						if _, present := r.ownedPosition(universe, sym, id, sess.entryID); present {
+							sess.mu.Unlock()
+							continue
+						}
+						sess.confirmFlat(r.now().UnixMilli())
+					}
+					changed := !reflect.DeepEqual(sess.def, def)
+					if sess.def.Timeframe != def.Timeframe || changed && (sess.def.UsesMemory() || def.UsesMemory()) {
+						// A new workflow can require confirmed bars and a longer
+						// window even if the primary timeframe did not change.
+						replacement := &liveSession{universe: universe, sourceEpoch: route.epoch, def: def, engine: engine, state: strategyx.NewState(sym)}
+						if sess.def.Timeframe == def.Timeframe {
+							// Re-fetch history without resubmitting the last consumed close.
+							replacement.lastEvalTS = sess.lastEvalTS
+						}
+						r.bindMemory(replacement, false)
+						r.sessions[key] = replacement
 						sess.mu.Unlock()
 						continue
 					}
 					// 规则名称和版本均可复用，旧条件产生的观察期不能交给新定义。
-					if !reflect.DeepEqual(sess.def, def) {
-						sess.state.ResetArmed()
-						sess.state.ActivatedIdx, sess.state.ActiveUntilIdx = -1, -1
+					if changed {
+						sess.resetEventClocks()
+						sess.state.ResetMemory()
+						sess.memory = nil
 					}
 					sess.def = def
 					sess.engine = engine
+					sess.observePool(true)
 					sess.exitOnly = false
+					r.bindMemory(sess, false)
 				}
 				sess.mu.Unlock()
 				continue
 			}
-			r.sessions[key] = &liveSession{
-				universe: universe, def: def, engine: engine, state: strategyx.NewState(sym),
+			sess = &liveSession{
+				universe: universe, sourceEpoch: route.epoch, def: def, engine: engine, state: strategyx.NewState(sym),
 			}
+			if p, held := posBySym[sym]; !held || p.StrategyID != id {
+				r.bindMemory(sess, false)
+			}
+			r.sessions[key] = sess
 		}
 	}
 	// An open position owns its original exit policy, even across a restart,
@@ -117,7 +150,7 @@ func (r *liveRunner) reload() {
 		sess := r.sessions[key]
 		var frozen strategyx.Strategy
 		if len(p.ExitPolicy) > 0 {
-			if err := json.Unmarshal(p.ExitPolicy, &frozen); err != nil || frozen.ID != p.StrategyID {
+			if err := json.Unmarshal(p.ExitPolicy, &frozen); err != nil || !p.MatchesFrozenStrategy(frozen.ID, frozen.Version) {
 				// 持仓声明有冻结规则却无法读取时，不能借用同名策略产生新订单。
 				slog.Error("invalid frozen strategy identity", "account", r.accountID, "symbol", sym, "strategy", p.StrategyID, "err", err)
 				delete(desiredKeys, key)
@@ -131,11 +164,16 @@ func (r *liveRunner) reload() {
 					frozen = *compiled.Def
 				}
 				if sess == nil || sess.def.Version != p.StrategyVersion || sess.def.Timeframe != frozen.Timeframe {
-					sess = &liveSession{universe: universe, def: &frozen, engine: strategyx.NewEngine(compiled), state: strategyx.NewState(sym)}
+					sess = &liveSession{universe: universe, sourceEpoch: route.epoch, def: &frozen, engine: strategyx.NewEngine(compiled), state: strategyx.NewState(sym)}
 					r.sessions[key] = sess
 				} else {
 					// A definition edited in place can retain the same version.
 					sess.mu.Lock()
+					if !reflect.DeepEqual(sess.def, &frozen) {
+						sess.resetEventClocks()
+						sess.state.ResetMemory()
+						sess.memory = nil
+					}
 					sess.def = &frozen
 					sess.engine = strategyx.NewEngine(compiled)
 					sess.mu.Unlock()
@@ -149,19 +187,20 @@ func (r *liveRunner) reload() {
 		if sess == nil && len(p.ExitPolicy) == 0 && desired[p.StrategyID] != nil {
 			// Older ledgers did not freeze the definition. Keep the enabled
 			// strategy available for exits even if its scope has since shrunk.
-			sess = &liveSession{universe: universe, def: desired[p.StrategyID], engine: compiled[p.StrategyID], state: strategyx.NewState(sym)}
+			sess = &liveSession{universe: universe, sourceEpoch: route.epoch, def: desired[p.StrategyID], engine: compiled[p.StrategyID], state: strategyx.NewState(sym)}
 			r.sessions[key] = sess
 		}
 		if sess == nil {
 			continue
 		}
+		meta, monitored := r.eng.Meta(sym)
 		sess.mu.Lock()
+		sess.observePool(monitored && !meta.ExitOnly && sess.def.SupportsContract(meta.ContractType))
 		// Deleting and recreating a definition can reuse both ID and version.
 		sess.exitOnly = !desiredKeys[key] || !reflect.DeepEqual(desired[p.StrategyID], sess.def)
+		r.bindMemory(sess, true)
 		if sess.state.Position == nil || sess.entryID != p.EntryClientID {
-			sess.entryID = p.EntryClientID
-			sess.alignEntry = true
-			sess.state.RestorePosition(p, -1)
+			sess.restoreFill(p, -1)
 		} else {
 			sess.state.Position.SyncFills(p)
 		}
@@ -181,9 +220,56 @@ func (r *liveRunner) reload() {
 		}
 	}
 	reloadKey := strings.Join(order, ",") + "|sessions=" + fmt.Sprint(len(r.sessions))
+	r.installClocks(route)
 	if reloadKey != r.reloadLogKey {
 		r.reloadLogKey = reloadKey
 		slog.Info("live runner sessions reconciled", "account", r.accountID, "sessions", len(r.sessions), "strategies", len(order))
+	}
+}
+
+func (s *liveSession) resetEventClocks() {
+	s.eventVersion++
+	s.eventCache = nil
+	s.state.ResetEventState()
+	s.eventAsOf = 0
+	s.closeThrough = nil
+	s.missingClose = nil
+	s.retryClockAt = 0
+	s.retryPrimaryAt = 0
+	s.protectCloseAt = 0
+	s.clockWarnings = nil
+}
+
+// Sync confirmed late and partial entries on the account loop before the
+// next evaluation. The synchronous call owns its position until it returns.
+// A replaced or edited policy must go through the full frozen-policy reload.
+func (r *liveRunner) attachRecentFills() {
+	r.flushSettledMemory()
+	if !r.clocks.fillsChanged.Swap(false) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.mgr.Positions() {
+		if p.StrategyID == "" || p.EntryClientID == "" {
+			continue
+		}
+		s := r.sessions[p.StrategyID+"|"+p.Symbol]
+		if s == nil || p.Universe != "" && p.Universe != s.universe || s.def.Version != p.StrategyVersion {
+			continue
+		}
+		s.mu.Lock()
+		if !s.inFlightEntry {
+			if s.state.Position != nil && p.EntryClientID == s.entryID {
+				s.state.Position.SyncFills(p)
+			} else if s.state.Position == nil {
+				var frozen strategyx.Strategy
+				if json.Unmarshal(p.ExitPolicy, &frozen) == nil && reflect.DeepEqual(s.def, &frozen) {
+					s.restoreFill(p, len(s.candles)-1)
+				}
+			}
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -192,14 +278,14 @@ func (r *liveRunner) scopeSymbols(def *strategyx.Strategy) []string {
 	if def.Scope.Type == "symbol" {
 		for _, sym := range def.Scope.Symbols {
 			sym = strings.ToUpper(strings.TrimSpace(sym))
-			if meta, ok := r.eng.Meta(sym); ok && !meta.ExitOnly {
+			if meta, ok := r.eng.Meta(sym); ok && !meta.ExitOnly && def.SupportsContract(meta.ContractType) {
 				symbols = append(symbols, sym)
 			}
 		}
 		return symbols
 	}
 	for _, meta := range r.eng.Metas() {
-		if !meta.ExitOnly {
+		if !meta.ExitOnly && def.SupportsContract(meta.ContractType) {
 			symbols = append(symbols, meta.Symbol)
 		}
 	}
@@ -218,7 +304,7 @@ func (r *liveRunner) pollNewBarsBefore(sess *liveSession, symbol string, nowMin 
 	tf := sess.def.Timeframe
 	period := int64(strategyx.IntervalMinutes(tf)) * 60
 	dependent := len(sess.def.Sources)+len(sess.def.Rankings) > 0
-	current := !sess.alignEntry && sess.lastEvalTS > 0 && sess.lastEvalTS+period == strategyx.MarketClosedAt(nowMin, tf)
+	current := len(sess.candles) > 0 && !sess.alignEntry && sess.lastEvalTS > 0 && sess.lastEvalTS+period == strategyx.MarketClosedAt(nowMin, tf)
 	sess.mu.Unlock()
 	if current || period <= 0 {
 		return
@@ -237,6 +323,12 @@ func (r *liveRunner) pollNewBarsBefore(sess *liveSession, symbol string, nowMin 
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	sess.appendClosed(bars, period)
+}
+
+// Called under the session lock. Confirmed exchange series and legacy
+// sampled primary series share exactly the same indexing and fill alignment.
+func (sess *liveSession) appendClosed(bars []model.Candle, period int64) {
 	var lastTS int64 = -1
 	if n := len(sess.candles); n > 0 {
 		lastTS = sess.candles[n-1].TS
@@ -247,6 +339,7 @@ func (r *liveRunner) pollNewBarsBefore(sess *liveSession, symbol string, nowMin 
 				sess.state.RestartWindow(int((b.TS - sess.candles[0].TS) / period))
 				sess.candles = nil
 			}
+			sess.eventCache = nil
 			sess.candles = append(sess.candles, b)
 			lastTS = b.TS
 		}
@@ -286,7 +379,7 @@ func adjustStateIndices(st *strategyx.State, dropped int) {
 	if st.ActivatedIdx >= 0 {
 		st.ActivatedIdx -= dropped
 	}
-	if st.ActiveUntilIdx >= 0 {
+	if st.ActiveUntilIdx >= 0 && !st.Memory.PermanentActive {
 		st.ActiveUntilIdx -= dropped
 	}
 	if st.LastEvalIdx >= 0 {

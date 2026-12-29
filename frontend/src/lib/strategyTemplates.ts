@@ -23,6 +23,32 @@ export function templateStrategy(): StrategyDef {
   };
 }
 
+export function maCross(exit: boolean): AtomCond {
+  return {
+    indicator: "ma", params: { period: 5 }, op: exit ? "crossDown" : "crossUp",
+    value: { indicator: { indicator: "ma", params: { period: 20 } } },
+  };
+}
+
+export function rollingStrategy(): StrategyDef {
+  return {
+    ...templateStrategy(),
+    id: "rolling-" + Date.now().toString(36),
+    name: "小时涨幅突破 · 均线平仓",
+    description: "用实时价格判断滚动涨幅，在开仓后的收盘线上检查均线交叉。可在退出规则中开启仅浮盈时平仓。",
+    entryRules: [{
+      id: "breakout", name: "滚动涨幅突破", side: "LONG", priority: 10, cooldownMin: 0,
+      trigger: { type: "trade", edge: "rising" },
+      when: { expr: 'changePct("1h") >= 20' },
+    }],
+    exits: {
+      trigger: { type: "barClose", timeframe: "5m" },
+      onSignal: { atom: maCross(true) },
+    },
+    position: { sizing: { mode: "fixedUsdt", value: 100 }, allowPyramid: false, reverseOnOpposite: false },
+  };
+}
+
 export function linkedStrategy(): StrategyDef {
   return {
     ...templateStrategy(),
@@ -140,5 +166,32 @@ export function hotPoolMaStrategy(): StrategyDef {
     },
     position: { sizing: { mode: "fixedUsdt", value: 1000 }, allowPyramid: false, reverseOnOpposite: true },
     filters: {},
+  };
+}
+
+// Kept in sync with the importable example used by the engine's replay tests.
+export function permanentReversalStrategy(): StrategyDef {
+  return {
+    id: "permanent-reversal",
+    name: "涨幅 20% · 首次开多与双向循环",
+    description: "本根 5 分钟线收盘较开盘上涨至少 20% 时永久激活，可在同根金叉开多。首次多单成交后，MA5 下穿 MA20 反手开空，上穿再反手开多。示例未设置独立止损。",
+    version: 1,
+    enabled: false,
+    timeframe: "5m",
+    scope: { type: "symbol", symbols: ["BTCUSDT"] },
+    activation: { permanent: true, firstSide: "LONG", entrySide: "NONE", whenExpr: "close >= open * 1.2" },
+    entryRules: [
+      { id: "golden", name: "MA5 上穿 MA20", side: "LONG", priority: 10, cooldownMin: 0, when: { atom: maCross(false) } },
+      { id: "death", name: "MA5 下穿 MA20", side: "SHORT", priority: 10, cooldownMin: 0, when: { atom: maCross(true) } },
+    ],
+    workflow: {
+      states: ["等待首多", "等待死叉", "等待金叉"], initial: "等待首多",
+      routes: [
+        { ruleId: "golden", from: ["等待首多", "等待金叉"], to: "等待死叉" },
+        { ruleId: "death", from: ["等待死叉"], to: "等待金叉" },
+      ],
+    },
+    exits: {},
+    position: { sizing: { mode: "fixedUsdt", value: 100 }, allowPyramid: false, reverseOnOpposite: true },
   };
 }

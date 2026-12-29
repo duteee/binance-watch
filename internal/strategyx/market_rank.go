@@ -122,6 +122,9 @@ func (m *MarketData) rank(in *marketInput, closedAt, asOf int64) *rankResult {
 }
 
 func (in *marketInput) value(ev *Evaluator, idx int) (any, error) {
+	if ev.event != nil {
+		return in.read(ev, ev.event.input.TimeMS/1000, nil)
+	}
 	return in.read(ev, ev.Candles[idx].TS+in.mainPeriod, nil)
 }
 

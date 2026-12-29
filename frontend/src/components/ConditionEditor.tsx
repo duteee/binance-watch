@@ -1,8 +1,10 @@
 import { useContext, useId, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import type { AtomCond, Condition, IndicatorMeta, IndicatorRef, ParamValue } from "../lib/types";
-import { defaultAtom } from "../lib/strategyTemplates";
-import { type RightOperand, switchOperand, thresholdValue } from "../lib/strategyDraft";
+import { defaultAtom, maCross } from "../lib/strategyTemplates";
+import { eventValues, initialMetric, isTick, metricExpression, metricLabels, parseMetric, windowed, type Metric } from "../lib/eventRules";
+import { TriggerContext } from "./RuleTriggerEditor";
+import { type RightOperand, maCrossExpression, switchOperand, thresholdValue } from "../lib/strategyDraft";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -20,6 +22,58 @@ function condKind(c: Condition): "atom" | "expr" | "all" | "any" | "not" {
   if (c.not) return "not";
   if (c.any) return "any";
   return "all";
+}
+
+function MetricPicker({ metric, exit, onChange }: {
+  metric: Metric;
+  exit: boolean;
+  onChange: (metric: Metric) => void;
+}) {
+  const trigger = useContext(TriggerContext);
+  const type = trigger?.type ?? "barClose";
+  const names: Metric["name"][] = [];
+  if (isTick(type)) names.push("changePct", "highest", "lowest");
+  if (type === "trade") names.push("volumeRatio");
+  if (type === "external") names.push("feature");
+  if (eventValues[type]) names.push("eventValue");
+  if (trigger) names.push("price");
+  if (exit) names.push("pnlPct", "entryPrice", "barsHeld");
+  const patch = (fields: Partial<Metric>) => onChange({ ...metric, ...fields });
+  const { name } = metric;
+  return <div className="flex flex-wrap items-center gap-1.5 text-muted">
+    <select aria-label="比较字段" className={selCls} value={name}
+      onChange={e => {
+        const name = e.target.value as Metric["name"];
+        patch(name === "volumeRatio" && metric.unit === "h" ? { name, window: "5", unit: "m" } : { name });
+      }}>
+      {!names.includes(name) && <option value={name}>{metricLabels[name]}（请更换触发事件）</option>}
+      {names.map(n => <option key={n} value={n}>{n === "eventValue" ? eventValues[type] : metricLabels[n]}</option>)}
+    </select>
+    {windowed(name) && <label className="inline-flex gap-1 items-center">
+      最近
+      <Input type="number" aria-label="滚动窗口" className="h-6 w-16 text-[11px]" min={1} value={metric.window}
+        onChange={e => patch({ window: e.target.value })} />
+      <select aria-label="窗口单位" className={selCls} value={metric.unit} onChange={e => patch({ unit: e.target.value })}>
+        <option value="s">秒</option><option value="m">分钟</option><option value="h">小时</option>
+      </select>
+    </label>}
+    {name === "volumeRatio" && <label className="inline-flex gap-1 items-center">
+      对照
+      <Input className="w-16 h-6 text-[11px]" type="number" min={1} max={100} value={metric.periods}
+        onChange={e => patch({ periods: e.target.value })} /> 个窗口
+    </label>}
+    {name === "feature" && <Input aria-label="模型字段名" className="h-6 w-28 text-[11px]" value={metric.feature}
+      maxLength={32} onChange={e => patch({ feature: e.target.value })} />}
+    <select aria-label="比较方式" className={selCls} value={metric.op} onChange={e => patch({ op: e.target.value })}>
+      {["大于等于 ≥", "大于 >", "小于等于 ≤", "小于 <", "等于 =", "不等于 ≠"].map((label, i) =>
+        <option key={label} value={[">=", ">", "<=", "<", "==", "!="][i]}>{label}</option>)}
+    </select>
+    <Input aria-label="比较阈值" title="数值或 $参数名" className="w-24 h-6 text-[11px]" value={metric.threshold}
+      onChange={e => { if (/^(?:-?\d*\.?\d*|\$[\p{L}\p{Nd}_]*)$/u.test(e.target.value)) patch({ threshold: e.target.value }); }} />
+    {(name === "changePct" || name === "pnlPct" || name === "eventValue" && type === "funding") && "%"}
+    {!names.includes(name) && <span className="w-full text-warn">该字段不适用于当前触发事件，请切换比较字段或恢复原触发事件。</span>}
+    {windowed(name) && <span className="w-full text-faint">启动或断线重连后须预热满整个窗口{ name === "volumeRatio" && "（含对照窗口）"}，最长 24 小时。缺少基准时不触发。</span>}
+  </div>;
 }
 
 export function num(v: string): number {
@@ -121,7 +175,7 @@ function AtomEditor({
   }
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <select className={selCls} value={atom.indicator}
+      <select aria-label="左侧指标" className={selCls} value={atom.indicator}
         onChange={(e) => set({ indicator: e.target.value, params: {}, output: undefined })}>
         {!meta && <option value={atom.indicator}>{atom.indicator}（不在目录中）</option>}
         {metas.map((m) => (
@@ -135,7 +189,7 @@ function AtomEditor({
           {meta.outputs!.map((o) => <option key={o} value={o}>{o}</option>)}
         </select>
       ) : null}
-      <select className={selCls} value={atom.op} onChange={(e) => set({ op: e.target.value })}>
+      <select aria-label="指标比较方式" className={selCls} value={atom.op} onChange={(e) => set({ op: e.target.value })}>
         {OPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
       </select>
       <span className="inline-flex items-center gap-1">
@@ -151,7 +205,7 @@ function AtomEditor({
         />
       ) : (
         <>
-          <select className={selCls} value={rightInd.indicator}
+          <select aria-label="右侧指标" className={selCls} value={rightInd.indicator}
             onChange={(e) => set({ value: { indicator: { indicator: e.target.value, params: {} } } })}>
             {!rightMeta && <option value={rightInd.indicator}>{rightInd.indicator}（不在目录中）</option>}
             {metas.map((m) => <option key={m.name} value={m.name}>{m.label}</option>)}
@@ -192,15 +246,35 @@ export function ConditionEditor({
   depth?: number;
   exit?: boolean;
 }) {
-  const kind = condKind(value);
+  const trigger = useContext(TriggerContext);
+  const offerMetric = exit || !!trigger;
+  const [rawMode, setRawMode] = useState(false);
+  const [edited, setEdited] = useState<Metric>();
+  const candidate = edited && value.expr === metricExpression(edited) ? edited : parseMetric(value.expr);
+  const usable = (m?: Metric) => trigger || (m && ["pnlPct", "entryPrice", "barsHeld"].includes(m.name)) ? m : undefined;
+  const metric = !rawMode && offerMetric ? usable(candidate) : undefined;
+  const kind = metric && value.expr !== undefined ? "metric" : condKind(value);
   const leaf = useRef<Condition>({});
+  const savedMetric = useRef<Metric | undefined>(undefined);
+  function showMetric(next: Metric) {
+    setRawMode(false);
+    setEdited(next);
+    onChange({ expr: metricExpression(next) });
+  }
   const childKeys = useRef<number[]>([]);
   const keyCounter = useRef(0);
   const toKind = (k: typeof kind) => {
     if (k === kind) return;
+    if (k === "metric") {
+      leaf.current = { ...leaf.current, ...value };
+      showMetric(usable(candidate) ?? usable(savedMetric.current) ?? initialMetric(trigger?.type));
+      return;
+    }
+    if (metric) savedMetric.current = metric;
+    setRawMode(k === "expr");
     if (k === "atom" || k === "expr") {
       leaf.current = { ...leaf.current, ...value };
-      onChange(k === "atom" ? { atom: leaf.current.atom ?? defaultAtom() } : { expr: leaf.current.expr ?? "close > ma(20)" });
+      onChange(k === "atom" ? { atom: leaf.current.atom ?? defaultAtom() } : { expr: leaf.current.expr ?? maCrossExpression(value) ?? "close > ma(20)" });
     }
     else if (k === "not") onChange({ not: value });
     else {
@@ -209,6 +283,7 @@ export function ConditionEditor({
     }
   };
   const kids = value.all ?? value.any ?? [];
+  const grouped = kind === "all" || kind === "any" || kind === "not";
   while (childKeys.current.length < kids.length) childKeys.current.push(keyCounter.current++);
   const updateChildren = (next: Condition[]) => {
     if (kind === "all" || kind === "any") onChange({ [kind]: next });
@@ -216,13 +291,16 @@ export function ConditionEditor({
   return (
     <div className={cn("border border-line2 bg-base/60 p-2 space-y-2", depth > 0 && depth < 4 && "sm:ml-2")}>
       <div className="flex flex-wrap items-center gap-1">
-        {([["atom", "单条件"], ["expr", "公式"], ["all", "全部满足"], ["any", "任一满足"], ["not", "非 NOT"]] as const).map(([k, l]) => (
-          (k === "atom" || k === "expr") && kind !== "atom" && kind !== "expr" ? null :
+        {([["atom", "单条件"], ["metric", "字段比较"], ["expr", "公式"], ["all", "全部满足"], ["any", "任一满足"], ["not", "非 NOT"]] as const).map(([k, l]) => (
+          (k === "metric" && !offerMetric && !metric) || (grouped && (k === "atom" || k === "metric" || k === "expr")) ? null :
           <Button key={k} size="xs" aria-pressed={kind === k} variant={kind === k ? "default" : "ghost"} onClick={() => toKind(k)}>{l}</Button>
         ))}
+        {kind === "atom" && metas.some(m => m.name === "ma") && <Button size="xs" variant="outline"
+          className="text-accent ml-auto" onClick={() => onChange({ atom: maCross(exit) })}>均线交叉</Button>}
         {value.not && <Button size="xs" variant="outline" onClick={() => onChange(value.not!)}>取消取反</Button>}
         {kids.length === 1 && <Button size="xs" variant="outline" onClick={() => onChange(kids[0])}>取消分组</Button>}
       </div>
+      {kind === "metric" && metric && <MetricPicker metric={metric} exit={exit} onChange={showMetric} />}
       {kind === "expr" && <ExprInput className="h-12" ariaLabel="条件公式" exit={exit}
         value={value.expr ?? ""} onChange={(expr) => onChange({ expr })} />}
       {kind === "atom" && value.atom ? (
@@ -261,6 +339,10 @@ export function ConditionEditor({
               onClick={() => updateChildren([...kids, { atom: defaultAtom() }])}>
               <Plus className="w-3 h-3" /> 加条件
             </Button>
+            {offerMetric && <Button size="xs" variant="outline"
+              onClick={() => updateChildren([...kids, { expr: metricExpression(initialMetric(trigger?.type)) }])}>
+              <Plus className="w-3 h-3" /> 加字段比较
+            </Button>}
             <Button size="xs" variant="outline"
               onClick={() => updateChildren([...kids, { expr: "close > ma(20)" }])}>
               <Plus className="w-3 h-3" /> 加公式

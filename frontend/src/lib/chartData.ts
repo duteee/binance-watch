@@ -1,6 +1,11 @@
 import type { SeriesMarker, UTCTimestamp } from "lightweight-charts";
-import type { BtMarker, Candle } from "./types";
+import type { BacktestResult, BtMarker, Candle } from "./types";
 import { TF_SECONDS } from "./timeframes.ts";
+
+export function backtestEndNote(result: Pick<BacktestResult, "openAtEnd" | "unclosedPositions">) {
+  if (result.unclosedPositions) return "期末缺少行情，持仓按最近收盘价估值，包含未实现盈亏";
+  return result.openAtEnd ? "期末持仓已按收盘价模拟平仓" : "";
+}
 
 // 隐藏的副图将高度让给主图，成交量始终有独立的空间。
 export function chartPaneSizes(showMacd: boolean, showKdj: boolean) {
@@ -111,6 +116,11 @@ export function mapBtMarkers(raw: BtMarker[] | undefined, candles: Candle[], sho
           break;
         case "exitShort":
           out.push({ ...base, size: 1.1, position: "belowBar", shape: "circle", color: "#38bdf8", text: "平空" });
+          break;
+        case "addLong":
+        case "addShort":
+          out.push({ ...base, position: m.kind === "addLong" ? "belowBar" : "aboveBar", shape: "circle",
+            color: m.kind === "addLong" ? "#0ecb81" : "#f6465d", text: m.kind === "addLong" ? "加多" : "加空" });
           break;
         case "scaleOut":
           out.push({ ...base, size: 1.0, position: "aboveBar", shape: "circle", color: "#eab308", text: "减" });

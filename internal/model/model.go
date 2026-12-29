@@ -1,12 +1,18 @@
 package model
 
-import "time"
+import (
+	"errors"
+	"maps"
+	"slices"
+	"time"
+)
 
 // SymbolMeta 交易对元数据（来自 exchangeInfo + 24h ticker）。
 type SymbolMeta struct {
 	HasQuoteVolume24h bool     `json:"-"`
 	HasChange24h      bool     `json:"-"`
 	ExitOnly          bool     `json:"exitOnly,omitempty"` // 保留行情以便核账与退出，禁止新增风险
+	ContractType      string   `json:"contractType,omitempty"`
 	Symbol            string   `json:"symbol"`
 	BaseAsset         string   `json:"baseAsset"`
 	QuoteAsset        string   `json:"quoteAsset"`
@@ -50,6 +56,7 @@ type Snapshot struct {
 	HasQuoteVolume24h   bool           `json:"-"`
 	HasChange24h        bool           `json:"-"`
 	ExitOnly            bool           `json:"exitOnly,omitempty"`
+	ContractType        string         `json:"-"`
 	Symbol              string         `json:"symbol"`
 	Price               float64        `json:"price"`
 	Changes             []WindowChange `json:"changes,omitempty"` // 可配置窗口涨跌幅（新口径，前端动态列）
@@ -116,10 +123,18 @@ const (
 	SignalManual        SignalType = "手动触发"
 )
 
-type Signal struct {
-	Publication *ActivityPublication `json:"-"`
-	JournalMode string               `json:"-"`
+const EventEntryTTL = 5 * time.Second
 
+type Signal struct {
+	// Only unsent entries have a deadline. Reconciliation of orders already
+	// sent must be independent of the age of the originating event.
+	EntryDeadlineMS int64                `json:"-"`
+	Publication     *ActivityPublication `json:"-"`
+	JournalMode     string               `json:"-"`
+
+	AddEntryID      string             `json:"addEntryId,omitempty"`
+	AddEntryTS      time.Time          `json:"addEntryTs,omitzero"`
+	AddStep         int                `json:"addStep,omitempty"`
 	Universe        string             `json:"universe,omitempty"`
 	ExitPolicy      []byte             `json:"exitPolicy,omitempty"`
 	ID              int64              `json:"id"`
@@ -139,6 +154,39 @@ type Signal struct {
 	SpreadPct       float64            `json:"spreadPct"`
 	Metrics         map[string]float64 `json:"metrics,omitempty"`
 	TS              time.Time          `json:"ts"`
+}
+
+// IsAdd treats even an incomplete binding as a scale-in. It must never
+// become a fresh entry after the original position closes.
+func (s Signal) IsAdd() bool {
+	return s.AddStep != 0 || s.AddEntryID != "" || !s.AddEntryTS.IsZero()
+}
+
+// MatchesScaleIn binds each report to the original position. The first fill
+// consumes a step even if the remainder is subsequently cancelled.
+func (s Signal) MatchesScaleIn(p *Position, filled bool) bool {
+	if p == nil || s.AddEntryID == "" || s.AddEntryTS.IsZero() || s.AddEntryID != p.EntryClientID ||
+		!s.AddEntryTS.Equal(p.EntryTS) || s.Universe != p.Universe || s.Symbol != p.Symbol || s.Side != p.Side ||
+		s.StrategyID == "" || s.StrategyID != p.StrategyID || s.StrategyVersion <= 0 || s.StrategyVersion != p.StrategyVersion ||
+		s.AddStep <= 0 || s.AddStep > 8 || p.Reduced || len(p.ScaleOutSteps) != 0 {
+		return false
+	}
+	for i, step := range p.ScaleInSteps {
+		if step != i+1 {
+			return false
+		}
+	}
+	if filled {
+		return len(p.ScaleInSteps) == s.AddStep
+	}
+	return len(p.ScaleInSteps) == s.AddStep-1
+}
+
+func (s Signal) CheckEntryTime(now time.Time) error {
+	if s.EntryDeadlineMS > 0 && now.UnixMilli() > s.EntryDeadlineMS {
+		return errors.New("策略事件已过期，跳过开仓")
+	}
+	return nil
 }
 
 type Order struct {
@@ -166,7 +214,29 @@ type Order struct {
 	JournalActivities *[]Activity `json:"-"`
 }
 
+// SettledFill is an internal, post-commit observation. The order carries
+// cumulative quantity, Price is the incremental execution price and the
+// position snapshot belongs to that same ledger update.
+type SettledFill struct {
+	Order           Order
+	Price           float64
+	PositionQty     float64
+	PositionChanged bool
+}
+
+// StrategyClose is an internal ledger fact, never a market input. The original
+// position identifies its rule and frozen strategy even after the book is flat.
+type StrategyClose struct {
+	Position Position
+	At       time.Time
+}
+
 type Position struct {
+	InitialQty      float64            `json:"initialQty,omitempty"`
+	InitialPrice    float64            `json:"initialPrice,omitempty"`
+	InitialNotional float64            `json:"initialNotional,omitempty"`
+	ScaleInSteps    []int              `json:"scaleInSteps,omitempty"`
+	Reduced         bool               `json:"reduced,omitempty"`
 	ExposureUSDT    float64            `json:"exposureUsdt,omitempty"`
 	MarginMode      string             `json:"marginMode,omitempty"`
 	Leverage        int                `json:"leverage,omitempty"`
@@ -195,6 +265,22 @@ type Position struct {
 	EntryReason     string             `json:"entryReason,omitempty"`
 	EntryMetrics    map[string]float64 `json:"entryMetrics,omitempty"`
 	EntryTS         time.Time          `json:"entryTs"`
+}
+
+// MatchesFrozenStrategy checks the exit policy of an existing holding.
+// Legacy ledgers may omit either version. Never use this for entry admission.
+func (p Position) MatchesFrozenStrategy(id string, version int) bool {
+	return id != "" && id == p.StrategyID &&
+		(version == 0 || p.StrategyVersion == 0 || version == p.StrategyVersion)
+}
+
+// Clone isolates the frozen policy, risk budget and executed steps from readers.
+func (p Position) Clone() Position {
+	p.ExitPolicy = slices.Clone(p.ExitPolicy)
+	p.EntryMetrics = maps.Clone(p.EntryMetrics)
+	p.ScaleInSteps = slices.Clone(p.ScaleInSteps)
+	p.ScaleOutSteps = slices.Clone(p.ScaleOutSteps)
+	return p
 }
 
 // HealthLevels 描述后台观测到的提示，实际准入由交易管理器独立校验。
@@ -308,6 +394,9 @@ type ActiveTarget struct {
 	ActivatedAt      time.Time `json:"activatedAt"`
 	ExpiresAt        time.Time `json:"expiresAt"`
 	RemainBars       int       `json:"remainBars"`
+	PermanentActive  bool      `json:"permanentActive,omitempty"`
+	FirstFilled      bool      `json:"firstFilled,omitempty"`
+	WorkflowState    string    `json:"workflowState,omitempty"`
 	TriggerPrice     float64   `json:"triggerPrice"`
 	CurrentPrice     float64   `json:"currentPrice"`
 	ChangeFromActPct float64   `json:"changeFromActPct"`

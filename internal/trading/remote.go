@@ -428,6 +428,9 @@ func (d *Desk) send(ctx context.Context, o intent) (*model.Order, error) {
 	if err := d.entryPermission(o.Ticket, o.strategyEntry()); err != nil {
 		return d.cancelUnsent(o, err)
 	}
+	if err := o.Signal.CheckEntryTime(time.Now()); err != nil {
+		return d.cancelUnsent(o, err)
+	}
 	return d.entryReport(ctx, o, "POST")
 }
 func (d *Desk) Cancel(ctx context.Context, mode, id string) (*model.Order, error) {

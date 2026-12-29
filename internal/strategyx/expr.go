@@ -28,12 +28,13 @@ const (
 )
 
 type formulaScope struct {
-	inputs      marketInputs
-	def         *Strategy
-	outputs     map[string]formulaOutput
-	variables   map[string]*compiledExpr
-	visiting    map[string]bool
-	seriesByKey map[string]*formulaSeries
+	observationCount int
+	inputs           marketInputs
+	def              *Strategy
+	outputs          map[string]formulaOutput
+	variables        map[string]*compiledExpr
+	visiting         map[string]bool
+	seriesByKey      map[string]*formulaSeries
 }
 
 type formulaOutput struct {
@@ -99,6 +100,15 @@ func validFormulaName(name string) bool {
 }
 
 func (s *formulaScope) reserved(name string) bool {
+	// 旧策略仍可使用同名变量。事件策略中字段选择器和公式必须指向同一事实。
+	if (name == "price" || name == "eventValue") && s.def.UsesEvents() {
+		return true
+	}
+	// 新指标仍允许旧策略的同名变量和行情引用，函数调用与裸变量可区分。
+	switch strings.TrimSuffix(name, "S") {
+	case "vwap", "mfi", "roc", "obv", "stddev", "bollWidth":
+		return false
+	}
 	switch name {
 	case "true", "false", "nil", "let", "if", "else", "and", "or", "not", "in", "matches", "contains", "startsWith", "endsWith",
 		"idx", "i", "prevClose", "entryPrice", "barsHeld", "pnlPct", "isLong", "isShort", "peak", "trough", "scaledOut",
@@ -249,13 +259,17 @@ func (b *formulaBuilder) logical(node *ast.Node, n *ast.BinaryNode) error {
 
 // 缓存只存活于一次规则求值，避免同一根 K 线重新绑定持仓或快照后读到旧值。
 type exprHolder struct {
-	inputs         marketInputs
-	seedBars       int
-	windowRelative bool
-	frame          *formulaFrame
-	needsPosition  bool
-	needsSnapshot  bool
-	history        int
+	historyPlan
+	needsEvent    bool
+	needsFeature  bool
+	needsValue    bool
+	window        windowPlan
+	observations  []eventObservation
+	observeVars   []*compiledExpr
+	inputs        marketInputs
+	frame         *formulaFrame
+	needsPosition bool
+	needsSnapshot bool
 }
 
 type formulaFrame struct {
@@ -265,15 +279,34 @@ type formulaFrame struct {
 }
 
 func (ce *compiledExpr) run(f *formulaFrame) (any, error) {
+	return ce.evaluate(f, false)
+}
+
+func (ce *compiledExpr) evaluate(f *formulaFrame, observeOnly bool) (any, error) {
+	if ce.holder.needsEvent && (f.ev.event == nil || f.ev.event.rule == nil || f.ev.event.stream == nil) {
+		return nil, fmt.Errorf("公式缺少事件上下文")
+	}
 	ce.mu.Lock()
 	defer ce.mu.Unlock()
 	ce.holder.frame = f
 	defer func() { ce.holder.frame = nil }()
+	// 逻辑短路不应跳过持续时间的采样，否则会把缺失的一段误认为一直成立。
+	if f.ev.event != nil {
+		for _, v := range ce.holder.observeVars {
+			f.variable(v)
+		}
+		for _, p := range ce.holder.observations {
+			f.ev.event.observe(p)
+		}
+	}
+	if observeOnly {
+		return nil, nil
+	}
 	return expr.Run(ce.prog, nil)
 }
 
 func (ce *compiledExpr) eval(ev *Evaluator, idx int) (bool, error) {
-	if ev == nil || idx < 0 || idx >= len(ev.Candles) {
+	if ev == nil || idx < 0 && ev.event == nil || idx >= len(ev.Candles) {
 		return false, fmt.Errorf("bar %d unavailable", idx)
 	}
 	out, err := ce.run(&formulaFrame{ev: ev, idx: idx})
@@ -330,6 +363,10 @@ func (b *formulaBuilder) read(node *ast.Node, boolean bool, fn func(*formulaFram
 }
 
 func (b *formulaBuilder) identifier(node *ast.Node, name string) error {
+	// 老策略可能已把 price 用作变量或行情引用，仍按原定义解释。
+	if _, exists := b.def.Variables[name]; !exists && b.inputs[name] == nil && (name == "price" || name == "eventValue") {
+		return b.eventField(node, name, "")
+	}
 	switch name {
 	case "idx", "i":
 		b.holder.windowRelative = true
@@ -337,7 +374,7 @@ func (b *formulaBuilder) identifier(node *ast.Node, name string) error {
 	case "prevClose":
 		b.holder.noteWindow(2)
 		b.read(node, false, func(f *formulaFrame) (any, error) {
-			if f.idx == 0 {
+			if f.idx <= 0 {
 				return nil, fmt.Errorf("缺少前一根 K 线，无法读取 prevClose")
 			}
 			return formulaNumber(f.ev.Candles[f.idx-1].Close)
@@ -354,7 +391,8 @@ func (b *formulaBuilder) identifier(node *ast.Node, name string) error {
 			ast.Patch(node, &ast.FloatNode{Value: v})
 			return nil
 		}
-		if out, ok := b.outputs[name]; ok && len(out.def.Params) == 0 {
+		_, variable := b.def.Variables[name]
+		if out, ok := b.outputs[name]; ok && len(out.def.Params) == 0 && !variable && b.inputs[name] == nil {
 			return b.indicator(node, name, nil)
 		}
 		if dep, ok := b.inputs[name]; ok {
@@ -366,8 +404,15 @@ func (b *formulaBuilder) identifier(node *ast.Node, name string) error {
 		}
 		b.holder.needsPosition = b.holder.needsPosition || v.holder.needsPosition
 		b.holder.needsSnapshot = b.holder.needsSnapshot || v.holder.needsSnapshot
+		b.holder.needsEvent = b.holder.needsEvent || v.holder.needsEvent
+		b.holder.needsFeature = b.holder.needsFeature || v.holder.needsFeature
+		b.holder.needsValue = b.holder.needsValue || v.holder.needsValue
+		b.holder.window = b.holder.window.merge(v.holder.window)
+		if len(v.holder.observations) > 0 || len(v.holder.observeVars) > 0 {
+			b.holder.observeVars = append(b.holder.observeVars, v)
+		}
 		b.holder.inputs.merge(v.holder.inputs)
-		b.holder.noteWindow(v.holder.history)
+		b.holder.inheritHistory(v.holder.historyPlan)
 		b.read(node, v.prog.Node().Type().Kind() == reflect.Bool, func(f *formulaFrame) (any, error) {
 			return f.variable(v)
 		})
@@ -388,8 +433,14 @@ func (f *formulaFrame) positionValue(name string) (any, error) {
 	case "entryPrice":
 		return p.EntryPrice, nil
 	case "barsHeld":
+		if e := f.ev.event; e != nil {
+			return float64(max(0, e.mainIdx-p.EntryIdx)), nil
+		}
 		return float64(max(0, f.idx-p.EntryIdx)), nil
 	case "pnlPct":
+		if e := f.ev.event; e != nil {
+			return formulaNumber(pnlPctOf(p.Side, p.EntryPrice, e.input.Price))
+		}
 		return formulaNumber(pnlPctOf(p.Side, p.EntryPrice, f.ev.Candles[f.idx].Close))
 	case "peak":
 		if p.Peak > 0 {

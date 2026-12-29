@@ -34,6 +34,18 @@ func (g *accountRunners) currentTargets() []model.ActiveTarget {
 }
 
 func (g *accountRunners) emit(id, kind string, data any) {
+	if kind == "strategyPositionClosed" || kind == "settledFill" {
+		if runner, found := g.byID.Load(id); found {
+			r := runner.(*liveRunner)
+			switch fact := data.(type) {
+			case model.StrategyClose:
+				r.queueStrategyClose(fact)
+			case model.SettledFill:
+				r.queueFill(fact)
+			}
+		}
+		return
+	}
 	if g.notifications != nil {
 		g.publishActivity(id, kind, data)
 	}
@@ -79,8 +91,10 @@ func (g *accountRunners) start(ctx context.Context, session *portfolios.Session,
 	go func() { defer tasks.Done(); session.Desk.RunUntil(ctx, drain) }()
 	go func() { defer tasks.Done(); r.runUntil(ctx, drain) }()
 	return func() {
+		r.stopping.Store(true)
 		close(drain)
 		tasks.Wait()
+		r.drainSettledMemory()
 		g.byID.CompareAndDelete(id, r)
 		slog.Info("账户策略与持仓监控已停止", "account", id, "mode", session.Mode)
 	}

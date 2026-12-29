@@ -8,11 +8,13 @@ info:
     本机设置控制口令、启用实盘、以官方模拟启动或启用存量实盘退出时，除解锁和首次本机设置外，
     所有非 GET 请求、读取 /api/backtests/jobs 下的记录及结果、读取 /api/notifications 也需要令牌。
     仅本机未开启这些选项时允许无令牌控制。缺少授权或来源不符返回 403。
+    模型授权管理 /api/models 及其子路径始终要求终端控制令牌，含本机读取。
+    /api/model/input 和 /api/model/output 使用独立的模型令牌，只能访问令牌绑定的账户和标的。
 
     多账户模式下，先从 GET /api/status 取得当前前台账户的 accountId、accountName 和 accountRevision。
     前台账户始终运行。其他账户可显式开启后台运行，与前台账户共享行情并分别管理策略、风控和委托。
     持仓、委托、风控及交易接口仅操作前台账户。后台账户可从账户目录中查看并按 ID 暂停新开仓。
-    除解锁和策略校验外，所有写请求须在 X-Account-Revision 发送用户确认操作时的账户版本。
+    除解锁、策略校验和模型专用上报外，写请求须在 X-Account-Revision 发送用户确认操作时的账户版本。
     账户切换或服务重启都会更换版本，即使账户 ID 与上次相同。版本缺失或不匹配返回 409。
     响应头或 WebSocket 状态的版本改变后应丢弃旧缓存和待确认操作，重新读取并确认，禁止自动重发。
     未启用多账户的旧通道省略账户版本，消息订阅归属 legacy。写请求仍带非空账户版本时返回 409，避免重启前的指令落入旧通道。
@@ -25,6 +27,94 @@ security:
   - bearer: []
   - {}
 paths:
+  /api/models:
+    get:
+      summary: 查看当前账户模型授权和最近提交，不回显令牌
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: 仅返回当前账户的授权
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/ModelGrant' } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      summary: 为一个模型签发绑定账户、策略版本、市场和标的的令牌
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/AccountRevision' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModelScope' }
+      responses:
+        '201':
+          description: 令牌只显示一次
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  grant: { $ref: '#/components/schemas/ModelGrant' }
+                  token: { type: string }
+        '400': { description: 无效授权参数 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 模型与当前账户或策略配置不符 }
+  /api/models/{id}:
+    delete:
+      summary: 撤销当前账户的指定模型令牌
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/AccountRevision' }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: 授权已撤销 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/model/input:
+    get:
+      summary: 获取授权标的已收盘的分钟行情
+      security: [{ modelToken: [] }]
+      responses:
+        '200':
+          description: 最多 300 根，sampled 指示基于行情采样聚合的分钟线
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  symbol: { type: string }
+                  universe: { type: string }
+                  timestamp: { type: integer, format: int64 }
+                  model: { type: string }
+                  candles: { type: array, items: { type: object } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 策略或授权范围已变更 }
+        '429': { description: 请求过于频繁 }
+        '503': { description: 行情不可用 }
+  /api/model/output:
+    post:
+      summary: 向授权策略报告数值特征，受理不代表下单或成交
+      security: [{ modelToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [timestamp, values]
+              properties:
+                timestamp: { type: integer, format: int64, description: 严格递增的 Unix 秒，禁止未来或超过 30 秒的报告 }
+                values: { $ref: '#/components/schemas/ModelFeatures' }
+      responses:
+        '200': { description: 策略已受理，返回 ok 与唯一 id }
+        '400': { description: 无效特征 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 重复、过期或授权会话不可用 }
+        '429': { description: 请求过于频繁 }
+        '503': { description: 服务不可用或受理结果未知，先核对账户记录，请勿盲目重发 }
   /api/control:
     get:
       summary: 读取操作授权状态和设置版本
@@ -830,6 +920,9 @@ paths:
           description: 成功
           headers:
             X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Position' } }
         '403': { $ref: '#/components/responses/Forbidden' }
   /api/positions/{symbol}/close:
     post:
@@ -935,6 +1028,9 @@ paths:
           description: 成功
           headers:
             X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Signal' } }
         '403': { $ref: '#/components/responses/Forbidden' }
   /api/trades:
     get:
@@ -1015,6 +1111,20 @@ paths:
           description: 成功
           headers:
             X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    strategyId: { type: string }
+                    symbol: { type: string }
+                    phase: { type: string, enum: [ACTIVE, ARMED, IN_POSITION] }
+                    permanentActive: { type: boolean, description: 已进入本轮永久激活 }
+                    firstFilled: { type: boolean, description: 本轮已有开仓成交 }
+                    workflowState: { type: string, description: 编排当前状态 }
+                    remainBars: { type: integer, description: 永久激活不使用剩余根数 }
         '403': { $ref: '#/components/responses/Forbidden' }
   /api/strategies/{id}:
     get:
@@ -1192,9 +1302,11 @@ paths:
         '500': { description: 读取监控池记录失败 }
   /api/backtests:
     post:
-      summary: 使用已收盘 K 线进行单标的或共享资金组合回测
+      summary: 单标的或共享资金组合回测，支持历史事件与成交模拟
       description: |
-        传 portfolio 时对同一策略使用一个组合账户，忽略 symbol，不支持 includeCandles。
+        传 portfolio 时所有策略使用同一组合账户，忽略 symbol，不支持 includeCandles。
+        additionalStrategies 仅供组合回测，最多附加七份同主周期的内联策略。所有策略共享资金、持仓名额和可用流动性，同一标的只允许一个策略持仓。
+        eventReplay 提供信号事件，execution 可另外提供历史盘口、成交参与率、资金费结算和线性逐仓参数。请求体合计最多 64 MiB。
         组合默认固定名单。membership 可为单标的和组合指定主周期收盘时的历史成分。
         省略两者兼容旧单标的行为，使用当前池进行历史排名时提示偏差。
         组合或成分回放最多 15000 根主图、128 组交易对与周期、512 页行情，含预热。
@@ -1215,7 +1327,7 @@ paths:
             schema: { $ref: '#/components/schemas/Backtest' }
       responses:
         '200':
-          description: 已收盘 K 线的历史回测结果，内联试跑不保存策略
+          description: 历史回测结果，内联试跑不保存策略
           headers:
             X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
           content:
@@ -1364,6 +1476,10 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
 components:
   securitySchemes:
+    modelToken:
+      type: http
+      scheme: bearer
+      description: 模型专用令牌，仅授权读入行情和报告模型特征，不能操作账户或直接下单。
     bearer:
       type: http
       scheme: bearer
@@ -1902,6 +2018,70 @@ components:
             weight: { type: string }
             positions: { type: string }
             dailyLoss: { type: string }
+    Signal:
+      type: object
+      description: 信号记录。加仓信号绑定原持仓编号、开仓时刻和档位，成交情况请核对委托与持仓。
+      required: [id, symbol, type, side, price, reason, change1mPct, change5mPct, volumeRatio, spreadPct, ts]
+      properties:
+        id: { type: integer, format: int64 }
+        symbol: { type: string }
+        universe: { $ref: '#/components/schemas/Universe' }
+        type: { type: string }
+        side: { type: string }
+        strategyId: { type: string }
+        strategyName: { type: string }
+        strategyVersion: { type: integer }
+        switchRevision: { type: integer, format: int64 }
+        ruleId: { type: string }
+        addEntryId: { type: string, description: 加仓依附的原开仓委托编号 }
+        addEntryTs: { type: string, format: date-time, description: 原持仓的 entryTs }
+        addStep: { type: integer, minimum: 1, maximum: 8, description: 加仓档位，从 1 开始 }
+        exitPolicy: { type: string, format: byte, description: Base64 编码的冻结策略 }
+        price: { type: number }
+        reason: { type: string }
+        change1mPct: { type: number }
+        change5mPct: { type: number }
+        volumeRatio: { type: number }
+        spreadPct: { type: number }
+        metrics: { type: object, additionalProperties: { type: number } }
+        ts: { type: string, format: date-time }
+    Position:
+      type: object
+      required: [symbol, side, qty, entryPrice, currentPrice, highestPrice, lowestPrice, takeProfitPrice, stopLossPrice, unrealizedPnlPct, unrealizedPnlUsdt, entryTs]
+      properties:
+        symbol: { type: string }
+        universe: { $ref: '#/components/schemas/Universe' }
+        side: { type: string }
+        entryTs: { type: string, format: date-time, description: 首次开仓时刻，确认平仓时原样回传 }
+        entryClientId: { type: string }
+        strategyId: { type: string }
+        strategyName: { type: string }
+        strategyVersion: { type: integer }
+        ruleId: { type: string }
+        signalType: { type: string }
+        entryReason: { type: string }
+        entryMetrics: { type: object, additionalProperties: { type: number }, description: 开仓指标，可含初始风险距离百分数 entryRiskLimitPct }
+        exitPolicy: { type: string, format: byte, description: Base64 编码的冻结策略 }
+        initialQty: { type: number, description: 首笔开仓成交数量 }
+        initialPrice: { type: number, description: 首笔开仓成交均价 }
+        initialNotional: { type: number, description: 首笔开仓实际名义金额，作为各档加仓的基准 }
+        scaleInSteps: { type: array, items: { type: integer, minimum: 1, maximum: 8 }, description: 有过成交的加仓档位，从 1 开始 }
+        scaleOutSteps: { type: array, items: { type: integer, minimum: 1 }, description: 有过成交的分批止盈档位，从 1 开始 }
+        reduced: { type: boolean, description: 持仓已经减仓，后续不再加仓 }
+        qty: { type: number }
+        entryPrice: { type: number, description: 当前持仓成交均价 }
+        currentPrice: { type: number }
+        highestPrice: { type: number }
+        lowestPrice: { type: number }
+        takeProfitPrice: { type: number }
+        stopLossPrice: { type: number }
+        tickSize: { type: number }
+        protection: { type: string }
+        exposureUsdt: { type: number }
+        marginMode: { type: string }
+        leverage: { type: integer }
+        unrealizedPnlPct: { type: number }
+        unrealizedPnlUsdt: { type: number }
     TerminalFrame:
       type: object
       required: [status, symbols, positions]
@@ -1918,13 +2098,7 @@ components:
               volumeAlert: { type: boolean }
         positions:
           type: array
-          items:
-            type: object
-            properties:
-              symbol: { type: string }
-              entryTs: { type: string, format: date-time }
-              entryClientId: { type: string }
-              scaleOutSteps: { type: array, items: { type: integer, minimum: 1 } }
+          items: { $ref: '#/components/schemas/Position' }
     Config:
       type: object
       description: 需要四段全部可写字段。停用限制请显式传入零值，清空名单请传入空数组。
@@ -2043,11 +2217,130 @@ components:
               missing: { type: array, items: { type: string } }
               excluded: { type: array, items: { type: string } }
               error: { type: string }
+    ModelScope:
+      type: object
+      description: 申请授权时只提交以下五个字段，区分大小写，不能重复。
+      required: [strategyId, version, model, universe, symbol]
+      properties:
+        strategyId: { type: string }
+        version: { type: integer, minimum: 0 }
+        model: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_]{0,31}$' }
+        universe: { $ref: '#/components/schemas/Universe' }
+        symbol: { type: string }
+    ModelFeatures:
+      type: object
+      description: 特征名须匹配 ^[A-Za-z_][A-Za-z0-9_]{0,31}$，区分大小写，不能重复。值仅限有限数值，不接受 null。
+      minProperties: 1
+      maxProperties: 32
+      additionalProperties: { type: number }
+    ModelGrant:
+      allOf:
+        - { $ref: '#/components/schemas/ModelScope' }
+        - type: object
+          properties:
+            id: { type: string }
+            createdAt: { type: integer, format: int64 }
+            expiresAt: { type: integer, format: int64 }
+            lastAt: { type: integer, format: int64 }
+            values: { $ref: '#/components/schemas/ModelFeatures' }
+    StrategyTrigger:
+      type: object
+      additionalProperties: false
+      required: [type]
+      description: 省略 trigger 保留主周期收盘语义。trade 与 mark 默认要求上一次有效判断为假、本次为真，其余默认满足即触发。
+      properties:
+        type: { type: string, enum: [trade, mark, barClose, timer, fill, position, funding, external] }
+        timeframe: { type: string, description: 仅 barClose，指标按该周期的收盘线计算 }
+        everySec: { type: integer, minimum: 1, maximum: 86400, description: timer 必填 }
+        edge: { type: string, enum: [level, rising] }
+        profitOnly: { type: boolean, description: 只适用于信号离场，按入场价和方向判断浮盈，不计费用 }
+        model: { type: string, description: external 绑定的模型名称 }
+    ReplayEvent:
+      type: object
+      additionalProperties: false
+      required: [type, symbol, timeMs, price]
+      properties:
+        type: { type: string, enum: [trade, mark, timer, fill, position, funding, external] }
+        symbol: { type: string }
+        timeMs: { type: integer, format: int64, minimum: 1000000000000, maximum: 253402300799999, description: Unix 毫秒，按时间非降序 }
+        price: { type: number, description: 大于零的观察价格 }
+        sequence: { type: integer, format: int64, minimum: 0, maximum: 9007199254740991 }
+        id: { type: string, maxLength: 256, description: 最长 256 个 UTF-8 字节 }
+        volume: { type: number, minimum: 0, description: trade 事件读取 eventValue 或滚动量比时必填 }
+        value: { type: number, description: 仅 fill、position 和 funding 必填且允许，分别为正的订单累计成交量、非负持仓余量或资金费率百分数 }
+        model: { type: string }
+        features: { $ref: '#/components/schemas/ModelFeatures' }
+    PriceRule:
+      type: object
+      additionalProperties: false
+      required: [mode, value]
+      properties:
+        mode: { type: string, enum: [percent, atr] }
+        value: { type: number, minimum: 0, exclusiveMinimum: true, description: 价格变化百分数或 ATR 的倍数 }
+    ScaleStep:
+      type: object
+      additionalProperties: false
+      required: [atPct, fraction]
+      properties:
+        atPct: { type: number, minimum: 0, exclusiveMinimum: true, description: 触发浮盈百分数 }
+        fraction: { type: number, minimum: 0, exclusiveMinimum: true, maximum: 1, description: 0.5 表示基准的 50%。加仓以首笔名义为准，减仓以剩余持仓为准 }
+    StrategyWorkflow:
+      type: object
+      additionalProperties: false
+      required: [states, initial, routes]
+      description: 每条入场规则有一条成交路径。主周期收盘按顺序判断适用于当前持仓的动作，单次最多执行一条。回到已有状态即构成循环。
+      properties:
+        states:
+          type: array
+          minItems: 1
+          maxItems: 32
+          uniqueItems: true
+          items: { type: string, minLength: 1, maxLength: 32 }
+        initial: { type: string, description: 本轮初始状态 }
+        onExit: { type: string, description: 完全平仓后的状态，省略则保留。反手成交后再按新开仓规则推进 }
+        routes:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [ruleId, from, to]
+            properties:
+              ruleId: { type: string, description: 对应 entryRules 中唯一规则 ID }
+              from: { type: array, minItems: 1, uniqueItems: true, items: { type: string } }
+              to: { type: string, description: 实际开仓成交后进入此状态 }
+        moves:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            additionalProperties: false
+            required: [from, action]
+            oneOf:
+              - required: [when]
+              - required: [whenExpr]
+            allOf:
+              - oneOf:
+                  - properties: { action: { enum: [move] } }
+                    required: [to]
+                  - properties: { action: { enum: [close] } }
+                    not: { required: [to] }
+            properties:
+              from: { type: string }
+              action: { type: string, enum: [move, close], description: 空仓切换状态或持仓时全平 }
+              to: { type: string, description: 仅 move 使用，须与来源状态不同 }
+              when: { $ref: '#/components/schemas/Condition' }
+              whenExpr: { type: string, minLength: 1 }
     Strategy:
       type: object
+      additionalProperties: false
+      description: 提交策略时配置字段名区分大小写，不能重复。滚动历史保留最近 3600001 个不同毫秒的精确样本，较早的密集行情可归档，24 小时窗口的历史边界向过去对齐最多 479 毫秒。
       properties:
         id: { type: string }
         name: { type: string }
+        description: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
         version: { type: integer, minimum: 0, description: 共享定义的版本，与账户版本相互独立 }
         enabled: { type: boolean, description: 当前账户是否启用此版本 }
         switchRevision: { type: integer, format: int64, minimum: 0, default: 0, description: 当前账户在此策略版本上的启停序号，保存时原样回传 }
@@ -2069,10 +2362,19 @@ components:
           maxProperties: 32
           additionalProperties: { $ref: '#/components/schemas/Ranking' }
           description: 在表达式中直接以名称引用当前标的的名次，从 1 开始
+        workflow: { $ref: '#/components/schemas/StrategyWorkflow' }
         activation:
           type: object
+          additionalProperties: false
+          oneOf:
+            - required: [holdBars]
+              properties: { permanent: { enum: [false] }, holdBars: { type: integer, minimum: 1 } }
+            - required: [permanent]
+              properties: { permanent: { enum: [true] }, holdBars: { enum: [0] } }
           properties:
-            holdBars: { type: integer, minimum: 1 }
+            holdBars: { type: integer, minimum: 0, maximum: 2147483647, description: 有限激活时至少 1，永久激活时省略 }
+            permanent: { type: boolean, description: 永久激活，本轮启用期间不随 K 线到期 }
+            firstSide: { type: string, enum: [LONG, SHORT], description: 仅入池时限制本轮第一次开仓的方向，成交后解除 }
             entrySide: { type: string, enum: [NONE, AUTO, LONG, SHORT] }
             when: { $ref: '#/components/schemas/Condition' }
             whenExpr: { type: string }
@@ -2089,26 +2391,40 @@ components:
           type: array
           items:
             type: object
+            additionalProperties: false
             required: [id, side]
             oneOf:
               - required: [when]
               - required: [whenExpr]
+            allOf:
+              - anyOf:
+                  - properties:
+                      confirmClock: { enum: [bar] }
+                  - required: [trigger]
             properties:
               id: { type: string, minLength: 1, description: 策略内唯一 }
+              trigger: { $ref: '#/components/schemas/StrategyTrigger' }
               name: { type: string }
               side: { type: string, enum: [LONG, SHORT] }
               priority: { type: integer }
+              note: { type: string }
               cooldownMin: { type: integer, minimum: 0 }
               when: { $ref: '#/components/schemas/Condition' }
               whenExpr: { type: string }
               confirm: { $ref: '#/components/schemas/Condition' }
               confirmExpr: { type: string }
-              confirmWithinBars: { type: integer, description: 有二次确认时至少为 1 }
+              confirmClock:
+                type: string
+                enum: [bar, event]
+                default: bar
+                description: bar 在每根主周期内最多推进一步。event 要求显式 trigger，同一根内后续匹配且去重的事件可继续确认，每次最多推进一步。两种模式均按主周期计算各阶段期限，包含末根。
+              confirmWithinBars: { type: integer, minimum: 0, description: 有二次确认时至少为 1 }
               stages:
                 type: array
                 description: 在可选的二次确认后按顺序等待
                 items:
                   type: object
+                  additionalProperties: false
                   required: [withinBars]
                   oneOf:
                     - required: [when]
@@ -2120,18 +2436,69 @@ components:
                     whenExpr: { type: string }
         exits:
           type: object
+          additionalProperties: false
+          anyOf:
+            - properties:
+                intrabar: { enum: [false] }
+            - required: [stopLoss]
+            - required: [takeProfit]
+            - required: [trailing]
           properties:
+            intrabar: { type: boolean, default: false, description: 在主周期收盘检查以外，用最新成交价检查止损、止盈和移动保护。至少配置其中一项。回测须提供 trade 事件或显式选择 1 分钟近似 }
+            trigger: { $ref: '#/components/schemas/StrategyTrigger' }
             onSignal: { $ref: '#/components/schemas/Condition' }
             onSignalExpr: { type: string, description: 可读取已成交的持仓事实 }
-            scaleOut: { type: array, items: { type: object } }
-            stopLoss: { type: object }
-            takeProfit: { type: object }
-            trailing: { type: object }
-            timeStop: { type: object }
+            scaleOut: { type: array, items: { $ref: '#/components/schemas/ScaleStep' } }
+            stopLoss: { $ref: '#/components/schemas/PriceRule' }
+            takeProfit: { $ref: '#/components/schemas/PriceRule' }
+            trailing:
+              type: object
+              additionalProperties: false
+              required: [activationPct, retracePct]
+              properties:
+                activationPct: { type: number, minimum: 0, exclusiveMinimum: true }
+                retracePct: { type: number, minimum: 0, exclusiveMinimum: true }
+            timeStop:
+              type: object
+              additionalProperties: false
+              properties:
+                bars: { type: integer, minimum: 0, description: 持仓主周期根数，0 表示不限 }
         position:
           type: object
+          additionalProperties: false
+          oneOf:
+            - required: [allowPyramid, scaleIn, sizing]
+              properties:
+                allowPyramid: { enum: [true] }
+                scaleIn: { minItems: 1 }
+                sizing:
+                  required: [mode, value]
+                  properties:
+                    mode: { enum: [fixedUsdt, pctEquity, riskPct] }
+            - properties:
+                allowPyramid: { enum: [false] }
+                scaleIn: { maxItems: 0 }
           properties:
-            sizing: { type: object }
+            sizing:
+              type: object
+              additionalProperties: false
+              description: 设置总名义金额或按权益计算的总预算。分批加仓时首笔金额＝总额 ÷（1＋各档加仓比例之和）。
+              properties:
+                mode: { type: string, enum: ['', fixedUsdt, pctEquity, riskPct] }
+                value: { type: number, minimum: 0, description: 指定模式时须为正数。fixedUsdt 为固定金额，pctEquity 为权益百分数，riskPct 为风险预算百分数且不超过 100，须配置止损 }
+                riskBufferPct: { type: number, minimum: 0, maximum: 100, exclusiveMaximum: true, default: 0, description: 仅 riskPct 可设正值。双边费用与不利滑点合计占名义金额的百分数，定仓时加入止损距离 }
+              anyOf:
+                - properties:
+                    riskBufferPct: { enum: [0] }
+                - required: [mode]
+                  properties:
+                    mode: { enum: [riskPct] }
+            allowPyramid: { type: boolean, default: false, description: 启用时须设置明确的总仓位和加仓档位。杠杆和期权市场不支持空头加仓 }
+            scaleIn:
+              type: array
+              maxItems: 8
+              description: 浮盈阈值严格递增。主周期收盘时依次判断，每档按首笔名义金额的比例计算。发生减仓后不再加仓。
+              items: { $ref: '#/components/schemas/ScaleStep' }
             reverseOnOpposite: { type: boolean, description: 反向规则通过全部确认后判定反手资格 }
     Condition:
       type: object
@@ -2191,12 +2558,84 @@ components:
           enum: [running, completed, failed, cancelled, uncached]
           description: 仅 completed 可取回结果。uncached 表示单项结果超过 64 MiB，仅原请求返回结果。
         error: { type: string, description: 失败、中断或取消的原因 }
+    BookLevel:
+      type: object
+      additionalProperties: false
+      required: [price, qty]
+      properties:
+        price: { type: number, minimum: 0, exclusiveMinimum: true }
+        qty: { type: number, minimum: 0, exclusiveMinimum: true, description: 本档可供成交的数量 }
+    BookSnapshot:
+      type: object
+      additionalProperties: false
+      required: [symbol, timeMs]
+      description: 至少一侧有报价，买一价必须低于卖一价。新快照替换本标的上一份快照，所有策略同时消耗该快照的可成交数量。
+      anyOf:
+        - required: [bids]
+          properties:
+            bids: { minItems: 1 }
+        - required: [asks]
+          properties:
+            asks: { minItems: 1 }
+      properties:
+        symbol: { type: string, description: 大写交易对，须属于本次回测 }
+        timeMs: { type: integer, format: int64, minimum: 1, maximum: 253402300799999, description: 快照可用时刻，Unix 毫秒 }
+        bids: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/BookLevel' }, description: 买盘价格严格递减 }
+        asks: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/BookLevel' }, description: 卖盘价格严格递增 }
+    FundingSettlement:
+      type: object
+      additionalProperties: false
+      required: [symbol, timeMs, ratePct, markPrice]
+      description: 实际结算时点的资金费现金流，独立于 eventReplay 中触发策略的费率变化事件。费率为正时多头支付、空头收取。
+      properties:
+        symbol: { type: string, description: 大写交易对，须属于本次回测 }
+        timeMs: { type: integer, format: int64, minimum: 1, maximum: 253402300799999, description: 结算时刻，Unix 毫秒 }
+        ratePct: { type: number, minimum: -100, maximum: 100, description: 费率百分数，0.01 表示 0.01% }
+        markPrice: { type: number, minimum: 0, exclusiveMinimum: true, description: 结算时的标记价格 }
+    ReplayMargin:
+      type: object
+      additionalProperties: false
+      required: [leverage, maintenancePct]
+      description: 线性逐仓模拟，以可见行情和结算价检查维持保证金。强平使用触发价格，跳空损失按逐仓保证金封顶，不推断交易所的风险档位。
+      properties:
+        leverage: { type: number, minimum: 1, maximum: 125 }
+        maintenancePct: { type: number, minimum: 0, exclusiveMinimum: true, maximum: 100, exclusiveMaximum: true, description: 维持保证金百分数，须低于 100 除以杠杆倍数 }
+        liquidationFeePct: { type: number, minimum: 0, maximum: 100, exclusiveMaximum: true, default: 0, description: 强平时额外收取的费率百分数 }
+    ReplayExecution:
+      type: object
+      additionalProperties: false
+      description: 仅用于历史撮合与记账。盘口快照和资金费结算合计最多 250000 条，两个数组各自按时间非降序，同一标的的时刻须严格递增且位于回测区间。
+      anyOf:
+        - properties:
+            maxBookAgeMs: { enum: [0] }
+        - required: [orderBooks]
+          properties:
+            orderBooks: { minItems: 1 }
+      properties:
+        orderBooks:
+          type: array
+          maxItems: 250000
+          description: 按成交时已可见的有效盘口逐档撮合。缺失、过期或深度不足时取消未成交部分。
+          items: { $ref: '#/components/schemas/BookSnapshot' }
+        maxBookAgeMs: { type: integer, format: int64, minimum: 0, maximum: 60000, description: 盘口有效期，使用盘口时省略或填 0 均按 1000 毫秒，正值须提供盘口 }
+        participationPct:
+          type: number
+          minimum: 0
+          maximum: 100
+          default: 0
+          description: 有盘口时限制各档可成交比例，0 表示使用全部深度。无盘口时正值按本笔成交量或上一根连续收盘线成交量限量，缺量不成交，0 表示不限量。
+        funding: { type: array, maxItems: 250000, items: { $ref: '#/components/schemas/FundingSettlement' } }
+        margin: { $ref: '#/components/schemas/ReplayMargin' }
     Backtest:
       type: object
       allOf:
         - anyOf:
             - required: [symbol]
             - required: [portfolio]
+        - anyOf:
+            - required: [portfolio]
+            - properties:
+                additionalStrategies: { maxItems: 0 }
         - not:
             required: [portfolio, includeCandles]
             properties:
@@ -2208,7 +2647,29 @@ components:
         universe: { $ref: '#/components/schemas/Universe' }
         symbol: { type: string }
         portfolio: { $ref: '#/components/schemas/PortfolioOptions' }
+        additionalStrategies:
+          type: array
+          maxItems: 7
+          description: 仅限组合回测。主策略与附加策略的 ID 均须非空、互异，主周期必须一致。各策略保留自己的作用域与规则。
+          items: { $ref: '#/components/schemas/Strategy' }
         membership: { $ref: '#/components/schemas/PoolMembership' }
+        execution: { $ref: '#/components/schemas/ReplayExecution' }
+        eventReplay:
+          type: object
+          additionalProperties: false
+          required: [mode]
+          description: 盘中规则必须显式选择。sampled 只支持 1m 主周期最新成交价和整分钟定时，events 要求文件覆盖所有策略需要的来源。纯收盘策略配合 execution 时也可附加历史事件。
+          oneOf:
+            - required: [events]
+              properties:
+                mode: { enum: [events] }
+                events: { minItems: 1 }
+            - properties:
+                mode: { enum: [sampled] }
+                events: { maxItems: 0 }
+          properties:
+            mode: { type: string, enum: [events, sampled] }
+            events: { type: array, maxItems: 250000, items: { $ref: '#/components/schemas/ReplayEvent' } }
         strategyId: { type: string }
         strategy: { $ref: '#/components/schemas/Strategy' }
         interval: { type: string }
@@ -2234,7 +2695,7 @@ components:
           additionalProperties: { type: number, minimum: 0, exclusiveMinimum: true }
           description: weights 模式逐一覆盖交易标的的相对权重，动态模式须同时提供 symbols
         maxPositions: { type: integer, minimum: 0, maximum: 128, description: 同时持仓上限，0 不限制 }
-        maxPositionPct: { type: number, minimum: 0, maximum: 100, description: 单次开仓占权益百分比上限，0 不限制 }
+        maxPositionPct: { type: number, minimum: 0, maximum: 100, description: 单标的仓位上限百分数，含已有仓位与本次加仓，0 不限制 }
         reservePct: { type: number, minimum: 0, maximum: 100, exclusiveMaximum: true, description: 按权益预留的现金百分比 }
       oneOf:
         - required: [allocation, weights]
@@ -2290,6 +2751,36 @@ components:
         symbols: { type: array, uniqueItems: true, items: { type: string }, description: 完整的可开仓名单，空数组表示已知空池 }
         excluded: { type: array, uniqueItems: true, items: { type: string }, description: 仅跟踪名单，不得与 symbols 重复 }
         unknown: { type: boolean, description: 无法还原，禁止开仓 }
+    BacktestTrade:
+      type: object
+      description: 一次已成交的退出或减仓。开仓价采用持仓成交均价，费用和资金费按实际平仓数量分摊。
+      required: [side, entryTime, entryIndex, entryPrice, exitTime, exitIndex, exitPrice, qty, entryNotionalUsdt, entryReason, exitReason, pnlUsdt, pnlPct, feesUsdt, barsHeld]
+      properties:
+        strategyId: { type: string, description: 多策略组合中标识持仓归属 }
+        side: { type: string, enum: [LONG, SHORT] }
+        ruleId: { type: string }
+        ruleName: { type: string }
+        entrySignalTimeMs: { type: integer, format: int64, description: 开仓信号时刻，Unix 毫秒 }
+        entryTimeMs: { type: integer, format: int64, description: 首笔模拟成交时刻，Unix 毫秒 }
+        exitSignalTimeMs: { type: integer, format: int64, description: 退出信号时刻，Unix 毫秒 }
+        exitTimeMs: { type: integer, format: int64, description: 模拟平仓时刻，Unix 毫秒 }
+        entryTime: { type: integer, format: int64, description: 开仓时刻，Unix 秒 }
+        entryIndex: { type: integer }
+        entryPrice: { type: number }
+        exitTime: { type: integer, format: int64, description: 平仓时刻，Unix 秒 }
+        exitIndex: { type: integer }
+        exitPrice: { type: number }
+        qty: { type: number }
+        entryNotionalUsdt: { type: number }
+        entryReason: { type: string }
+        entryDetail: { type: string }
+        exitReason: { type: string, description: liquidation 表示模拟逐仓强平 }
+        exitDetail: { type: string }
+        pnlUsdt: { type: number, description: 已扣除费用并计入资金费 }
+        pnlPct: { type: number }
+        feesUsdt: { type: number }
+        fundingUsdt: { type: number, description: 资金费净流入，支付为负 }
+        barsHeld: { type: integer }
     BacktestSummary:
       type: object
       required: [strategyId, interval, bars, startTime, endTime, initialCapital, finalEquity, openAtEnd, metrics]
@@ -2302,7 +2793,27 @@ components:
         initialCapital: { type: number }
         finalEquity: { type: number }
         openAtEnd: { type: boolean, description: 最后一根结算前仍持有仓位 }
-        unclosedPositions: { type: integer, description: 期末缺价而只估值的持仓数量 }
+        unclosedPositions: { type: integer, description: 期末未平且只估值的持仓数量 }
+        totalFundingUsdt: { type: number, description: 回测期资金费净流入，支付为负，零值可省略 }
+        liquidations: { type: integer, minimum: 0, description: 模拟逐仓强平次数，零值可省略 }
+        partialFills: { type: integer, minimum: 0, description: 因流动性限制只成交一部分的订单数，零值可省略 }
+        unfilledOrders: { type: integer, minimum: 0, description: 因流动性限制完全未成交的订单数，零值可省略 }
+        workflowTraceOmitted: { type: integer, minimum: 0, description: 超出前 2000 条的编排记录数 }
+        workflowTrace:
+          type: array
+          maxItems: 2000
+          items:
+            type: object
+            required: [timeMs, symbol, strategyId, action, from, to]
+            properties:
+              timeMs: { type: integer, format: int64, description: 收盘边界或模拟成交时刻 }
+              symbol: { type: string }
+              strategyId: { type: string }
+              ruleId: { type: string }
+              from: { type: string }
+              to: { type: string }
+              action: { type: string, enum: [activate, move, entry, exit] }
+              side: { type: string, enum: [LONG, SHORT] }
         metrics: { type: object }
         warnings: { type: array, items: { type: string } }
         membershipMode: { type: string, enum: [fixed, inline, recorded, rebuild] }
@@ -2316,15 +2827,62 @@ components:
           properties:
             symbol: { type: string }
             marketSnapshot: { $ref: '#/components/schemas/MarketSnapshot' }
-            trades: { type: array, items: { type: object } }
-            markers: { type: array, items: { type: object } }
-            equityCurve: { type: array, items: { type: object } }
+            trades: { type: array, items: { $ref: '#/components/schemas/BacktestTrade' } }
+            markers:
+              type: array
+              items:
+                type: object
+                properties:
+                  time: { type: integer, format: int64 }
+                  index: { type: integer }
+                  kind: { type: string, description: 包括入场、加仓、减仓、退出、反手、激活和等待确认 }
+                  price: { type: number }
+                  side: { type: string }
+                  reason: { type: string }
+                  pnlPct: { type: number }
+                  stage: { type: integer, minimum: 1 }
+                  stageCount: { type: integer, minimum: 1 }
+            activations:
+              type: array
+              items:
+                type: object
+                properties:
+                  time: { type: integer, format: int64 }
+                  index: { type: integer }
+                  price: { type: number }
+                  endTime: { type: integer, format: int64 }
+                  endIndex: { type: integer }
+                  holdBars: { type: integer }
+                  permanent: { type: boolean }
+                  tradesDuring: { type: integer }
+                  reason: { type: string }
+            candles:
+              type: array
+              description: includeCandles 为真时可随单标的结果返回
+              items:
+                type: object
+                properties:
+                  ts: { type: integer, format: int64 }
+                  open: { type: number }
+                  high: { type: number }
+                  low: { type: number }
+                  close: { type: number }
+                  volume: { type: number }
+                  quoteVolume: { type: number }
+            equityCurve:
+              type: array
+              items:
+                type: object
+                properties:
+                  time: { type: integer, format: int64 }
+                  equity: { type: number }
     PortfolioResult:
       allOf:
         - $ref: '#/components/schemas/BacktestSummary'
         - type: object
           required: [symbols, portfolio, membershipMode, membership, unknownBars, unclosedPositions, peakPositions, totalFeesUsdt, equityCurve, allocations, contributions, trades]
           properties:
+            strategyIds: { type: array, minItems: 2, maxItems: 8, uniqueItems: true, items: { type: string }, description: 多策略组合按主策略和附加策略顺序返回 }
             symbols: { type: array, items: { type: string } }
             portfolio: { $ref: '#/components/schemas/PortfolioOptions' }
             peakPositions: { type: integer }
@@ -2346,6 +2904,8 @@ components:
                 type: object
                 required: [time, symbol, side, requestedUsdt, allocatedUsdt]
                 properties:
+                  strategyId: { type: string }
+                  kind: { type: string, description: add 表示分批加仓 }
                   time: { type: integer, format: int64 }
                   symbol: { type: string }
                   side: { type: string }
@@ -2358,6 +2918,8 @@ components:
                 type: object
                 required: [symbol, pnlUsdt, feesUsdt, tradeCount, entries, skipped, peakNotionalUsdt]
                 properties:
+                  strategyId: { type: string }
+                  fundingUsdt: { type: number, description: 该策略与标的的资金费净流入，支付为负 }
                   symbol: { type: string }
                   pnlUsdt: { type: number }
                   feesUsdt: { type: number }
@@ -2369,15 +2931,12 @@ components:
             trades:
               type: array
               items:
-                type: object
-                required: [symbol]
-                properties:
-                  symbol: { type: string }
-                  side: { type: string }
-                  entryTime: { type: integer, format: int64 }
-                  exitTime: { type: integer, format: int64 }
-                  pnlUsdt: { type: number }
-                  feesUsdt: { type: number }
+                allOf:
+                  - $ref: '#/components/schemas/BacktestTrade'
+                  - type: object
+                    required: [symbol]
+                    properties:
+                      symbol: { type: string }
     AccountControl:
       type: object
       required: [action, confirm]

@@ -10,11 +10,14 @@ import {
   recordedCoverage, replayPortfolio, selectedSymbols, weightOf, type PortfolioForm,
 } from "../lib/portfolio";
 import { useStore } from "../lib/store";
+import { triggers } from "../lib/eventRules";
 import { TF_SECONDS } from "../lib/timeframes";
 import { Button } from "./ui/button";
 import { Dialog } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { PortfolioReport } from "./PortfolioReport";
+import { EventReplayInput } from "./EventReplayInput";
+import { needsReplay } from "../lib/eventReplay";
 
 type PanelProps = {
   draft: StrategyDef;
@@ -33,6 +36,10 @@ const fieldStyle = "block min-w-0 text-[11px] text-muted";
 export function PortfolioPreview({ draft, existingIds, options, market, disabled }: PanelProps) {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState<PortfolioForm>();
+  const { data: strategies } = useQuery({ queryKey: ["strategies"], queryFn: api.strategies, enabled: open });
+  const choices = strategies?.filter(s => s.id !== draft.id && s.timeframe === draft.timeframe);
+  const additional = form?.additionalStrategies ?? [];
+  const previous = useRef(options);
   const cancel = useMutation({ mutationFn: api.cancelBacktest, retry: false });
   const output = useRef<HTMLDivElement>(null);
   const run = useMutation({
@@ -62,7 +69,10 @@ export function PortfolioPreview({ draft, existingIds, options, market, disabled
   return (
     <>
       <Button size="sm" variant="outline" className="text-accent" disabled={disabled || !options.universe} onClick={() => {
-        setForm((prev) => prev ?? portfolioDefaults(draft, options));
+        const last = previous.current;
+        previous.current = options;
+        setForm(prev => !prev || last.eventReplay !== options.eventReplay || last.replayTailBars !== options.replayTailBars
+          ? portfolioDefaults(draft, options) : prev.execution === options.execution ? prev : { ...prev, execution: options.execution });
         setOpen(true);
       }}>
         <ChartPie size={13} /> 组合回测
@@ -73,12 +83,33 @@ export function PortfolioPreview({ draft, existingIds, options, market, disabled
             <strong className="text-primary max-w-full truncate">{draft.name}</strong>
             <span className="text-accent">{marketLabel[options.universe] ?? options.universe} · {draft.timeframe}</span>
             <span className="text-muted text-[11px]">当前草稿 · 共用一份资金 · 不保存或下单 · UTC+8</span>
+            {form.execution && <span className="text-accent">已应用成交与资金模拟</span>}
+            {form.eventReplay && <span className="text-warn">{form.eventReplay.mode === "sampled"
+              ? "1 分钟收盘价近似，可能漏掉盘中触发" : "按文件回放 · " + form.eventReplay.events.length + " 条事件"}</span>}
             <Button size="sm" className="ml-auto" variant="outline" onClick={close}>返回策略</Button>
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-[318px_minmax(0,1fr)] gap-4">
             <div className="min-w-0 space-y-3">
               <fieldset className="space-y-3 min-w-0" disabled={run.isPending}>
                 <MembershipInputs draft={draft} universe={options.universe} market={market} form={form} patch={patch} />
+                {(!!choices?.length || additional.length > 0) && <details className="space-y-1.5 text-[11px]">
+                  <summary className="cursor-pointer text-primary">多策略共享资金 · 当前 {additional.length + 1} 个策略</summary>
+                  <p className="text-faint">可追加 7 个同周期策略，按勾选时的版本回放。同一标的同时只持有一份仓位。</p>
+                  {additional.map(s => <div key={s.id} className="flex justify-between items-center gap-2">
+                    <span className="truncate">{s.name} · v{s.version}</span>
+                    <Button size="xs" variant="outline" onClick={() => patch({ additionalStrategies: additional.filter(a => a.id !== s.id) })}>移除</Button>
+                  </div>)}
+                  <select className={selectStyle} aria-label="追加回测策略" value="" disabled={additional.length >= 7}
+                    onChange={e => { const s = choices?.find(x => x.id === e.target.value); if (s) patch({ additionalStrategies: [...additional, s] }); }}>
+                    <option value="">选择同周期策略</option>
+                    {choices?.filter(s => !additional.some(a => a.id === s.id)).map(s => <option key={s.id} value={s.id}>{s.name} · v{s.version}</option>)}
+                  </select>
+                  {additional.some(needsReplay) && <EventReplayInput draft={draft} additional={additional} value={form.eventReplay}
+                    onChange={eventReplay => {
+                      const { range, start, end, fixedSymbols } = portfolioDefaults(draft, { ...options, eventReplay });
+                      patch({ eventReplay, range, start, end, ...(eventReplay?.mode === "events" && { fixedSymbols }) });
+                    }} />}
+                </details>}
                 <AllocationInputs form={form} patch={patch} />
               </fieldset>
               <div className="flex gap-2">
@@ -331,7 +362,7 @@ function PortfolioGuide({ draft, form }: { draft: StrategyDef; form: PortfolioFo
         })}
       </div>}
       <div className="space-y-2 text-muted">
-        <p>每根主周期收盘后统一判断，下一根开盘先退出再开仓。多空均按一倍名义金额占用资金，另计手续费。</p>
+        <p>{[draft, ...form.additionalStrategies ?? []].some(s => triggers(s).length) ? "各规则按自身触发事件判断，信号和模拟成交可能有时间差。" : "每根主周期收盘后统一判断，下一根开盘先退出再开仓。"}多空按 {form.execution?.margin?.leverage ?? 1} 倍杠杆计算资金占用，另计手续费。</p>
         <p>现金预留和单标的上限按开仓时的总权益计算。仓位不足时按入场规则优先级选择，同优先级按交易对名称排序。资金不足时，入选标的按比例缩减。</p>
         <p>仅在出现新信号时分配，不自动调仓。移出监控池的标的停止开仓，已有持仓按策略退出。</p>
       </div>

@@ -21,6 +21,10 @@ func StrategyExitActivity(p model.Position, e strategyx.Event, failed bool) mode
 	if a.RuleID == "" {
 		a.RuleID = p.RuleID
 	}
+	if e.TimeMS > 0 {
+		a.Key = fmt.Sprintf("%s/ms/%d", a.Key, e.TimeMS)
+		a.TS = time.UnixMilli(e.TimeMS)
+	}
 	if e.Kind == "scaleOut" {
 		a.Kind = "strategy.scale_out"
 		a.Reason = fmt.Sprintf("第 %d 档，计划退出剩余仓位的 %g%%", e.ScaleOutIdx+1, e.Fraction*100)

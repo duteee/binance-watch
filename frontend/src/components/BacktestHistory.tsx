@@ -5,7 +5,8 @@ import { api, type BacktestJob } from "../lib/api";
 import { useStore } from "../lib/store";
 import { Button } from "./ui/button";
 import { Dialog } from "./ui/dialog";
-import { download, PortfolioReport } from "./PortfolioReport";
+import { download, EventTradeTimes, PortfolioReport } from "./PortfolioReport";
+import { ExecutionSummary } from "./ReplaySettings";
 
 const states: Record<BacktestJob["state"], string> = {
   running: "运行中", completed: "已完成", cancelled: "已取消", failed: "失败", uncached: "已完成，结果过大未缓存",
@@ -15,7 +16,7 @@ export function BacktestHistory() {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="sm" variant="outline" className="col-span-2" onClick={() => setOpen(true)}>
+      <Button size="sm" variant="ghost" aria-haspopup="dialog" onClick={() => setOpen(true)}>
         <History size={13} /> 回测记录
       </Button>
       <Dialog open={open} title="回测记录" onClose={() => setOpen(false)} widthClass="w-[780px]">
@@ -64,6 +65,8 @@ function Records() {
           <div>{result.symbol} · {result.interval} · {result.bars} 根 · {result.metrics.tradeCount} 笔交易</div>
           <div>总收益 {result.metrics.totalReturnPct.toFixed(2)}%　最大回撤 {result.metrics.maxDrawdownPct.toFixed(2)}%　胜率 {result.metrics.winRatePct.toFixed(2)}%</div>
           {result.warnings?.map((msg, i) => <p className="text-warn" key={i}>{msg}</p>)}
+          <ExecutionSummary result={result} />
+          <EventTradeTimes trades={result.trades} />
           <Button size="sm" variant="outline" onClick={() => download("backtest-" + report.variables, result)}>下载完整结果</Button>
         </section>)}
     </div>

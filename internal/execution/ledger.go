@@ -72,7 +72,7 @@ func (l *Ledger) Restore(cash, realizedToday float64, realizedDay string, fees m
 // OpenCharge 开仓扣款并记录开仓费：多头扣名义价值+费，空头仅占用保证金（名义价值）。
 func (l *Ledger) OpenCharge(symbol string, qty, fillPx float64, isShort bool) float64 {
 	fee := qty * fillPx * feeRate
-	l.fees[symbol] = feeRec{amount: fee, qty: qty}
+	l.addOpenFee(symbol, fee, qty)
 	if isShort {
 		l.cash -= qty * fillPx
 	} else {
@@ -81,17 +81,32 @@ func (l *Ledger) OpenCharge(symbol string, qty, fillPx float64, isShort bool) fl
 	return fee
 }
 
-// The base commission is already included in the gross cash outflow.
-// Keep sub-lot coins at cost, separate from both cash and tradable quantity.
-func (m *Manager) chargeSpotBuy(symbol string, gross, fee, price, step float64) float64 {
-	net := remainingQty(gross, fee)
-	qty := RoundDown(net, step)
+func (l *Ledger) addOpenFee(symbol string, amount, qty float64) {
+	prev := l.fees[symbol]
+	l.fees[symbol] = feeRec{amount: prev.amount + amount, qty: addQty(prev.qty, qty)}
+}
+
+// NetSpotQty separates net inventory from sellable lots. The tolerance
+// used to round market sizes must never round a small base fee away.
+func NetSpotQty(gross, fee, step, minQty float64) (net, qty float64) {
+	net = remainingQty(gross, fee)
+	qty = RoundDown(net, step)
 	if qty > net {
 		qty = remainingQty(qty, step)
 	}
+	if qty < minQty {
+		qty = 0
+	}
+	return net, qty
+}
+
+// The base commission is already included in the gross cash outflow.
+// Keep sub-lot coins at cost, separate from both cash and tradable quantity.
+func (m *Manager) chargeSpotBuy(symbol string, gross, fee, price, step float64) float64 {
+	net, qty := NetSpotQty(gross, fee, step, step)
 	m.ledger.cash -= gross * price
 	if qty > 0 {
-		m.ledger.fees[symbol] = feeRec{amount: fee * price, qty: qty}
+		m.ledger.addOpenFee(symbol, fee*price, qty)
 	} else {
 		m.ledger.realizedToday -= fee * price
 	}

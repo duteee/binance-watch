@@ -278,16 +278,19 @@ func (d *Desk) pollPosition(ctx context.Context, key string, check bool) {
 	}
 	b, err := d.x.depth(ctx, p.Universe, p.Symbol, h.Info)
 	if err != nil {
+		h.background.breakTimer()
 		d.problem(key, err)
 		return
 	}
 	if d.x.mode != Paper && verify {
 		a, e := d.x.inspect(ctx, Ticket{Universe: p.Universe, Symbol: p.Symbol, Side: p.Side, Action: "CLOSE", MarginMode: p.MarginMode}, h.Info, b)
 		if e != nil {
+			h.background.breakTimer()
 			d.problem(key, e)
 			return
 		}
 		if !a.matches(h) {
+			h.background.breakTimer()
 			d.problem(key, errors.New("交易所持仓与本地不符，请核账"))
 			return
 		}
@@ -306,7 +309,7 @@ func (d *Desk) pollPosition(ctx context.Context, key string, check bool) {
 	pending := false
 	for _, o := range d.s.Pending {
 		if o.Ticket.key() == key {
-			if o.Ticket.Action == "OPEN" && o.Order.Status == "PARTIALLY_FILLED" {
+			if o.cancellableRemainder(p) {
 				remainder = o.Order.ClientID
 			} else {
 				pending = true
@@ -321,8 +324,9 @@ func (d *Desk) pollPosition(ctx context.Context, key string, check bool) {
 	req := execution.ExitRequest{Symbol: p.Symbol, EntryClientID: p.EntryClientID, EntryTS: p.EntryTS, Fraction: 1}
 	c := d.cfg()
 	if p.StrategyID != "" {
-		if p.Universe != c.Market.Universe && current.background != nil && verify {
-			if err := d.backgroundExit(ctx, current, b, req, remainder); err != nil {
+		if p.Universe != c.Market.Universe && current.background != nil &&
+			(verify || current.background.prepare(p) == nil && current.background.needsPoll()) {
+			if err := d.backgroundExit(ctx, current, b, req); err != nil {
 				d.problem(key, err)
 			}
 		}
@@ -432,19 +436,15 @@ func (x *exchange) exitMetrics(ctx context.Context, p model.Position, i instrume
 
 // Keep the frozen exit policy running after the scanner changes market.
 // It may only reduce the exact entry, never create a reverse position.
-func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execution.ExitRequest, remainder string) error {
+func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execution.ExitRequest) error {
 	p := h.Position
 	session := h.background
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	var def strategyx.FrozenPolicy
-	if json.Unmarshal(p.ExitPolicy, &def) != nil || def.ID != p.StrategyID {
-		return errors.New("无法还原持仓退出策略")
-	}
-	compiled, err := strategyx.CompileFrozen(&def.Strategy)
-	if err != nil {
+	session.pollMu.Lock()
+	defer session.pollMu.Unlock()
+	if err := session.prepare(p); err != nil {
 		return err
 	}
+	def, compiled := &session.def, session.compiled
 	r, err := d.x.route(p.Universe)
 	if err != nil {
 		return err
@@ -453,24 +453,39 @@ func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execut
 	args.Set("interval", def.Timeframe)
 	args.Set("limit", strconv.Itoa(strategyx.BackgroundHistoryLimit))
 	// 请求期间可能刚好换柱，按发起请求时已经收盘的区间截取。
-	now := time.Now().Unix()
-	args.Set("endTime", strconv.FormatInt(strategyx.MarketClosedAt(now, def.Timeframe)*1000-1, 10))
-	var rows [][]any
-	if err = d.x.call(ctx, p.Universe, "GET", r.prefix+"/klines", args, false, &rows); err != nil {
-		return err
-	}
-	var bars []model.Candle
-	if p.Universe == "coinm" {
-		bars = market.ParseInverseKlineRows(rows, h.Info.Unit)
-	} else {
-		bars = market.ParseKlineRows(rows)
-	}
+	sampled := time.Now()
+	now := sampled.Unix()
+	boundary := strategyx.MarketClosedAt(now, def.Timeframe)
+	args.Set("endTime", strconv.FormatInt(boundary*1000-1, 10))
 	seconds := int64(strategyx.IntervalMinutes(def.Timeframe)) * 60
+	bars := session.primary
+	var primaryErr error
+	if len(bars) == 0 || bars[len(bars)-1].TS+seconds != boundary {
+		var rows [][]any
+		if err = d.x.call(ctx, p.Universe, "GET", r.prefix+"/klines", args, false, &rows); err != nil {
+			primaryErr, bars = err, nil
+		} else if p.Universe == "coinm" {
+			bars = market.ParseInverseKlineRows(rows, h.Info.Unit)
+		} else {
+			bars = market.ParseKlineRows(rows)
+		}
+	}
 	for len(bars) > 0 && bars[len(bars)-1].TS+seconds > now {
 		bars = bars[:len(bars)-1]
 	}
-	if len(bars) == 0 || seconds <= 0 {
-		return errors.New("后台退出策略缺少已收盘 K 线")
+	if primaryErr == nil {
+		if len(bars) == 0 || seconds <= 0 {
+			primaryErr = errors.New("后台退出策略缺少已收盘 K 线")
+		} else if now-bars[len(bars)-1].TS >= 2*seconds {
+			primaryErr = errors.New("后台退出策略原市场 K 线已过期")
+		}
+	}
+	if primaryErr != nil {
+		if !session.needsPoll() {
+			return primaryErr
+		}
+		// Keep independent clocks alive without exposing obsolete primary bars.
+		bars = nil
 	}
 	// As on the foreground chart, a missing close breaks indicator history.
 	for i := len(bars) - 1; i > 0; i-- {
@@ -480,39 +495,62 @@ func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execut
 		}
 	}
 	idx := len(bars) - 1
-	end := bars[idx].TS + seconds
-	if now-end >= seconds {
-		return errors.New("后台退出策略原市场 K 线已过期")
+	var end int64
+	if idx >= 0 {
+		end = bars[idx].TS + seconds
 	}
-	if end <= p.EntryTS.Unix() {
+	session.primary = bars
+	if end <= p.EntryTS.Unix() && len(session.triggers) == 0 && !session.needsPoll() {
 		return nil
 	}
 	extra, metricErr := d.x.exitMetrics(ctx, p, h.Info, b)
-	linked := session.exitMarket(ctx, d.x, r, p, compiled.ExitMarketPlan(), &def, bars, end)
+	metricErr = errors.Join(primaryErr, metricErr)
+	asOf := end
+	if len(session.triggers) > 0 {
+		asOf = now
+	}
+	linked := session.exitMarket(ctx, d.x, r, p, compiled.ExitMarketPlan(), def, bars, asOf)
 	if compiled.FrozenWarning != "" {
 		metricErr = errors.Join(metricErr, errors.New(compiled.FrozenWarning))
 	}
 	// 取行情期间可能已切回前台、更换持仓或发生部分成交。
+	session.mu.Lock()
+	defer session.mu.Unlock()
 	d.routeMu.RLock()
 	defer d.routeMu.RUnlock()
-	key := Ticket{Universe: p.Universe, Symbol: p.Symbol, MarginMode: p.MarginMode, Side: p.Side}.key()
-	d.mu.Lock()
-	current, ok := d.s.Open[key]
-	d.mu.Unlock()
-	if !ok || current.background != session || current.Position.EntryClientID != p.EntryClientID ||
-		current.Position.Qty != p.Qty || d.cfg().Market.Universe == p.Universe {
+	p, remainder, ok := d.backgroundCurrent(h)
+	if !ok {
 		return nil
 	}
 	eval := strategyx.NewEvaluator(bars, extra)
 	if linked != nil {
 		eval.SetMarket(p.Symbol, linked)
 	}
-	events := session.step(compiled, current.Position, eval)
+	session.eval, session.linked, session.sampleMS = eval, linked, sampled.UnixMilli()
+	var events []strategyx.Event
+	if idx >= 0 && end > p.EntryTS.Unix() {
+		events = session.step(compiled, p, eval)
+	}
+	if session.unsent != nil && (len(events) == 0 || events[0].Kind != "exit") {
+		events = []strategyx.Event{*session.unsent}
+	}
+	if len(events) == 0 || events[0].Kind != "exit" {
+		triggered, clockErr := session.clockEvents(p, b.price(p.Side == "SHORT"), sampled.UnixMilli())
+		metricErr = errors.Join(metricErr, clockErr)
+		if len(triggered) > 0 {
+			events = triggered
+		}
+	}
 	if linked != nil {
 		if warnings := eval.Warnings(); len(warnings) > 0 {
 			metricErr = errors.Join(metricErr, errors.New(warnings[0]))
 		}
 	}
+	return errors.Join(metricErr, d.applyBackgroundExits(ctx, session, p, req, remainder, eval, idx, events))
+}
+
+// Caller holds session.mu and has revalidated the original entry under routeMu.
+func (d *Desk) applyBackgroundExits(ctx context.Context, session *backgroundSession, p model.Position, req execution.ExitRequest, remainder string, eval *strategyx.Evaluator, idx int, events []strategyx.Event) error {
 	for _, ev := range events {
 		if ev.Kind != "exit" && ev.Kind != "scaleOut" {
 			continue
@@ -523,12 +561,19 @@ func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execut
 		req.TriggerActivity = &trigger
 		d.emit("activity", trigger)
 		if remainder != "" {
-			canceled, e := d.cancel(ctx, d.x.mode, remainder)
-			if e != nil || canceled == nil || active(canceled.Status) {
+			if err := d.cancelEntryRemainder(ctx, remainder); err != nil {
+				if ev.Kind == "exit" && ev.TimeMS > 0 {
+					session.unsent = &ev
+				}
 				d.emit("activity", execution.StrategyExitActivity(p, ev, true))
-				return errors.New("后台退出前无法取消剩余开仓委托")
+				return err
 			}
 			remainder = ""
+			if ev.Kind == "exit" {
+				// Cancellation may have confirmed more fills. Re-read the full
+				// size under the original entry ID and timestamp in exitPosition.
+				req.ExpectedQty = 0
+			}
 		}
 		req.Metrics = eval.SnapshotMetrics(idx)
 		req.Fraction, req.ScaleOutStep = 1, 0
@@ -537,12 +582,15 @@ func (d *Desk) backgroundExit(ctx context.Context, h holding, b book, req execut
 			req.Fraction = ev.Fraction
 			req.ScaleOutStep = ev.ScaleOutIdx + 1
 		}
-		if _, _, err = d.exitPosition(ctx, req); err != nil || ev.Kind == "exit" {
+		// From this point the outcome can be unknown. Never replay the
+		// saved edge once an exit may have reached the exchange.
+		session.unsent = nil
+		if _, _, err := d.exitPosition(ctx, req); err != nil || ev.Kind == "exit" {
 			if err != nil {
 				d.emit("activity", execution.StrategyExitActivity(p, ev, true))
 			}
-			return errors.Join(metricErr, err)
+			return err
 		}
 	}
-	return metricErr
+	return nil
 }
