@@ -32,15 +32,26 @@ type feedRunner struct {
 	recordRadar func(model.RadarEvent)
 	refresh     chan struct{}
 	mu          sync.RWMutex
+	radarMu     sync.Mutex // 仅串行化雷达规则安装，不等待发现、回填或持仓锁
 	current     *market.BinanceFeed
 	references  *sharedReferences
 	clocks      *accountRunners
+	traffic     *market.TrafficMeter
+	bookSampler market.BookSampler
+	bookChanges chan struct{}
 	epoch       uint64 // Even A → B → A invalidates in-flight strategy data.
 	cancel      context.CancelFunc
 }
 
 func newFeedRunner(cfg *config.Manager, engine *market.Engine, mgr strategyManager, srv *api.Server) *feedRunner {
-	return &feedRunner{cfg: cfg, engine: engine, mgr: mgr, srv: srv, refresh: make(chan struct{}, 1)}
+	engine.EnableOptionRecovery()
+	return &feedRunner{cfg: cfg, engine: engine, mgr: mgr, srv: srv, refresh: make(chan struct{}, 1), traffic: market.NewTrafficMeter(), bookChanges: make(chan struct{}, 1)}
+}
+
+func (r *feedRunner) updateRadar() {
+	r.radarMu.Lock()
+	defer r.radarMu.Unlock()
+	r.engine.UpdateRadar(r.cfg.Get().Scanner)
 }
 
 func (r *feedRunner) requestRefresh() {
@@ -116,7 +127,7 @@ func (r *feedRunner) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		r.mu.Lock()
 		child, cancel := context.WithCancel(ctx)
-		feed := market.NewBinanceFeed(r.cfg.Get())
+		feed := market.NewMeteredBinanceFeed(r.cfg.Get(), r.traffic)
 		r.current, r.cancel = feed, cancel
 		r.references = newSharedReferences(child, feed)
 		r.mu.Unlock()
@@ -134,7 +145,6 @@ func (r *feedRunner) run(ctx context.Context) {
 // Discovery and refresh are serialized. Config changes coalesce while REST
 // requests are outstanding. A stale discovery cannot replace a newer pool.
 func (r *feedRunner) discover(ctx context.Context, feed *market.BinanceFeed, target activeFeed) bool {
-	version := r.cfg.Version()
 	cfg := r.cfg.Get()
 	if ctx.Err() != nil {
 		return false
@@ -151,10 +161,12 @@ func (r *feedRunner) discover(ctx context.Context, feed *market.BinanceFeed, tar
 	}
 	var symbols []string
 	target.apply(func() {
-		if version != r.cfg.Version() {
+		// 仅过滤或回填参数变化时才等待下一轮发现。独立的雷达修改不丢弃有效结果。
+		latest := r.cfg.Get()
+		if cfg.Market.Universe != latest.Market.Universe || cfg.FeedSettingsChanged(latest) {
 			return
 		}
-		symbols = symbolsOf(r.replacePool(metas, cfg))
+		symbols = symbolsOf(r.replacePool(metas, latest))
 		r.srv.SetKlinesFetcher(feed)
 		r.srv.SetWeightFuncs(feed.Weight().Used, feed.Weight().Limit)
 	})
@@ -202,9 +214,49 @@ func (r *feedRunner) serve(ctx context.Context, feed *market.BinanceFeed) {
 			r.clocks.resetQuotes(route)
 		}()
 	}
-	go feed.RunWS(ctx, stream.OnTick, stream.bookHandler(r.cfg.Get().Market.Universe == "options"),
-		func() []string { return symbolsOf(r.engine.Metas()) },
-		func(s string) { target.apply(func() { r.srv.SetFeed("binance", s) }) })
+	universe := r.cfg.Get().Market.Universe
+	options := universe == "options"
+	symbols := func() []string { return symbolsOf(r.engine.Metas()) }
+	if universe == "futures" {
+		if r.running != nil && r.clocks != nil {
+			trackedDone := make(chan struct{})
+			go func() {
+				defer close(trackedDone)
+				r.watchTrackedBooks(ctx, feed)
+			}()
+			defer func() { <-trackedDone }()
+		}
+		// HTTP snapshots are optional work. Neither the WS reader nor the
+		// strategy clock waits for them or treats them as a heartbeat.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.bookSampler.Run(ctx, feed, r.engine, target.apply)
+		}()
+		defer func() { <-done }()
+	}
+	if options {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			feed.RunOptionVolume(ctx, r.engine, symbols, stream.apply)
+		}()
+		defer func() { <-done }()
+	}
+	quotesDone := make(chan struct{})
+	go func() {
+		defer close(quotesDone)
+		if universe == "futures" {
+			// 价格分片各自记录有效推送，合并的 REST 补价只写行情引擎。
+			feed.RunFuturesWS(ctx, target.OnTick, target.bookHandler(false), symbols,
+				func(s string) { target.apply(func() { r.srv.SetFeed("binance", s) }) },
+				market.BookDemand{Changed: r.bookChanges, Ordinary: func(syms []string) map[string]bool { return r.selectBooks(syms, target) },
+					ExitOnly: func(sym string) bool { meta, _ := r.engine.Meta(sym); return meta.ExitOnly }})
+			return
+		}
+		feed.RunWS(ctx, stream.OnTick, stream.bookHandler(options), symbols,
+			func(s string) { target.apply(func() { r.srv.SetFeed("binance", s) }) })
+	}()
 
 	// Discovery and backfill may take longer than the disconnect deadline.
 	// Keep them serialized in a separate worker and join it on cancellation.
@@ -213,12 +265,21 @@ func (r *feedRunner) serve(ctx context.Context, feed *market.BinanceFeed) {
 		defer close(done)
 		r.refreshPool(ctx, feed, target)
 	}()
-	watchdog := time.NewTicker(5 * time.Second)
-	defer watchdog.Stop()
-	watchFeed(ctx, watchdog.C, stream.lastWS, func(ctx context.Context) {
-		feed.PollPricesOnce(ctx, nil, target.OnTick)
-	})
+	if universe == "futures" {
+		// 静默的价格连接独立轮换，保留健康的盘口和策略事件流。
+		<-quotesDone
+	} else {
+		watchdog := time.NewTicker(5 * time.Second)
+		defer watchdog.Stop()
+		watchFeed(ctx, watchdog.C, stream.lastWS, func(ctx context.Context) {
+			feed.PollPricesOnce(ctx, nil, target.OnTick)
+		})
+	}
 	cancel()
+	if options {
+		// 让旧分片在源身份失效之前撤回报价，再开始同市场的下一次发现。
+		<-quotesDone
+	}
 	<-done
 }
 
@@ -269,6 +330,13 @@ func (a activeFeed) bookHandler(options bool) func(string, float64, float64) {
 	last := map[string]time.Time{}
 	return func(sym string, bid, ask float64) {
 		a.apply(func() {
+			if bid == 0 && ask == 0 {
+				a.Engine.InvalidateBook(sym)
+				mu.Lock()
+				delete(last, sym)
+				mu.Unlock()
+				return
+			}
 			a.Engine.OnBook(sym, bid, ask)
 			if !options || bid <= 0 || ask < bid {
 				return
@@ -361,7 +429,10 @@ func (r *feedRunner) installPool(all []model.SymbolMeta, cfg config.Config, disc
 		if r.current != nil {
 			r.current.SetTrackedSymbols(eligible)
 		}
-		r.engine.SetMonitoredUniverse(eligible, cfg.Market.Universe, cfg.Scanner, r.recordRadar)
+		// 发现完成到持仓锁就绪之间可能已热改雷达。与独立更新按同一顺序读取、安装。
+		r.radarMu.Lock()
+		defer r.radarMu.Unlock()
+		r.engine.SetMonitoredUniverse(eligible, cfg.Market.Universe, r.cfg.Get().Scanner, r.recordRadar)
 	})
 	// 完整成员替换已生效，记录时不持有账本锁。归档落盘由独立线程处理。
 	if r.running != nil {

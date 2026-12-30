@@ -97,24 +97,46 @@ func (r *barRing) changePct(now time.Time, w time.Duration) (float64, bool) {
 	if old <= 0 || cur <= 0 {
 		return 0, false
 	}
-	return (cur - old) / old * 100, true
+	// 保留已有涨跌幅口径。基准分钟缺失或窗内没有新行情时，不参加界面排名。
+	available := i < len(r.candles) && r.candles[i-1].TS+60 >= target
+	return (cur - old) / old * 100, available
 }
 
+type volatilityCoverage uint8
+
+const (
+	volatilityIncomplete volatilityCoverage = iota
+	volatilityGapped
+	volatilityComplete
+)
+
 // volatility 长窗口波动率：窗口内 (最高−最低)/首桶收盘 ×100（与 tick 口径对应）。
-func (r *barRing) volatility(now time.Time, w time.Duration) (float64, bool) {
+// ok 指原指标可计算，coverage 另外检查用于展示的时间覆盖。
+func (r *barRing) volatility(now time.Time, w time.Duration) (pct float64, ok bool, coverage volatilityCoverage) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if len(r.candles) == 0 {
-		return 0, false
+		return 0, false, volatilityIncomplete
 	}
 	target := now.Add(-w).Unix()
 	start := sort.Search(len(r.candles), func(i int) bool { return r.candles[i].TS+60 > target })
 	if start >= len(r.candles) {
-		return 0, false
+		return 0, false, volatilityIncomplete
 	}
 	hi, lo := r.candles[start].High, r.candles[start].Low
 	first := r.candles[start].Close
+	next := r.candles[start].TS
+	coverage = volatilityComplete
+	if next > target {
+		coverage = volatilityIncomplete
+	}
 	for _, c := range r.candles[start:] {
+		if c.Low <= 0 || c.High < c.Low {
+			coverage = volatilityIncomplete
+		} else if c.TS != next && coverage == volatilityComplete {
+			coverage = volatilityGapped
+		}
+		next = c.TS + 60
 		if c.High > hi {
 			hi = c.High
 		}
@@ -123,9 +145,13 @@ func (r *barRing) volatility(now time.Time, w time.Duration) (float64, bool) {
 		}
 	}
 	if first <= 0 || hi <= 0 {
-		return 0, false
+		return 0, false, volatilityIncomplete
 	}
-	return (hi - lo) / first * 100, true
+	// 刚回填完的历史只含已收盘的分钟线，不要求当前分钟也已有实时采样。
+	if next < now.Truncate(time.Minute).Unix() {
+		coverage = volatilityIncomplete
+	}
+	return (hi - lo) / first * 100, true, coverage
 }
 
 func (r *barRing) snapshot(limit int) []model.Candle {

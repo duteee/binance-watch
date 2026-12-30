@@ -23,6 +23,37 @@ func executionDB(t *testing.T) (*store.Database, *store.SQLiteStore, *fakeMarket
 	return db, db.Account("legacy"), mkt
 }
 
+func TestPartialExitExcursionsSurviveRestart(t *testing.T) {
+	_, journal, mkt := executionDB(t)
+	c := config.Default()
+	c.Market.Universe, c.Execution.OrderType = "futures", "MARKET"
+	start := func() *Manager {
+		return NewManager(func() config.Config { return c }, mkt, &fakeBroker{mode: "paper"}, journal, nil, nil)
+	}
+	m := start()
+	s := model.Signal{Symbol: "BTCUSDT", Side: "SHORT", Price: 100, StrategyID: "probe"}
+	if _, err := m.OpenFromSignalWithSize(t.Context(), s, 100); err != nil {
+		t.Fatal(err)
+	}
+	mkt.prices[s.Symbol] = 90
+	if _, _, err := m.ClosePositionFraction(t.Context(), s.Symbol, "partial", .5); err != nil {
+		t.Fatal(err)
+	}
+	m = start()
+	if p := m.Positions()[0]; p.HighestPrice != 100 || p.LowestPrice != 100 || p.CurrentPrice != 100 {
+		t.Fatal("a review-only sample changed the risk marks", p)
+	}
+	mkt.prices[s.Symbol] = 110
+	if _, _, err := m.ClosePosition(t.Context(), s.Symbol, "final"); err != nil {
+		t.Fatal(err)
+	}
+	trades := journal.LoadRecentTrades(2)
+	if len(trades) != 2 || trades[1].ExcursionSource != "endpoints" || trades[1].MfePct != 10 || trades[1].MaePct != 0 ||
+		trades[0].ExcursionSource != "tracked" || trades[0].MfePct != 10 || trades[0].MaePct != -10 {
+		t.Fatal("partial or terminal fill lost", trades)
+	}
+}
+
 type fillNotifications int
 
 func (n *fillNotifications) SendAsync(title, text string) {

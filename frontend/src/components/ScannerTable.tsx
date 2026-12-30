@@ -1,349 +1,244 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowDownWideNarrow, ArrowUpNarrowWide, Crosshair, Pause, Play, Search } from "lucide-react";
-import { api } from "../lib/api";
-import { useTradePanel } from "../lib/trading";
-import { fmtPct, fmtPriceTick, fmtSymbol, fmtTaipeiTime, fmtVol } from "../lib/format";
-import type { Snapshot } from "../lib/types";
+import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, X } from "lucide-react";
+import { fmtPct, fmtPriceTick, fmtSymbol, fmtVol } from "../lib/format";
+import { formatSpread, formatVolumeRatio, spreadHint, volumeStatusHint } from "../lib/radar";
 import { useStore } from "../lib/store";
-import { useLayoutStore } from "../lib/layoutStore";
-import { Badge } from "./ui/badge";
-import { Button } from "./ui/button";
-import { Card, CardHeader, CardTitle } from "./ui/card";
-import { Input } from "./ui/input";
+import type { Snapshot } from "../lib/types";
 import { cn } from "../lib/utils";
-import ConfirmDialog from "./ConfirmDialog";
+import { readMetric, visibleMetrics, type Metric, type WatchKey, type WatchSort } from "../lib/watchlist";
+import { RadarLinks } from "./RadarLinks";
 import Sparkline from "./Sparkline";
-import { Tooltip } from "./ui/tooltip";
-import { useThemeStore } from "../lib/theme";
+import { Badge } from "./ui/badge";
 
-type SortKey = string; // 固定列键 或 `chg:<秒>`（可配置窗口列）
+function MetricValue({ s, metric, max }: { s: Snapshot; metric: Metric; max?: number }) {
+  const value = readMetric(s, metric.key);
+  if (metric.key === "spreadPct" && value === undefined)
+    return <span className="text-faint" title={spreadHint(s)}>{formatSpread(s)}</span>;
+  if (value === undefined) return <span className="text-faint" title={
+    metric.key === "volumeRatio" ? volumeStatusHint(s.optionVolumeStatus)
+      : metric.key === "volatilityPct" && s.volatilityIncomplete ? "波动窗口历史不足，暂不排名" : "暂无有效数据"
+  }>—</span>;
 
-const DEFAULT_WINDOWS = [60, 300, 900];
-
-/** 窗口秒 → 列标签短名：60→1m、3600→1h、其余 → Ns。 */
-function fmtWin(sec: number): string {
-  if (sec >= 3600 && sec % 3600 === 0) return `${sec / 3600}h`;
-  if (sec % 60 === 0) return `${sec / 60}m`;
-  return `${sec}s`;
-}
-
-/** 取某窗口涨跌幅：优先新口径 changes[]，缺失时回退旧固定字段（60/300/900）。 */
-function changeFor(s: Snapshot, sec: number): number {
-  const hit = s.changes?.find((c) => c.windowSec === sec);
-  if (hit) return hit.pct;
-  if (sec === 60) return s.change1mPct;
-  if (sec === 300) return s.change5mPct;
-  if (sec === 900) return s.change15mPct;
-  return 0;
-}
-
-function valFor(s: Snapshot, key: SortKey): number {
-  if (key.startsWith("chg:")) return changeFor(s, Number(key.slice(4)));
-  const v = (s as unknown as Record<string, unknown>)[key];
-  return typeof v === "number" ? v : 0;
-}
-
-function cooldownText(sec: number): string {
-  const s = Math.max(0, Math.ceil(sec));
-  return s < 60 ? `冷却 ${s}s` : `冷却 ${Math.ceil(s / 60)}m`;
-}
-
-function pctCell(v: number) {
-  if (v === 0) return <span className="text-faint">0.00%</span>;
-  return (
-    <span className={v > 0 ? "text-up font-medium" : "text-down font-medium"}>
-      {fmtPct(v)}
-    </span>
-  );
-}
-
-export default function ScannerTable({ embedded = false }: { embedded?: boolean } = {}) {
-  const symbols = useStore((s) => s.symbols);
-  const priceHistory = useStore((s) => s.priceHistory);
-  const selected = useStore((s) => s.selected);
-  const select = useStore((s) => s.select);
-  const [search, setSearch] = useState("");
-  const [sortKey, setSortKey] = useState<SortKey>("change1mPct");
-  const [sortDesc, setSortDesc] = useState(true);
-  const [errMsg, setErrMsg] = useState("");
-  const [frozen, setFrozen] = useState<Snapshot[] | null>(null);
-  const [frozenAt, setFrozenAt] = useState("");
-  const universe = useStore((s) => s.status?.universe);
-  const multi = useStore((s) => s.status?.multiMarket);
-  const [pending, setPending] = useState<Parameters<typeof api.manualOrder>[0] | null>(null);
-  useEffect(() => {
-    setFrozen(null);
-    setFrozenAt("");
-    setPending(null);
-  }, [universe]);
-  const searchRef = useRef<HTMLInputElement>(null);
-  const setWatchlistMode = useLayoutStore((s) => s.setWatchlistMode);
-
-  const cfgQ = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: 5000 });
-  const scheme = useThemeStore((s) => s.scheme);
-  const sparkUp = scheme === "red-up" ? "#f6465d" : "#0ecb81";
-  const sparkDown = scheme === "red-up" ? "#0ecb81" : "#f6465d";
-  const maxOrderUsdt = cfgQ.data?.risk.maxOrderUsdt ?? 0;
-  // 可配置扫描器窗口：以快照数据本身的 changes 为准（后端实际算出的窗口），
-  // 配置仅作数据未到时的回退——保证列与数据永远一致，不会「改了配置列不动」。
-  const snapWindows = (frozen ?? symbols).find((s) => s.changes?.length)?.changes?.map((c) => c.windowSec);
-  const windows = snapWindows?.length
-    ? snapWindows
-    : cfgQ.data?.scanner?.changeWindowsSec?.length
-      ? cfgQ.data.scanner.changeWindowsSec
-      : DEFAULT_WINDOWS;
-  const uniqueWindows = [...new Set(windows)];
-  const volWinSec =
-    (frozen ?? symbols).find((s) => s.volatilityWindowSec)?.volatilityWindowSec ??
-    cfgQ.data?.scanner?.volatilityWindowSec ??
-    900;
-  // 24h 列已并入窗口列表（86400 窗口由后端以交易所数据填充），不再单独开关。
-  const columns = useMemo(() => {
-    const cols: { key: SortKey | null; label: string; title: string }[] = [
-      { key: null, label: "币种", title: "" },
-      { key: null, label: "价格", title: "" },
-      { key: null, label: "走势", title: "最近约24秒价格轨迹（快照序列）" },
-      ...uniqueWindows.map((w) => ({
-        key: `chg:${w}` as SortKey,
-        label: `${fmtWin(w)}%`,
-        title: `近${fmtWin(w)}涨跌幅`,
-      })),
-      // 24h 不再单独成列：它只是窗口列表里 86400 的一项（数据由后端 changes 给出）。
-      {
-        key: "volatilityPct",
-        label: volWinSec === 900 ? "波动%" : `${fmtWin(volWinSec)}波动%`,
-        title: `近${fmtWin(volWinSec)}振幅`,
-      },
-      { key: "volumeRatio", label: "量比", title: "近1分钟量 / 过去窗口分钟均量" },
-      { key: null, label: "价差%", title: "买卖一价差率" },
-      { key: "quoteVolume24h", label: "24h额", title: "24小时成交额 USDT" },
-      { key: null, label: "操作", title: "" },
-    ];
-    return cols;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uniqueWindows.join(","), volWinSec]);
-
-  // 键盘快捷键：按 / 快速聚焦搜索（输入框内不拦截）。
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
-      if (e.key === "/" && !typing && !document.querySelector("dialog:modal")) {
-        e.preventDefault();
-        searchRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
-  const manualMut = useMutation({
-    mutationFn: api.manualOrder,
-    onError: (e) => setErrMsg(e instanceof Error ? e.message : String(e))
-  });
-
-  const rows = useMemo(() => {
-    let list = frozen ?? symbols;
-    const q = search.trim().toUpperCase();
-    if (q) list = list.filter((s) => s.symbol.includes(q));
-    const copy = [...list];
-    // 按所选列带符号数值严格排序（涨幅列：降序=涨幅最大在前，升序=跌幅最大在前）；
-    // 并列时以 1m 窗口绝对涨幅、再以币种名兜底，保证顺序稳定不跳动。
-    copy.sort((a, b) => {
-      const d = sortDesc ? valFor(b, sortKey) - valFor(a, sortKey) : valFor(a, sortKey) - valFor(b, sortKey);
-      if (d !== 0) return d;
-      const byAbs = Math.abs(changeFor(b, 60)) - Math.abs(changeFor(a, 60));
-      if (byAbs !== 0) return byAbs;
-      return a.symbol.localeCompare(b.symbol);
-    });
-    return copy;
-  }, [symbols, frozen, search, sortKey, sortDesc]);
-
-  const onSort = (key: SortKey | null) => {
-    if (!key) return;
-    if (sortKey === key) {
-      setSortDesc(!sortDesc);
-    } else {
-      setSortKey(key);
-      setSortDesc(true);
+  let label: string, title: string | undefined;
+  let color = "text-body";
+  switch (metric.key) {
+    case "volumeRatio": {
+      // 雷达和行情量比可能使用不同基准，只有相同数值才强调。
+      const hit = s.radar?.hits?.find(h => h.rule === "volume");
+      if (hit && hit.value.toFixed(2) !== value.toFixed(2)) title = `行情统计窗口的量比，雷达命中量比为 ${hit.value.toFixed(2)} 倍`;
+      else if (s.volumeAlert) color = "text-accent font-semibold";
+      label = formatVolumeRatio(s);
+      break;
     }
-  };
+    case "spreadPct":
+      color = s.radar?.tags.includes("价差异动") ? "text-danger font-semibold" : "text-muted";
+      label = formatSpread(s, true);
+      title = spreadHint(s);
+      break;
+    case "volatilityPct":
+      label = (s.volatilityGapped ? "≈" : "") + value.toFixed(2) + "%";
+      if (s.volatilityGapped) title = "期间有分钟线缺失，仅显示已观测振幅，排在完整数据之后";
+      color = s.volatilityGapped ? "text-muted" : "text-info-soft";
+      break;
+    case "quoteVolume24h": label = fmtVol(value); break;
+    default:
+      color = value > 0 ? "text-up" : value < 0 ? "text-down" : "text-faint";
+      label = fmtPct(value);
+  }
+  return <span title={title ?? label} className={cn("relative block truncate px-1.5 text-right leading-[18px]", color, max !== undefined && "font-semibold")}>
+    {max !== undefined && max > 0 && <span aria-hidden className="absolute inset-y-0 right-0 bg-current opacity-[.12]"
+      style={{ width: Math.abs(value) / max * 100 + "%" }} />}
+    <span className="relative">{label}</span>
+  </span>;
+}
 
-  return (
-    <Card className={embedded ? "flex flex-col min-h-0 flex-1 border-0 bg-transparent" : "flex flex-col min-h-0 flex-1"}>
-      <CardHeader className={embedded ? "flex-wrap gap-x-2 gap-y-1" : undefined}>
-        <div className="flex items-center gap-2">
-          {embedded ? null : (<><Crosshair className="w-4 h-4 text-accent" /><CardTitle>小盘异动雷达</CardTitle></>)}
-          <Badge tone="muted">{rows.length} 个币种</Badge>
-          {errMsg ? <span className="text-xs text-danger">{errMsg}</span> : null}
-          {frozen ? <Badge tone="warn">已冻结 {frozenAt}</Badge> : null}
-        </div>
-        <Tooltip placement="bottom" label={frozen ? "恢复实时刷新" : "冻结当前快照，便于在行情跳动时阅读/点选（按 / 搜索）"}>
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() => {
-              if (frozen) {
-                setFrozen(null);
-              } else {
-                setFrozenAt(fmtTaipeiTime(Date.now() / 1000));
-                setFrozen([...symbols]);
-              }
-            }}
-          >
-            {frozen ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
-            {frozen ? "恢复实时" : "冻结"}
-          </Button>
-        </Tooltip>
-        {embedded ? (
-          <Tooltip placement="bottom" label="切换为紧凑币种条（只显示币种 + 最新价 + 走势缩略图）">
-            <button
-              type="button"
-              onClick={() => setWatchlistMode("compact")}
-              className="shrink-0 border border-line2 px-1.5 h-6 text-[10px] font-semibold text-muted hover:bg-panel2 hover:text-body cursor-pointer"
-            >
-              紧凑
-            </button>
-          </Tooltip>
-        ) : null}
-        <div className="relative w-44 shrink-0">
-          <Search className="w-3.5 h-3.5 absolute left-2 top-[7px] text-faint" />
-          <Input
-            ref={searchRef}
-            className="pl-7 text-[11px]"
-            placeholder="搜索交易对，如 PEPE（/）"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-        </div>
-      </CardHeader>
-      <div className="overflow-auto flex-1 min-h-0">
-        <table className="w-full text-xs">
-          <thead className="sticky top-0 bg-panel z-10">
-            <tr className="border-b border-line text-faint text-[11px]">
-              {columns.map((c) => {
-                const labelSpan = (
-                  <span className="inline-flex items-center gap-1 justify-end">
-                    {c.key === sortKey ? (sortDesc ? <ArrowDownWideNarrow className="w-3 h-3" /> : <ArrowUpNarrowWide className="w-3 h-3" />) : null}
-                    {c.label}
-                  </span>
-                );
-                return (
-                  <th
-                    key={c.label}
-                    onClick={() => onSort(c.key)}
-                    className={cn(
-                      "px-2 py-1.5 text-right font-semibold uppercase tracking-wider whitespace-nowrap",
-                      c.key ? "cursor-pointer hover:text-body select-none" : "",
-                      (c.key === null && c.label === "币种") ? "text-left" : ""
-                    )}
-                  >
-                    {c.title ? (
-                      <Tooltip placement="bottom" label={c.title}>{labelSpan}</Tooltip>
-                    ) : (
-                      labelSpan
-                    )}
-                  </th>
-                );
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((s) => {
-              const triggered = !!s.radar?.tags.length;
-              return (
-                <tr
-                  key={s.symbol}
-                  onClick={() => select(s.symbol)}
-                  className={cn(
-                    "border-b border-line cursor-pointer hover:bg-panel2",
-                    s.symbol === selected ? "bg-panel2 border-l-2 border-l-accent" : "border-l-2 border-l-transparent",
-                    triggered && !s.hasPosition ? "bg-accent/5" : ""
-                  )}
-                >
-                  <td className="px-2 py-1 font-semibold whitespace-nowrap">
-                    {fmtSymbol(s.symbol)}
-                    {s.hasPosition ? <Badge tone="info" className="ml-2">持仓</Badge> : null}
-                    {s.inCooldown ? (
-                      <Badge tone="warn" className="ml-1.5">{cooldownText(s.cooldownRemainSec)}</Badge>
-                    ) : null}
-                    {triggered && s.signalType ? (
-                      <Badge tone={s.change1mPct >= 0 ? "up" : "down"} className="ml-1.5">{s.signalType}</Badge>
-                    ) : null}
-                  </td>
-                  <td className="px-2 py-1 text-right tabular-nums">{fmtPriceTick(s.price, s.tickSize)}</td>
-                  <td className="px-2 py-1 text-right">
-                    {(() => {
-                      const hist = frozen ? undefined : priceHistory[s.symbol];
-                      if (!hist || hist.length < 2) return <span className="text-faint">—</span>;
-                      const upTrend = hist[hist.length - 1] >= hist[0];
-                      return (
-                        <Tooltip placement="bottom" label={"最近 " + hist.length + " 格价格（约 " + Math.round(hist.length / 2) + " 秒）"}>
-                          <Sparkline data={hist} width={56} height={16} color={upTrend ? sparkUp : sparkDown} />
-                        </Tooltip>
-                      );
-                    })()}
-                  </td>
-                  {uniqueWindows.map((w) => (
-                    <td key={w} className="px-2 py-1 text-right tabular-nums">{pctCell(changeFor(s, w))}</td>
-                  ))}
-                  {/* 24h 已并入 changes 的 86400 窗口（见上方 uniqueWindows.map 单元格），此处不再单独成列。 */}
-                  <td className="px-2 py-1 text-right tabular-nums text-body">{s.volatilityPct.toFixed(2)}%</td>
-                  <td className={cn("px-2 py-1 text-right tabular-nums", s.volumeAlert ? "text-accent font-semibold" : "text-body")}>
-                    {s.volumeRatio.toFixed(2)}x
-                  </td>
-                  <td className={cn("px-2 py-1 text-right tabular-nums", s.radar?.tags.includes("价差异动") ? "text-danger font-semibold" : "text-muted")}>
-                    {s.spreadPct.toFixed(2)}%
-                  </td>
-                  <td className="px-2 py-1 text-right tabular-nums text-body">{fmtVol(s.quoteVolume24h)}</td>
-                  <td className="px-2 py-1 text-right whitespace-nowrap">
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      disabled={!universe || universe !== cfgQ.data?.market.universe || s.exitOnly || (!multi && s.hasPosition) || manualMut.isPending || !(maxOrderUsdt > 0)}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setErrMsg("");
-                        if (universe && multi) useTradePanel.getState().open(universe,s.symbol);
-                        else if (universe) setPending({ symbol: s.symbol, universe, side: "LONG", usdt: maxOrderUsdt });
-                      }}
-                    >
-                      {s.exitOnly ? "仅退出" : multi ? "交易" : "手动做多"}
-                    </Button>
-                  </td>
-                </tr>
-              );
-            })}
-            {rows.length === 0 ? (
-              <tr>
-                <td colSpan={columns.length} className="px-2 py-6 text-center text-faint">
-                  等待行情接入…（检查后端状态与 WS 连接）
+function Trend({ prices }: { prices?: number[] }) {
+  if (!prices || prices.length < 4) return <span className="text-faint" title="正在积累价格变化">—</span>;
+  const direction = prices[prices.length - 1] - prices[0];
+  return <span title={`最近 ${prices.length} 个价格采样点，连续同价合并`}
+    className={cn("inline-block align-middle", direction > 0 ? "text-up" : direction < 0 ? "text-down" : "text-muted")}>
+    <Sparkline data={prices} width={60} height={16} color="currentColor" />
+  </span>;
+}
+
+function hasStatus(s: Snapshot) {
+  return !!(s.hasPosition || s.inCooldown || s.signalType || s.radar?.tags.length || s.exitOnly);
+}
+
+function RowStatus({ s }: { s: Snapshot }) {
+  const sec = Math.ceil(s.cooldownRemainSec);
+  return <>
+    {s.hasPosition && <Badge tone="info">持仓</Badge>}
+    {s.exitOnly && <Badge tone="warn">仅退出</Badge>}
+    {s.inCooldown && <Badge tone="warn" className="normal-case">冷却 {sec < 60 ? sec + "s" : Math.ceil(sec / 60) + "m"}</Badge>}
+    {s.signalType && <Badge tone="info" className="normal-case" title="当前账户最近一次策略信号">上次信号 · {s.signalType}</Badge>}
+    {!!s.radar?.tags.length && <RadarLinks reading={s.radar} compact />}
+  </>;
+}
+
+interface ScannerProps {
+  rows: Snapshot[];
+  history: Record<string, number[]>;
+  metrics: Metric[];
+  compact: boolean;
+  search: string;
+  sort: WatchSort;
+  max: number;
+  onSort: (key: WatchKey) => void;
+  tradeButton: (s: Snapshot) => ReactNode;
+}
+
+export default function ScannerTable({ rows, history, metrics, compact, search, sort, max, onSort, tradeButton }: ScannerProps) {
+  const selected = useStore(s => s.selected);
+  const select = useStore(s => s.select);
+  const [detail, setDetail] = useState("");
+  const expanded = detail && rows.find(s => s.symbol === detail);
+  const viewport = useRef<HTMLDivElement>(null);
+  const [{ width, height }, resize] = useState({ width: 0, height: 0 });
+  const [top, setTop] = useState(0);
+  useLayoutEffect(() => {
+    const view = viewport.current!;
+    const observer = new ResizeObserver(() => resize({ width: view.clientWidth, height: view.clientHeight }));
+    observer.observe(view);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    viewport.current!.scrollTop = 0;
+    setTop(0);
+  }, [sort.active.key, sort.desc, search]);
+
+  const stacked = width < 355;
+  const sharedQuote = stacked && rows.length > 0 && rows.every(s => s.symbol.endsWith("USDT"));
+  const rank = width >= 390;
+  const trade = !compact && width >= 456;
+  const trend = width >= (compact ? 465 : 535);
+  const priceWidth = Math.max(96, width * 0.08);
+  const fixed = (rank ? 30 : 0) + (stacked ? 0 : priceWidth) + (trade ? 60 : 0) + (trend ? 72 : 0) + 22;
+  const symbolWidth = stacked ? 77 : 101;
+  const minCell = compact || stacked ? 65 : 69;
+  const available = width - fixed - symbolWidth;
+  const slots = Math.floor(available / minCell);
+  const columns = visibleMetrics(metrics, sort, slots);
+  const extra = Math.max(0, available - columns.length * minCell);
+  const cellWidth = minCell + (extra - Math.min(64, extra / 2)) / columns.length;
+  const count = columns.length + 2 + Number(rank) + Number(!stacked) + Number(trade) + Number(trend);
+  const Direction = sort.desc ? ArrowDown : ArrowUp;
+  const base = (compact ? 24 : 32) + (stacked ? 8 : 0);
+  // 全池每半秒刷新，只挂载可见行及上下缓冲。全表的持仓、信号、雷达占独立的一行。
+  let before = 0, after = 0, offset = 0;
+  const visible = [];
+  for (let i = 0; i < rows.length; i++) {
+    const s = rows[i];
+    const showStatus = !compact && !!(s.signalType || s.inCooldown || s.radar?.tags.length || s.exitOnly);
+    const size = base + (showStatus ? 26 : 0);
+    if (offset + size < top - 180) before += size;
+    else if (offset > top + height + 180) after += size;
+    else visible.push({ s, index: i, showStatus });
+    offset += size;
+  }
+  const selectRow = (symbol: string) => {
+    if (detail && detail !== symbol) setDetail("");
+    select(symbol);
+  };
+  return <>
+    <div ref={viewport} onScroll={e => setTop(e.currentTarget.scrollTop)}
+      className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]">
+      <table className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-right text-[11px]">
+        <colgroup>
+          {rank && <col style={{ width: 30 }} />}
+          <col />
+          {!stacked && <col style={{ width: priceWidth }} />}
+          {columns.map(m => <col key={m.key} style={{ width: cellWidth }} />)}
+          {trend && <col style={{ width: 72 }} />}
+          {trade && <col style={{ width: 60 }} />}
+          <col style={{ width: 22 }} />
+        </colgroup>
+        <thead className="sticky top-0 z-10 bg-input text-[10px] text-muted">
+          <tr className={cn("[&>th]:border-b [&>th]:border-line [&>th]:font-medium", compact ? "h-6" : "h-7")}>
+            {rank && <th className="text-center">#</th>}
+            <th className="truncate pl-1.5 text-left" title={rows.length + " 个币种"}>{sharedQuote ? "USDT" : "币种"} <span className="text-faint">{rows.length}</span></th>
+            {!stacked && <th className="pr-2">最新价</th>}
+            {columns.map(m => <th key={m.key} aria-sort={m === sort.active ? sort.desc ? "descending" : "ascending" : "none"}>
+              <button type="button" title={m.title} onClick={() => onSort(m.key)}
+                className={cn("flex h-full w-full cursor-pointer items-center justify-end gap-0.5 px-1.5 hover:text-primary",
+                  m === sort.active && "bg-accent/10 font-semibold text-accent")}>
+                {m === sort.active && <Direction size={11} />}{m.label}
+              </button>
+            </th>)}
+            {trend && <th className="text-center" title="最近的价格变化，非固定周期">近期走势</th>}
+            {trade && <th className="text-center">操作</th>}
+            <th aria-label="详情" />
+          </tr>
+        </thead>
+        <tbody>
+          {before > 0 && <tr aria-hidden><td colSpan={count} style={{ height: before }} /></tr>}
+          {visible.map(({ s, index, showStatus }) => {
+            const name = fmtSymbol(s.symbol);
+            const price = fmtPriceTick(s.price, s.tickSize);
+            const isSelected = s.symbol === selected;
+            const isOpen = expanded && expanded.symbol === s.symbol;
+            return <Fragment key={s.symbol}>
+              <tr data-symbol={s.symbol} style={{ height: base }} onClick={() => selectRow(s.symbol)}
+                className={cn("group cursor-pointer hover:bg-raised", isSelected && "bg-panel2",
+                  !showStatus && "[&>td]:shadow-[inset_0_-1px_var(--c-line)]")}>
+                {rank && <td className="text-center text-[10px] text-faint">{index + 1}</td>}
+                <td className="pl-1.5 text-left">
+                  <button type="button" title={name + " · " + price} className={cn("block w-full cursor-pointer text-left leading-[15px]",
+                    isSelected ? "text-accent" : "text-primary")}>
+                    <span className="flex items-center gap-1">
+                      <span className="truncate font-semibold">{name.endsWith("/USDT")
+                        ? <>{name.slice(0, -5)}<span className={cn("text-[10px] font-normal text-muted", sharedQuote && "sr-only")}>/USDT</span></> : name}</span>
+                      {!showStatus && s.hasPosition && <span className="shrink-0 bg-info/15 px-0.5 text-[10px] text-info-soft" title="持仓中">仓</span>}
+                      {compact && !s.hasPosition && hasStatus(s) && <span className="size-1 shrink-0 bg-warn" title="展开查看状态" />}
+                    </span>
+                    {stacked && <span className="block truncate text-[10px] text-muted">{price}</span>}
+                  </button>
+                </td>
+                {!stacked && <td className="truncate pr-2 text-body" title={price}>{price}</td>}
+                {columns.map(m => <td key={m.key} data-column={m.key} className={m === sort.active ? "bg-raised/35" : ""}>
+                  <MetricValue s={s} metric={m} max={m === sort.active ? max : undefined} />
+                </td>)}
+                {trend && <td className="text-center"><Trend prices={history[s.symbol]} /></td>}
+                {trade && <td className="text-center">{tradeButton(s)}</td>}
+                <td>
+                  <button type="button" className={cn("flex h-5 w-full cursor-pointer items-center justify-center text-faint hover:text-primary",
+                    isOpen && "text-accent")} aria-expanded={!!isOpen} aria-label={name + " 行情详情"}
+                    title="查看全部周期、量比、价差和成交额"
+                    onClick={e => { e.stopPropagation(); setDetail(isOpen ? "" : s.symbol); }}>
+                    {isOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </button>
                 </td>
               </tr>
-            ) : null}
-          </tbody>
-        </table>
+              {showStatus && <tr className={cn("cursor-pointer", isSelected && "bg-panel2")} onClick={() => selectRow(s.symbol)}>
+                <td colSpan={count} className="shadow-[inset_0_-1px_var(--c-line)]">
+                  <div className={cn("flex h-[26px] items-start gap-1 overflow-x-auto px-1.5 [&>div]:mt-0 [&>div]:max-w-none [&>div]:flex-nowrap",
+                    rank && "pl-9")}><RowStatus s={s} /></div>
+                </td>
+              </tr>}
+            </Fragment>;
+          })}
+          {after > 0 && <tr aria-hidden><td colSpan={count} style={{ height: after }} /></tr>}
+        </tbody>
+      </table>
+      {!rows.length && <div className="px-2 py-5 text-center text-muted">{search ? "没有匹配的交易对" : "等待行情接入…"}</div>}
+    </div>
+    {expanded && <div className="max-h-[48%] shrink-0 overflow-y-auto border-t border-line2 bg-input p-2">
+      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+        <span className="break-all font-semibold">{fmtSymbol(expanded.symbol)}</span>
+        <span className="text-body">{fmtPriceTick(expanded.price, expanded.tickSize)}</span>
+        <Trend prices={history[expanded.symbol]} />
+        {!compact && !trade && tradeButton(expanded)}
+        <button type="button" className="ml-auto cursor-pointer p-1 text-muted hover:text-primary" aria-label="关闭行情详情"
+          onClick={() => setDetail("")}><X size={13} /></button>
       </div>
-      <ConfirmDialog
-        open={pending !== null && pending.universe === universe}
-        title="手动做多确认"
-        description={
-          <>
-            将对 <b className="text-primary">{pending ? pending.universe + " · " + fmtSymbol(pending.symbol) : ""}</b> 以单笔金额{" "}
-            <b className="text-primary">{pending?.usdt.toLocaleString("en-US")} USDT</b>{" "}
-            手动做多。若实盘通道已启用，这会真实下单。确认执行？
-          </>
-        }
-        confirmText="确认做多"
-        danger
-        loading={manualMut.isPending}
-        onClose={() => setPending(null)}
-        onConfirm={() => {
-          if (pending && pending.universe === universe) manualMut.mutate(pending);
-          setPending(null);
-        }}
-      />
-    </Card>
-  );
+      {hasStatus(expanded) && <div className="mb-1 flex flex-wrap items-center gap-1 [&>div]:mt-0"><RowStatus s={expanded} /></div>}
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(118px,1fr))] gap-px bg-line">
+        {metrics.map(m => <button key={m.key} type="button" title={m.title + "，点击排序"} onClick={() => onSort(m.key)}
+          className="flex cursor-pointer items-center justify-between gap-1 bg-panel py-1 pl-1.5 hover:bg-raised">
+          <span className={cn("text-[10px] text-muted", m === sort.active && "text-accent")}>{m.label}</span>
+          <MetricValue s={expanded} metric={m} />
+        </button>)}
+      </div>
+    </div>}
+  </>;
 }

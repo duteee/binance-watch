@@ -1,6 +1,6 @@
 import type {
   ActiveTarget, AppConfig, AuditEvent, BacktestResult, Candle, EventReplay, IndicatorMeta, MembershipCoverage, PortfolioRequest, PortfolioResult,
-  LogEntry, ModelGrant, ModelScope, Order, Position, RadarHistory, Signal, Snapshot, Status, StrategyDef, TerminalFrame, TradeRecord,
+  LogEntry, MarketSubscriptions, ModelGrant, ModelScope, Order, Position, RadarHistory, Signal, Snapshot, Status, StrategyDef, TerminalFrame, TradeRecord,
 } from "./types";
 import { clientLog } from "./logger.ts";
 import { useStore } from "./store.ts";
@@ -137,6 +137,7 @@ export const api = {
   status: () => req<Status>("/api/status"),
   snapshot: (signal?: AbortSignal) => req<TerminalFrame>("/api/snapshot", { signal }),
   symbols: () => req<Snapshot[]>("/api/symbols"),
+  subscriptions: (signal?: AbortSignal) => req<MarketSubscriptions>("/api/market/subscriptions", { signal }),
   radar: (universe: string, signal?: AbortSignal) =>
     req<RadarHistory>("/api/radar?universe=" + encodeURIComponent(universe) + "&limit=200", { signal }),
   candles: (symbol: string, limit = 90) =>

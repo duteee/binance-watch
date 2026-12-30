@@ -220,7 +220,7 @@ func (r *liveRunner) reload() {
 		}
 	}
 	reloadKey := strings.Join(order, ",") + "|sessions=" + fmt.Sprint(len(r.sessions))
-	r.installClocks(route)
+	r.installClocks(route, desired, compiled)
 	if reloadKey != r.reloadLogKey {
 		r.reloadLogKey = reloadKey
 		slog.Info("live runner sessions reconciled", "account", r.accountID, "sessions", len(r.sessions), "strategies", len(order))

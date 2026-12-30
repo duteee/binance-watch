@@ -77,7 +77,7 @@ func TestPairHistoryUsesServerRoutesWithFixedOrigins(t *testing.T) {
 	cfg.Market.ProxyURL = "socks5h://127.0.0.1:1080"
 	cfg.Market.NoProxy = []string{"data-api.binance.vision"}
 	cfg.Binance.APIBase = "https://other.invalid"
-	h := NewPairHistory(cfg.Network())
+	h := NewPairHistory(cfg.Network(), NewTrafficMeter())
 	for f, host := range map[*BinanceFeed]string{h.spot: "data-api.binance.vision", h.futures: "fapi.binance.com"} {
 		req, _ := http.NewRequest("GET", f.restPath("/test"), nil)
 		u, err := f.http.Transport.(*http.Transport).Proxy(req)

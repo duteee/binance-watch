@@ -179,7 +179,10 @@ func TestHeadlessStrategyStopWithExitOnlyFeed(t *testing.T) {
 			var events []model.RadarEvent
 			if radar {
 				cfg.Scanner.AlertDrop5mPct = 4
-				feeds.recordRadar = func(e model.RadarEvent) { events = append(events, e) }
+			}
+			feeds.recordRadar = func(e model.RadarEvent) { events = append(events, e) }
+			if _, err := r.cfgMgr.Update(cfg); err != nil {
+				t.Fatal(err)
 			}
 			if pool := feeds.installPool(nil, cfg, false); len(pool) != 1 || !pool[0].ExitOnly {
 				t.Fatal(pool)
@@ -194,7 +197,7 @@ func TestHeadlessStrategyStopWithExitOnlyFeed(t *testing.T) {
 			source := feeds.target(nil)
 			source.OnTick(model.Tick{Symbol: sym, Price: 95, TS: now.Add(-time.Second)})
 			source.OnTick(model.Tick{Symbol: sym, Price: 94, TS: now})
-			if len(br.getOrders()) != 1 || radar && (len(events) != 1 || !slices.Equal(events[0].Tags, []string{"5m急跌"})) {
+			if len(br.getOrders()) != 1 || !radar && len(events) != 0 || radar && (len(events) != 1 || !slices.Equal(events[0].Tags, []string{"5m急跌"})) {
 				t.Fatalf("an alert must not dispatch orders: %+v, events=%+v", br.getOrders(), events)
 			}
 			r.tickAll(ctx)

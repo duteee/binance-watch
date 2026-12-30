@@ -5,7 +5,7 @@ import { Button } from "./ui/button";
 
 type Props = {
   d: Portfolio;
-  confirm: (args: { text: string; run: () => Promise<string> }) => void;
+  requestConfirm: (args: { text: string; run: () => Promise<string> }) => void;
 };
 const format = (n: number) => n.toLocaleString("zh-CN", { maximumFractionDigits: 10 });
 const id = () =>
@@ -37,7 +37,7 @@ function Num({ name, value, set }: { name: string; value: string; set: (s: strin
   );
 }
 
-export default function P2PPanel({ d, confirm }: Props) {
+export default function P2PPanel({ d, requestConfirm }: Props) {
   const paper = d.mode === "paper";
   const qc = useQueryClient();
   const [query, setQuery] = useState<P2PRequest>({ action: "HISTORY", page: 1 });
@@ -86,7 +86,7 @@ export default function P2PPanel({ d, confirm }: Props) {
   };
   const command = (q: P2PRequest, text: string) => {
     const request = { ...q, requestId: id(), ...(!paper ? { confirm: "live-" + q.action } : {}) };
-    confirm({
+    requestConfirm({
       text,
       run: async () => {
         const response = await trading.p2p(d.mode, request);

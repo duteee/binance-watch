@@ -15,6 +15,20 @@ export function connectTerminal() {
   let generation = 0;
   const store = useStore.getState();
 
+  // 只报告额外的浏览需求，订阅范围由服务端决定。重连后要为新连接重新声明。
+  let reportedView = "";
+  function sendView() {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    const { status, selected } = useStore.getState();
+    const symbol = status?.universe === "futures" ? selected : "";
+    if (symbol === reportedView) return;
+    socket.send(JSON.stringify({ type: "view", symbol }));
+    reportedView = symbol;
+  }
+  const unsubscribe = useStore.subscribe((state, prev) => {
+    if (state.selected !== prev.selected || state.status?.universe !== prev.status?.universe) sendView();
+  });
+
   function backfill() {
     if (stopped) return;
     const signal = AbortSignal.timeout(9000);
@@ -72,6 +86,8 @@ export function connectTerminal() {
       generation++;
       attempts = 0;
       store.setWs(true);
+      reportedView = "";
+      sendView();
       backfill();
       clientLog("INFO", "ws", "WebSocket 已连接");
     };
@@ -114,6 +130,7 @@ export function connectTerminal() {
   }, 500);
   return () => {
     stopped = true;
+    unsubscribe();
     window.clearInterval(timer);
     window.clearInterval(historyTimer);
     window.clearTimeout(fallback);

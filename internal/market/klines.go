@@ -14,6 +14,10 @@ import (
 // endTimeMs>0 时透传币安 endTime（毫秒）：只返回开盘时间 <= endTime 的 K 线，
 // 前端以「最早一根时间-1ms」请求即可向历史翻页。
 func (f *BinanceFeed) Klines(ctx context.Context, symbol, interval string, limit int, endTimeMs int64) ([]model.Candle, error) {
+	return f.klines(ctx, symbol, interval, limit, endTimeMs, true)
+}
+
+func (f *BinanceFeed) klines(ctx context.Context, symbol, interval string, limit int, endTimeMs int64, core bool) ([]model.Candle, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 96
 	}
@@ -26,8 +30,21 @@ func (f *BinanceFeed) Klines(ctx context.Context, symbol, interval string, limit
 	if endTimeMs > 0 {
 		path += fmt.Sprintf("&endTime=%d", endTimeMs)
 	}
-	if err := f.getJSON(ctx, path, 2, true, &rows); err != nil {
+	if err := f.getJSON(ctx, path, 2, core, &rows); err != nil {
 		return nil, err
+	}
+	if universe == "options" {
+		// 期权按第 6 列的成交数量与实时逐笔量衔接。坏量不能当零量或
+		// 丢掉一根继续计算，否则会压低量比基准，导致虚假的放量提示。
+		for i, row := range rows {
+			if len(row) < 6 {
+				return nil, fmt.Errorf("期权 K 线第 %d 行缺少成交量", i+1)
+			}
+			raw, _ := row[5].(string)
+			if qty, ok := tickerNumber(raw); !ok || qty < 0 {
+				return nil, fmt.Errorf("期权 K 线第 %d 行成交量无效", i+1)
+			}
+		}
 	}
 	return parseKlineRows(rows, universe == "coinm", size), nil
 }

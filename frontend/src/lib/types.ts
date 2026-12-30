@@ -1,5 +1,19 @@
+export interface RadarHit {
+  rule: "rise" | "drop" | "volume" | "spread";
+  value: number;
+  threshold: number;
+  windowSec?: number;
+  baselineMin?: number;
+  risePct?: number;
+  minRisePct?: number;
+  cooldownSec: number;
+}
+
 export interface RadarReading {
+  bookSource?: "snapshot";
+  referencePrice?: number;
   tags: string[];
+  hits?: RadarHit[];
   ts: string;
   change1mPct: number;
   change5mPct: number;
@@ -20,13 +34,24 @@ export interface RadarHistory {
   storageError: boolean;
 }
 
+type OptionVolumeStatus = "syncing" | "incomplete" | "partial";
+
 export interface Snapshot {
   radar?: RadarReading;
   volumeAlert?: boolean;
+  optionVolumeStatus?: OptionVolumeStatus;
+  optionRadarVolumeStatus?: OptionVolumeStatus;
+  hasSpread?: boolean;
+  bookSource?: "realtime" | "snapshot" | "paused";
+  bookAt?: number;
   exitOnly?: boolean;
   symbol: string;
   price: number;
-  changes?: { windowSec: number; pct: number }[];
+  changes?: { windowSec: number; pct: number; unavailable?: boolean }[];
+  hasChange24h?: boolean;
+  hasQuoteVolume24h?: boolean;
+  volatilityIncomplete?: boolean;
+  volatilityGapped?: boolean;
   change1mPct: number;
   change5mPct: number;
   change15mPct: number;
@@ -186,6 +211,23 @@ export interface RiskConfig {
   trailingStopPct: number;
 }
 
+export interface RadarConfig {
+  enabled: boolean;
+  riseEnabled: boolean;
+  dropEnabled: boolean;
+  volumeEnabled: boolean;
+  spreadEnabled: boolean;
+  riseWindowSec: number;
+  dropWindowSec: number;
+  volumeWindowSec: number;
+  volumeBaselineMin: number;
+  volumeMinRisePct: number;
+  riseCooldownSec: number;
+  dropCooldownSec: number;
+  volumeCooldownSec: number;
+  spreadCooldownSec: number;
+}
+
 export interface ScannerConfig {
   changeWindowsSec: number[];
   volatilityWindowSec: number;
@@ -194,7 +236,46 @@ export interface ScannerConfig {
   alertDrop5mPct: number;
   alertVolumeRatio: number;
   alertSpreadPct: number;
+  radar?: RadarConfig;
+  subscriptions?: SubscriptionConfig;
   showChange24h: boolean;
+}
+
+export interface SubscriptionConfig {
+  mode: "realtime" | "balanced" | "economy";
+  intervalSec: 5 | 10 | 30;
+  followSelection: boolean;
+}
+
+export interface TrafficStats {
+  rxBps: number;
+  txBps: number;
+  rxMinute: number;
+  txMinute: number;
+  rxHour: number;
+  txHour: number;
+  rxToday: number;
+  txToday: number;
+  connections: number;
+}
+
+export interface MarketSubscriptions extends SubscriptionConfig {
+  universe: string;
+  total: number;
+  realtime: number;
+  protected: number;
+  items: {
+    symbol: string;
+    book: NonNullable<Snapshot["bookSource"]>;
+    reasons: string[];
+    trade: boolean;
+    mark: boolean;
+  }[];
+  traffic: TrafficStats & {
+    since: number;
+    sources: (TrafficStats & { source: string })[];
+    restRequests?: { book: number; history: number; other: number };
+  };
 }
 
 export interface AppConfig {
@@ -735,6 +816,7 @@ export interface TradeRecord {
   pnlPct: number;
   mfePct: number;
   maePct: number;
+  excursionSource?: "tracked" | "klines" | "endpoints";
   entryReason?: string;
   exitReason?: string;
   mode: string;

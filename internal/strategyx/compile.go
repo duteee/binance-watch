@@ -15,6 +15,7 @@ import (
 // 回测与实盘共用；并发评估表达式时按表达式加锁（函数闭包绑定运行时持有器）。
 type CompiledStrategy struct {
 	primaryBars         int
+	needsBook           bool
 	exitWindow          windowPlan
 	eventWindows        map[eventKey]windowPlan
 	inputs              marketInputs
@@ -33,6 +34,12 @@ type CompiledStrategy struct {
 	ExitCond            *CompiledCondition
 	ExitExpr            *compiledExpr // onSignalExpr（与 ExitCond 二选一）
 	EntryByIdx          map[string]int
+}
+
+// NeedsRealtimeBook 只由实际编译到条件中的盘口依赖决定。未引用的草稿公式、
+// 最新成交触发器和外部模型同名特征都不需要订阅全市场盘口。
+func (e *Engine) NeedsRealtimeBook() bool {
+	return e == nil || e.cs == nil || e.cs.needsBook
 }
 
 type CompiledRule struct {
@@ -289,6 +296,7 @@ func compileStrategy(def *Strategy, exitsOnly bool) (*CompiledStrategy, error) {
 	}
 	cs.exitWindow = conditions.window
 	cs.primaryBars = conditions.primaryBars
+	cs.needsBook = conditions.needsBook
 	cs.noteEventWindow(def.Exits.Trigger, cs.exitWindow)
 	if def.Exits.Intrabar {
 		cs.noteEventWindow(&Trigger{Type: TriggerTrade}, windowPlan{})
@@ -354,6 +362,7 @@ const (
 // 所有条件共用同一份叶节点预算。整段表达式与树中的表达式叶节点走同一编译入口。
 type conditionCompiler struct {
 	primaryBars int
+	needsBook   bool
 	observers   []*compiledExpr
 	trigger     *Trigger
 	window      windowPlan
@@ -425,6 +434,7 @@ func (cc *conditionCompiler) tree(c *Condition, depth int) (*CompiledCondition, 
 			return nil, err
 		}
 		out.Kind, out.Expr = "expr", ce
+		cc.needsBook = cc.needsBook || ce.holder.needsBook
 		if len(ce.holder.observations) != 0 || len(ce.holder.observeVars) != 0 {
 			cc.observers = append(cc.observers, ce)
 		}
@@ -460,6 +470,7 @@ func (cc *conditionCompiler) tree(c *Condition, depth int) (*CompiledCondition, 
 			return nil, err
 		}
 		out.Kind, out.Atom = "atom", a
+		cc.needsBook = cc.needsBook || a.Indicator == "spreadPct" || a.RightInd == "spreadPct"
 		h := historyPlan{history: a.window()}
 		h.noteIndicator(a.Indicator, a.Params, a.OutputIdx)
 		h.noteIndicator(a.RightInd, a.RightParams, a.RightOutputIdx)

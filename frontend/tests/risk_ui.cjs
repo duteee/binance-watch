@@ -1,5 +1,6 @@
 // Build frontend first and expose Playwright to Node. No request leaves this fixture.
 const { chromium } = require("playwright");
+const subscriptions = require("./subscriptions_ui.cjs");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const root = path.resolve(__dirname, "../dist");
@@ -13,7 +14,10 @@ const initial = {
   market: { universe: "spot", minQuoteVolume24h: 0, maxQuoteVolume24h: 0, maxSymbols: 0,
     includeSymbols: ["BTCUSDT", "ETHUSDT"], excludeSymbols: [], excludeStable: true },
   scanner: { changeWindowsSec: [60, 300, 900, 86400], showChange24h: false, volatilityWindowSec: 900,
-    volumeSurgeWindowMin: 60, alertChange1mPct: 3, alertDrop5mPct: 4, alertVolumeRatio: 5, alertSpreadPct: 1.5 },
+    volumeSurgeWindowMin: 60, alertChange1mPct: 3, alertDrop5mPct: 4, alertVolumeRatio: 5, alertSpreadPct: 1.5,
+    radar: { enabled: true, riseEnabled: true, dropEnabled: true, volumeEnabled: true, spreadEnabled: true,
+      riseWindowSec: 60, dropWindowSec: 300, volumeWindowSec: 60, volumeBaselineMin: 60, volumeMinRisePct: 0,
+      riseCooldownSec: 0, dropCooldownSec: 0, volumeCooldownSec: 0, spreadCooldownSec: 0 } },
 };
 
 function candles() {
@@ -45,12 +49,19 @@ async function main() {
     volumeRatio: .85 + i * .31, spreadPct: .01 + .012 * i, quoteVolume24h: 16420000 / (1 + i),
     volatilityPct: 2.57, hasPosition: !i, ts: now(), inCooldown: false, cooldownRemainSec: 0,
   }));
+  const reading = { tags: ["1m急涨", "量价齐升"], change1mPct: 3.8, change5mPct: 4, volumeRatio: 6.2, spreadPct: 0.03, ts: now(),
+    hits: [{ rule: "rise", windowSec: 60, threshold: 3, value: 3.8, cooldownSec: 0 },
+      { rule: "volume", windowSec: 60, baselineMin: 60, risePct: 3.8, threshold: 5, value: 6.2, cooldownSec: 0 }] };
+  Object.assign(symbols[1], { radar: reading, volumeRatio: 6.2, change1mPct: 3.8, volumeAlert: true });
+  symbols[0].signalType = "测试策略";
+  const active = [{ strategyId: "demo", strategyName: "等待均线确认", symbol: "ETHUSDT", timeframe: "5m",
+    phase: "ARMED", currentPrice: 3080, triggerPrice: 3075, changeFromActPct: 0.16, reason: "等待收盘确认" }];
   function status() {
     return { accountId: "paper", accountName: name, accountRevision: revision, execMode: "paper", multiMarket: true,
       running: true, feedMode: "fixture", feedStatus: "connected", weightLimitPerMin: 1200, weightPerMin: 0,
       balanceUsdt: 80.26, equityUsdt: 99.69, dailyPnlUsdt: -.31, dailyLossLimitUsdt: cfg.risk.dailyLossLimitUsdt,
       openPositions: remaining, activeStrategies: 2, monitoredSymbols: symbols.length, lastTickAgeMs: 40,
-      configVersion: version, universe: "spot", ts: now(), halted: manual || emergency, manuallyPaused: manual, emergencyHalted: emergency, pairMode };
+      configVersion: version, universe: cfg.market.universe, ts: now(), halted: manual || emergency, manuallyPaused: manual, emergencyHalted: emergency, pairMode };
   }
   function risk() {
     return { asOf: delayed ? new Date(Date.now() - 60000).toISOString() : now(), lastReconcile: now(),
@@ -65,6 +76,7 @@ async function main() {
   await page.routeWebSocket("**/*", ws => {
     connection = ws;
     ws.send(JSON.stringify({ type: "snapshot", data: frame() }));
+    ws.send(JSON.stringify({ type: "activeTargets", accountRevision: revision, data: active }));
   });
   await page.route("**/*", route => {
     const req = route.request(), p = new URL(req.url()).pathname;
@@ -102,6 +114,14 @@ async function main() {
     if (p === "/api/snapshot") return send(frame());
     if (p === "/api/status") return send(status());
     if (p === "/api/config") return send(cfg);
+    if (p === "/api/market/subscriptions") return send(subscriptions.fixture(cfg, symbols));
+    if (p === "/api/strategies/active") return send(active);
+    if (p === "/api/radar") return send({ universe: "spot", storageError: false, events: [
+      { ...reading, symbol: "ETHUSDT", price: 3090, tags: ["量价齐升"], hits: [{ ...reading.hits[1], threshold: 4 }] },
+      { ...reading, symbol: "OLDUSDT", price: 2, tags: ["1m急涨"], hits: undefined },
+      { ...reading, symbol: "SAMPLEUSDT", price: 2, tags: ["价差异动"], bookSource: "snapshot",
+        hits: [{ rule: "spread", value: 1.7, threshold: 1.5, cooldownSec: 0 }] },
+    ] });
     if (p === "/api/risk") return offline ? send({ error: "读取失败" }, 503) : send(risk());
     if (p === "/api/trading") return send({ mode: "paper", markets: ["spot", "futures"], risk: risk(),
       pending: [], recent: [], settlements: [], quotes: [], exposure: {}, expiries: {} });
@@ -246,6 +266,34 @@ async function main() {
     await page.waitForFunction(() => document.querySelectorAll("main canvas").length > 3);
     await checkSquareCorners();
     await capture("home-real");
+    await wait("等待均线确认");
+    await wait("量比 6.2 ≥ 5 倍");
+    await click("实时异动 (1)");
+    await capture("radar-active", "[data-radar-panel]");
+    await click("调整量价齐升");
+    const radarRatio = page.locator("#setting-alertVolumeRatio");
+    await radarRatio.waitFor();
+    assert.equal(await radarRatio.inputValue(), "5");
+    await capture("radar-settings", ".cc-layout");
+    await dimensions(320);
+    await capture("radar-narrow");
+    await dimensions(1440);
+    await click("关闭设置");
+    await click("历史");
+    await wait("量比 6.2 ≥ 4 倍");
+    await wait("旧记录未保存触发阈值");
+    await wait("价差异动 · 快照");
+    await click("调整1 分钟急涨");
+    assert.equal(await page.locator("#setting-riseWindowSec").inputValue(), "60");
+    await click("关闭设置");
+    await click("实时异动 (1)");
+    await click("全表");
+    await wait("上次信号 · 测试策略");
+    await page.locator("table").getByRole("button", { name: "调整1 分钟急涨" }).click();
+    await page.locator("#setting-riseWindowSec").waitFor();
+    await click("关闭设置");
+    await click("紧凑");
+    assert.equal(writes.length, 0);
     await click("U本位");
     await wait("所有运行账户的策略扫描");
     await click("取消");
@@ -324,9 +372,19 @@ async function main() {
     needsToken = true;
     await click("关闭风控中心");
     await click("设置");
-    await click("扫描与提醒");
+    await click("异动雷达");
+    await click("量价齐升");
     const spike = page.locator("#setting-alertVolumeRatio");
+    await spike.fill("61");
+    await wait("量比最高为 60 倍");
     await spike.fill("7");
+    await page.locator("#setting-volumeMinRisePct").fill("1.2");
+    await page.locator("#setting-volumeCooldownSec").fill("300");
+    await page.getByRole("switch", {name:"价格急涨", exact:true}).click();
+    const master = page.getByRole("switch", { name: "异动雷达总开关" });
+    await master.click();
+    await master.click();
+    assert.equal(await page.getByRole("switch", {name:"价格急涨", exact:true}).getAttribute("aria-checked"), "false");
     await review();
     await click("保存并热更新");
     await click("前往操作授权");
@@ -340,6 +398,8 @@ async function main() {
     await click("保存并热更新");
     await wait("共享行情设置已保存");
     assert.equal(cfg.scanner.alertVolumeRatio, 7);
+    assert.equal(cfg.scanner.alertChange1mPct, 3);
+    assert.deepEqual(cfg.scanner.radar, { ...initial.scanner.radar, riseEnabled: false, volumeMinRisePct: 1.2, volumeCooldownSec: 300 });
     assert.equal(cfg.risk.dailyLossLimitUsdt, 9);
     assert.equal(writes.length, 5);
     await click("关闭设置");
@@ -381,6 +441,8 @@ async function main() {
     }
     for (const w of writes) assert.equal(w.headers["x-account-revision"], revision);
     await click("关闭风控中心");
+    needsToken = false;
+    await subscriptions.check({ page, click, wait, capture, checkSquareCorners, dimensions, review, getConfig: () => cfg, writes });
     await click("设置");
     await click("界面外观");
     for (const [theme, background] of [["Midnight 蓝灰", "rgb(16, 22, 38)"], ["Graphite 暖灰", "rgb(23, 20, 18)"]]) {

@@ -1,0 +1,51 @@
+.radar-settings .cc-box-title { background: var(--c-panel2); gap: 8px; }
+.radar-rule { border-bottom: 1px solid var(--c-line); }
+.radar-rule[data-open=true] {
+  background: color-mix(in srgb, var(--c-accent) 3%, var(--c-panel));
+  box-shadow: inset 2px 0 var(--c-accent);
+}
+.radar-heading {
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  gap: 14px;
+}
+.radar-heading button[aria-expanded] {
+  flex: 1;
+  display: grid;
+  align-items: center;
+  grid-template-columns: 110px minmax(0, 1fr) auto 14px;
+  gap: 8px 14px;
+  padding: 17px 0;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+.radar-name { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+.radar-name svg, .radar-caret, .radar-cooldown { color: var(--c-muted); }
+.radar-heading button[aria-expanded=true] :is(.radar-name svg, .radar-caret),
+.radar-heading button:hover :is(.radar-name, .radar-caret) { color: var(--c-accent); }
+.radar-heading button[aria-expanded=true] .radar-caret { transform: rotate(180deg); }
+.radar-cooldown { font-size: 11px; }
+.radar-params { padding: 0 14px 14px 37px; }
+.radar-fields { display: flex; flex-wrap: wrap; gap: 10px 14px; }
+.radar-fields > div { width: 132px; max-width: 100%; }
+.radar-fields .cc-field { width: 100%; }
+.radar-params > p, .radar-note { font-size: 11px; color: var(--c-muted); line-height: 1.6; }
+.radar-params > p { margin-top: 8px; }
+.radar-note { padding: 10px 14px; }
+
+@container controls (max-width: 760px) {
+  .radar-heading { align-items: flex-start; gap: 10px; padding: 0 12px; }
+  .radar-heading button[role=switch] { margin-top: 13px; }
+  .radar-heading button[aria-expanded] {
+    grid-template-columns: 1fr auto 14px;
+    gap: 5px 8px;
+    padding: 12px 0;
+  }
+  .radar-heading button[aria-expanded] span:nth-child(2) { grid-column: 1 / -1; grid-row: 2; font-size: 11px; }
+  .radar-params { padding: 0 12px 12px; }
+  .radar-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(118px, 100%), 1fr)); gap: 8px; }
+  .radar-fields > div { width: auto; }
+  .radar-note { padding-inline: 12px; }
+}

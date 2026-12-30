@@ -15,11 +15,12 @@ import (
 // The selector controls only terminal visibility. Event delivery back to a
 // strategy (especially an external exit) always follows the originating desk.
 type accountRunners struct {
-	accounts      *portfolios.Manager
-	hub           *api.Hub
-	notifications *notify.Center
-	legacyMode    func() string
-	byID          sync.Map // account ID -> *liveRunner. No lock held while calling a runner.
+	accounts        *portfolios.Manager
+	hub             *api.Hub
+	notifications   *notify.Center
+	legacyMode      func() string
+	exposureChanges chan struct{}
+	byID            sync.Map // account ID -> *liveRunner. No lock held while calling a runner.
 }
 
 func (g *accountRunners) currentTargets() []model.ActiveTarget {
@@ -34,6 +35,15 @@ func (g *accountRunners) currentTargets() []model.ActiveTarget {
 }
 
 func (g *accountRunners) emit(id, kind string, data any) {
+	// A waiting order may publish only an activity. Never wait for the
+	// market worker or acquire a second account lock from a desk callback.
+	switch kind {
+	case "activity", "order", "positionClosed", "settledFill", "trade":
+		select {
+		case g.exposureChanges <- struct{}{}:
+		default:
+		}
+	}
 	if kind == "strategyPositionClosed" || kind == "settledFill" {
 		if runner, found := g.byID.Load(id); found {
 			r := runner.(*liveRunner)

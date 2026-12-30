@@ -16,6 +16,10 @@ import (
 
 func mark(h *holding, price, fx, underlying float64) {
 	p := &h.Position
+	// The first valuation is the opening fill itself.
+	if !h.Updated.IsZero() {
+		p.ObservePrice(price)
+	}
 	p.CurrentPrice = price
 	p.HighestPrice = max(price, p.HighestPrice)
 	p.LowestPrice = min(price, p.LowestPrice)
@@ -139,10 +143,12 @@ func (d *Desk) closeTrade(h holding, qty, exit, fx, fees float64, at time.Time, 
 	p := h.Position
 	notional := h.entryValue() * qty / p.Qty
 	gross := h.Info.pnl(qty, p.EntryPrice, exit, fx, p.Side == "SHORT")
-	return model.TradeRecord{ID: d.next(), Universe: p.Universe, Mode: d.x.mode, Symbol: p.Symbol, Side: p.Side, StrategyID: p.StrategyID, StrategyName: p.StrategyName, StrategyVersion: p.StrategyVersion, RuleID: p.RuleID,
+	tr := model.TradeRecord{ID: d.next(), Universe: p.Universe, Mode: d.x.mode, Symbol: p.Symbol, Side: p.Side, StrategyID: p.StrategyID, StrategyName: p.StrategyName, StrategyVersion: p.StrategyVersion, RuleID: p.RuleID,
 		Publication: &model.ActivityPublication{CaptureFirst: true},
 		Qty:         qty, EntryPrice: p.EntryPrice, EntryNotionalUSDT: notional, ExitPrice: exit, EntryTS: p.EntryTS, ExitTS: at, HoldSec: int64(at.Sub(p.EntryTS).Seconds()),
 		GrossPnL: gross, Fees: fees, NetPnL: gross - fees, PnLPct: 100 * (gross - fees) / notional, EntryReason: p.EntryReason, ExitReason: reason, EntryMetrics: p.EntryMetrics, ExitMetrics: metrics}
+	tr.SetExcursions(p.ExcursionRange())
+	return tr
 }
 
 // Apply only the increment of a cumulative report. An exchange may return

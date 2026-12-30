@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Binance Trader · 行情雷达</title>
+  <defs>
+    <linearGradient id="gold" x1="18%" y1="0%" x2="82%" y2="100%">
+      <stop stop-color="#ffdc55"/>
+      <stop offset=".55" stop-color="#ffc21b"/>
+      <stop offset="1" stop-color="#f4a408"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#gold)" d="M20 0h24c14 0 20 6 20 20v24c0 14-6 20-20 20H20C6 64 0 58 0 44V20C0 6 6 0 20 0Z"/>
+  <path d="M36 12A20.4 20.4 0 1 0 52 28 M13.5 38.5 25 26.5 32 33.5 40.5 24.5"
+        fill="none" stroke="#10141b" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="48.5" cy="15.5" r="5.5" fill="#10141b"/>
+</svg>

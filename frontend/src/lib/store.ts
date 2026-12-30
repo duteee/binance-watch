@@ -3,7 +3,7 @@ import type { ActiveTarget, AuditEvent, Order, Position, Signal, Snapshot, Statu
 
 interface State {
   symbols: Snapshot[];
-  /** 各币种最近价格序列（每快照一格，上限见 PRICE_HIST_MAX），供雷达迷你走势图 */
+  /** 各币种最近有效价格，连续同价只保留一个点，供迷你走势图使用。 */
   priceHistory: Record<string, number[]>;
   status: Status | null;
   accountChanging: boolean;
@@ -18,6 +18,9 @@ interface State {
   audits: AuditEvent[];
   wsConnected: boolean;
   selected: string;
+  // Review must never redirect trading controls or depend on live pool membership.
+  review?: { trade: TradeRecord; popup: boolean };
+  reviewTrade: (trade?: TradeRecord, popup?: boolean) => void;
   pushSnapshot: (frame: TerminalFrame) => void;
   setStatus: (s: Status) => void;
   pushSignal: (s: Signal) => void;
@@ -34,7 +37,7 @@ interface State {
   select: (sym: string) => void;
 }
 
-const PRICE_HIST_MAX = 48; // 每币种保留最近 48 格价格（快照周期 500ms，约 24 秒走势）
+const PRICE_HIST_MAX = 48;
 
 function mergeHistory<T extends { id: number }>(current: T[], incoming: T[], limit: number) {
   const rows = new Map(incoming.map((row) => [row.id, row]));
@@ -91,7 +94,7 @@ export const useStore = create<State>((set, get) => ({
   reloadAccount: () => {
     if (get().accountChanging) return;
     set({ accountChanging: true, status: null, activeTargets: [], positions: [], wsConnected: false,
-      initialRevision: undefined, symbols: [], selected: "", priceHistory: {},
+      initialRevision: undefined, symbols: [], selected: "", review: undefined, priceHistory: {},
       signals: [], orders: [], trades: [], audits: [] });
     window.location.reload();
   },
@@ -112,13 +115,15 @@ export const useStore = create<State>((set, get) => ({
     const prevHist = switched ? {} : prev.priceHistory;
     const nextHist: Record<string, number[]> = {};
     for (const s of symbols) {
-      const h = prevHist[s.symbol];
-      nextHist[s.symbol] = h ? (h[h.length - 1] === s.price ? h : [...h, s.price].slice(-PRICE_HIST_MAX)) : [s.price];
+      const h = prevHist[s.symbol] ?? [];
+      // 首帧可能尚未收到成交价，零价会把整段真实走势压成一条直线。
+      nextHist[s.symbol] = s.price > 0 && Number.isFinite(s.price) && h.at(-1) !== s.price
+        ? [...h, s.price].slice(-PRICE_HIST_MAX) : h;
     }
     const cur = switched ? "" : prev.selected;
     const has = symbols.some((x) => x.symbol === cur);
     const selected = has ? cur : symbols[0]?.symbol ?? "";
-    set({ symbols, status, selected, priceHistory: nextHist, positions,
+    set({ symbols, status, selected, review: switched ? undefined : prev.review, priceHistory: nextHist, positions,
       activeTargets: switched ? [] : prev.activeTargets });
   },
   setStatus: (status) => {
@@ -126,7 +131,7 @@ export const useStore = create<State>((set, get) => ({
     if (ignoreStatus(state, status)) return;
     const current = state.status;
     if (current && current.universe !== status.universe) {
-      set({ status, symbols: [], selected: "", priceHistory: {}, positions: [], activeTargets: [] });
+      set({ status, symbols: [], selected: "", review: undefined, priceHistory: {}, positions: [], activeTargets: [] });
     } else set({ status });
   },
   pushSignal: (s) =>
@@ -137,12 +142,14 @@ export const useStore = create<State>((set, get) => ({
   setOrders: (orders) => set((s) => ({ orders: mergeOrders(s.orders, orders) })),
   setSignals: (signals) => set((s) => ({ signals: mergeHistory(s.signals, signals, 200) })),
   setActiveTargets: (activeTargets) => set({ activeTargets }),
-  setTrades: (trades) => set((s) => ({ trades: mergeHistory(s.trades, trades, 300) })),
+  // The journal can enrich an already received closed trade with a historical range.
+  setTrades: (trades) => set((s) => ({ trades: mergeHistory(trades, s.trades, 300) })),
   pushTrade: (t) =>
     set((st) => ({ trades: [t, ...st.trades.filter((x) => x.id !== t.id)].slice(0, 300) })),
   setAudits: (audits) => set((s) => ({ audits: mergeHistory(s.audits, audits, 500) })),
   pushAudit: (a) =>
     set((st) => ({ audits: [a, ...st.audits.filter((x) => x.id !== a.id)].slice(0, 500) })),
   setWs: (wsConnected) => set({ wsConnected }),
-  select: (selected) => set({ selected })
+  reviewTrade: (trade, popup = false) => set({ review: trade ? { trade, popup } : undefined }),
+  select: (selected) => set({ selected, review: undefined })
 }));

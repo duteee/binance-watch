@@ -277,6 +277,7 @@ func (b *formulaBuilder) constant(n ast.Node) (float64, error) {
 func (b *formulaBuilder) indicator(node *ast.Node, name string, args []ast.Node) error {
 	if out, ok := b.outputs[name]; ok && out.def.LiveOnly {
 		b.holder.needsSnapshot = true
+		b.holder.needsBook = b.holder.needsBook || out.def.Name == "spreadPct"
 		if len(args) != 0 {
 			return fmt.Errorf("%s expects no arguments", name)
 		}

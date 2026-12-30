@@ -682,6 +682,8 @@ paths:
       description: |
         多账户模式下，risk、execution.orderType、execution.maxSlippageBps 仅影响当前前台账户。
         market 和 scanner 全局共享，修改行情池及雷达阈值同时影响所有后台账户。
+        scanner.radar 存在时须完整传回。旧客户端省略时保留已有参数和开关，零阈值仍关闭该项。
+        单独修改雷达不重建行情池，不改变策略或持仓。关闭规则保留正阈值，再次启用时须提供正阈值。
         原样传回当前账户的 execution.mode，此接口不用于切换账户或修改启动模式。
         从 GET 响应获取 ETag，编辑期间保留初始值，保存时通过 If-Match 提交。冲突后需重新读取并人工核对。
       parameters:
@@ -993,6 +995,23 @@ paths:
           headers:
             X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /api/market/subscriptions:
+    get:
+      summary: 查询行情流量、当前市场订阅计划和保护原因
+      description: |
+        计划按后端所有运行账户及页面需求合并。实时表示计划持续订阅，不保证此时已经收到有效报价。
+        只有当前账户会列出具体持仓、委托和策略原因，其他账户的保护归入 guard。
+        流量从进程启动开始累计，覆盖公共行情 WebSocket 和 REST 的 TCP 载荷，重启清零。
+      responses:
+        '200':
+          description: 当前行情订阅
+          headers:
+            X-Account-Revision: { $ref: '#/components/headers/AccountRevision' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MarketSubscriptions' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { description: 行情订阅未就绪 }
   /api/radar:
     get:
       summary: 当前市场的后端异动历史，最新在前，同一条件持续命中只记录一次
@@ -1035,6 +1054,10 @@ paths:
   /api/trades:
     get:
       summary: 平仓与分批成交流水
+      description: |
+        mfePct 和 maePct 是相对本次平仓对应入场均价的最大有利和不利波动，单位为百分比，空头方向反转。
+        excursionSource 为 tracked 表示持仓采样并含平仓价，klines 表示按完整持仓分钟的高低价与开平价补算，
+        endpoints 表示仅按开平价估计波动下限。历史非零记录可无来源标志，缺失来源的双零不能认定为已测量。
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 200, maximum: 1000 } }
       responses:
@@ -1471,6 +1494,8 @@ paths:
         order、trade、signal、audit 和 activeTargets 等增量事件可带外层 accountRevision。
         有版本的增量仅在与当前已确认的账户版本一致时接收，丢弃旧版本或其他账户的事件。
         增量通知不能建立或切换账户身份。未带版本的消息兼容旧通道。
+        客户端可发 {"type":"view","symbol":"BTCUSDT"} 声明本连接正在浏览的标的。
+        空字符串或断开连接即释放。仅在开启跟随选中时为池内标的增加实时盘口，不改变交易和策略需求。
       responses:
         '101': { description: Switching Protocols }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1934,13 +1959,33 @@ components:
         entryClientId: { type: string, description: 持仓有开仓编号时一并传入 }
         expectedQty: { type: number, description: 多市场平仓必须提供确认时的持仓总量 }
         reason: { type: string }
+    RadarHit:
+      type: object
+      description: 实时命中或历史记录当时的条件与实测值。窗口以秒计，跌幅为正数，价差为买卖差额占中间价的百分比。
+      required: [rule, value, threshold, cooldownSec]
+      properties:
+        rule: { type: string, enum: [rise, drop, volume, spread] }
+        value: { type: number, description: 量价齐升为量比倍数，其余为百分数 }
+        threshold: { type: number, description: 与 value 同单位的下限，达到即命中，量价齐升还要满足涨幅条件 }
+        windowSec: { type: integer, description: 涨跌幅窗口，价差无此字段 }
+        baselineMin: { type: integer, description: 量比基准窗口分钟数 }
+        risePct: { type: number, description: 量价齐升的实际涨幅百分数 }
+        minRisePct: { type: number, default: 0, description: 量价齐升的涨幅下限，省略或为零时要求涨幅严格大于零 }
+        cooldownSec: { type: integer, description: 同一市场和标的的本规则最短重复记录间隔 }
     RadarReading:
       type: object
       required: [tags, ts, change1mPct, change5mPct, volumeRatio, spreadPct]
       properties:
+        bookSource: { type: string, enum: [snapshot], description: 价差来自均衡模式下的定时快照时返回 }
+        referencePrice: { type: number, description: 用于解释异动的盘口中间价，可能比定时采样的行情价格更新 }
         tags:
           type: array
-          items: { type: string, enum: [1m急涨, 5m急跌, 量价齐升, 价差异动] }
+          description: 展示标签随配置窗口变化，如 30s急涨、5m急跌、量价齐升、价差异动。程序识别请使用 hits 中的 rule。
+          items: { type: string }
+        hits:
+          type: array
+          description: 与 tags 逐项对应，升级前的历史可能缺失。固定的 1 分钟和 5 分钟统计值仅供参考。
+          items: { $ref: '#/components/schemas/RadarHit' }
         ts: { type: string, format: date-time }
         change1mPct: { type: number }
         change5mPct: { type: number }
@@ -2096,6 +2141,35 @@ components:
               exitOnly: { type: boolean }
               radar: { $ref: '#/components/schemas/RadarReading' }
               volumeAlert: { type: boolean }
+              changes:
+                type: array
+                items:
+                  type: object
+                  required: [windowSec, pct]
+                  properties:
+                    windowSec: { type: integer, description: 涨跌窗口秒数 }
+                    pct: { type: number, description: 带方向的涨跌幅百分比 }
+                    unavailable: { type: boolean, description: 基准或行情不足时为真，此时 pct 不参与排名 }
+              hasChange24h: { type: boolean, description: 交易所 24 小时涨跌幅是否有效 }
+              hasQuoteVolume24h: { type: boolean, description: 交易所 24 小时成交额是否有效 }
+              volatilityWindowSec: { type: integer, description: 振幅窗口秒数 }
+              volatilityPct: { type: number, description: 窗口高低价差占首个采样价的百分比，长窗口使用首分钟收盘价 }
+              volatilityIncomplete: { type: boolean, description: 振幅窗口覆盖不足或采样无效时为真，此时不参与排名 }
+              volatilityGapped: { type: boolean, description: 长窗首尾有效但中间缺分钟时为真，已观测振幅单独排序 }
+              hasSpread: { type: boolean, description: 是否有有效双边报价，缺失时不可把 spreadPct 当作真实零价差 }
+              bookSource: { type: string, enum: [realtime, snapshot, paused], description: 展示用盘口来源，缺失报价以 hasSpread 为准 }
+              bookAt: { type: integer, format: int64, description: 毫秒时间戳，实时为接收时间，快照为交易所报价时间 }
+              spreadPct: { type: number, description: 买卖价差占中间价的百分比 }
+              volume1m: { type: number, description: 最近一分钟成交量，期权按当前合约的公开逐笔成交数量累加 }
+              volumeRatio: { type: number, description: 近一分钟成交量与行情统计窗口每分钟均量之比 }
+              optionVolumeStatus:
+                type: string
+                enum: [syncing, incomplete, partial]
+                description: 仅在期权量比暂不可用时返回。syncing 表示等待订阅或正在回补，incomplete 表示核对失败自动重试，partial 表示只有完整分钟总量，正在等待滚动窗口边界移过。此时 volume1m 和 volumeRatio 的零值是占位值。
+              optionRadarVolumeStatus:
+                type: string
+                enum: [syncing, incomplete, partial]
+                description: 仅在已启用的期权量价雷达因成交量数据不可用而暂停时返回。状态含义与 optionVolumeStatus 一致，按雷达独立的量比基准窗口判断。
         positions:
           type: array
           items: { $ref: '#/components/schemas/Position' }
@@ -2135,11 +2209,13 @@ components:
           properties:
             changeWindowsSec: { type: array, items: { type: integer } }
             volatilityWindowSec: { type: integer }
-            volumeSurgeWindowMin: { type: integer }
-            alertChange1mPct: { type: number }
-            alertDrop5mPct: { type: number }
-            alertVolumeRatio: { type: number }
-            alertSpreadPct: { type: number }
+            volumeSurgeWindowMin: { type: integer, description: 行情表的量比统计窗口，与雷达基准单独设置 }
+            radar: { $ref: '#/components/schemas/RadarConfig' }
+            subscriptions: { $ref: '#/components/schemas/BookSubscriptions' }
+            alertChange1mPct: { type: number, minimum: 0, description: 急涨百分比下限，窗口由 riseWindowSec 指定 }
+            alertDrop5mPct: { type: number, minimum: 0, description: 急跌百分比下限，窗口由 dropWindowSec 指定 }
+            alertVolumeRatio: { type: number, minimum: 0, description: 量价齐升的量比下限，分子固定为近一分钟成交量 }
+            alertSpreadPct: { type: number, minimum: 0, description: 买卖价差百分比下限 }
             showChange24h: { type: boolean }
         execution:
           type: object
@@ -2148,6 +2224,93 @@ components:
             mode: { type: string, enum: ['off', paper, demo, live], description: 多账户模式必须与当前账户一致，切换环境请用账户激活接口 }
             orderType: { type: string }
             maxSlippageBps: { type: integer }
+    BookSubscriptions:
+      type: object
+      description: 全账户共享，仅作用于 U 本位普通盘口。旧客户端可省略整个字段以保留已保存值。
+      required: [mode, intervalSec, followSelection]
+      properties:
+        mode: { type: string, enum: [realtime, balanced, economy], default: realtime }
+        intervalSec: { type: integer, enum: [5, 10, 30], default: 5 }
+        followSelection: { type: boolean, default: true }
+    TrafficStats:
+      type: object
+      description: 速率按最近最多 5 个完整秒的平均字节数计算，累计量单位为字节，今天按后端本地自然日统计。
+      required: [rxBps, txBps, rxMinute, txMinute, rxHour, txHour, rxToday, txToday, connections]
+      properties:
+        rxBps: { type: integer, format: int64 }
+        txBps: { type: integer, format: int64 }
+        rxMinute: { type: integer, format: int64 }
+        txMinute: { type: integer, format: int64 }
+        rxHour: { type: integer, format: int64 }
+        txHour: { type: integer, format: int64 }
+        rxToday: { type: integer, format: int64 }
+        txToday: { type: integer, format: int64 }
+        connections: { type: integer, description: 当前 TCP 连接数，包含可复用的空闲连接 }
+    MarketSubscriptions:
+      allOf:
+        - { $ref: '#/components/schemas/BookSubscriptions' }
+        - type: object
+          required: [universe, total, realtime, protected, items, traffic]
+          properties:
+            universe: { type: string }
+            total: { type: integer }
+            realtime: { type: integer }
+            protected: { type: integer }
+            items:
+              type: array
+              items:
+                type: object
+                required: [symbol, book, reasons, trade, mark]
+                properties:
+                  symbol: { type: string }
+                  book: { type: string, enum: [realtime, snapshot, paused] }
+                  reasons:
+                    type: array
+                    items: { type: string, enum: [all, strategy, position, order, risk, guard, view, radar] }
+                  trade: { type: boolean, description: 当前账户策略订阅成交事件 }
+                  mark: { type: boolean, description: 当前账户策略订阅标记价格或资金费率事件 }
+            traffic:
+              allOf:
+                - { $ref: '#/components/schemas/TrafficStats' }
+                - type: object
+                  required: [since, sources, restRequests]
+                  properties:
+                    since: { type: integer, format: int64, description: 本次计量开始时间戳，毫秒 }
+                    sources:
+                      type: array
+                      items:
+                        allOf:
+                          - { $ref: '#/components/schemas/TrafficStats' }
+                          - type: object
+                            required: [source]
+                            properties:
+                              source: { type: string, enum: [bookTicker, miniTicker, ticker, aggTrade, markPrice, strategy, optionTrade, wsOther, rest] }
+                    restRequests:
+                      type: object
+                      description: 本次启动以来的行情 REST 请求次数，连接复用时不细分每次请求的字节数
+                      properties:
+                        book: { type: integer, format: int64 }
+                        history: { type: integer, format: int64 }
+                        other: { type: integer, format: int64 }
+    RadarConfig:
+      type: object
+      description: 全账户共享。总开关不改变分项开关。冷却期间再次命中仍有实时标记，历史不重复记录。冷却为零时每轮记录一次。
+      required: [enabled, riseEnabled, dropEnabled, volumeEnabled, spreadEnabled, riseWindowSec, dropWindowSec, volumeWindowSec, volumeBaselineMin, volumeMinRisePct, riseCooldownSec, dropCooldownSec, volumeCooldownSec, spreadCooldownSec]
+      properties:
+        enabled: { type: boolean }
+        riseEnabled: { type: boolean }
+        dropEnabled: { type: boolean }
+        volumeEnabled: { type: boolean }
+        spreadEnabled: { type: boolean }
+        riseWindowSec: { type: integer, minimum: 10, maximum: 3600, default: 60 }
+        dropWindowSec: { type: integer, minimum: 10, maximum: 3600, default: 300 }
+        volumeWindowSec: { type: integer, minimum: 10, maximum: 3600, default: 60, description: 量价齐升的涨幅窗口 }
+        volumeBaselineMin: { type: integer, minimum: 1, maximum: 70, description: 基准期内的每分钟平均量包含最近一分钟 }
+        volumeMinRisePct: { type: number, minimum: 0, default: 0, description: 正值时要求涨幅达到下限，零时要求严格上涨 }
+        riseCooldownSec: { type: integer, minimum: 0, maximum: 86400, default: 0 }
+        dropCooldownSec: { type: integer, minimum: 0, maximum: 86400, default: 0 }
+        volumeCooldownSec: { type: integer, minimum: 0, maximum: 86400, default: 0 }
+        spreadCooldownSec: { type: integer, minimum: 0, maximum: 86400, default: 0 }
     MarketInterval:
       type: string
       description: 省略或留空跟随策略主周期

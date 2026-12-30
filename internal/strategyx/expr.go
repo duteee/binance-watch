@@ -270,6 +270,7 @@ type exprHolder struct {
 	frame         *formulaFrame
 	needsPosition bool
 	needsSnapshot bool
+	needsBook     bool
 }
 
 type formulaFrame struct {
@@ -404,6 +405,7 @@ func (b *formulaBuilder) identifier(node *ast.Node, name string) error {
 		}
 		b.holder.needsPosition = b.holder.needsPosition || v.holder.needsPosition
 		b.holder.needsSnapshot = b.holder.needsSnapshot || v.holder.needsSnapshot
+		b.holder.needsBook = b.holder.needsBook || v.holder.needsBook
 		b.holder.needsEvent = b.holder.needsEvent || v.holder.needsEvent
 		b.holder.needsFeature = b.holder.needsFeature || v.holder.needsFeature
 		b.holder.needsValue = b.holder.needsValue || v.holder.needsValue

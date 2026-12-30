@@ -1,89 +1,182 @@
-import { useMemo, useState } from "react";
-import { Search } from "lucide-react";
-import { fmtPriceTick, fmtSymbol } from "../lib/format";
-import { useStore } from "../lib/store";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { ArrowDown, ArrowUp, ChevronDown, List, Pause, Play, Search, Table2, X } from "lucide-react";
+import { api } from "../lib/api";
+import { fmtSymbol, fmtTaipeiTime } from "../lib/format";
 import { useLayoutStore } from "../lib/layoutStore";
-import { Input } from "./ui/input";
-import Sparkline from "./Sparkline";
+import { useStore } from "../lib/store";
+import { useTradePanel } from "../lib/trading";
+import type { Snapshot } from "../lib/types";
 import { cn } from "../lib/utils";
-import { useThemeStore } from "../lib/theme";
+import { rankWatchlist, watchMetrics, watchSort, type SortChoice, type WatchKey } from "../lib/watchlist";
+import ConfirmDialog from "./ConfirmDialog";
+import ScannerTable from "./ScannerTable";
+import { Button } from "./ui/button";
 
-/**
- * 紧凑币种条（大屏预设的左侧窗口模式）：刻意只显示三件事——币种、最新价格、走势缩略图。
- * 全字段（涨跌窗口/量比/价差/24h额/排序/手动下单）留在全表模式，这个模式的定位是大屏左侧的常驻视野，
- * 宽度下限约 150px、高密度可塞数十个币种；其余信息在选中后由主图标题栏与全表模式承担。
- */
+const sortStorage = "bt-watch-sort";
+function savedSort(): SortChoice | undefined {
+  try { return JSON.parse(localStorage.getItem(sortStorage) ?? "null") ?? undefined; }
+  catch { return undefined; }
+}
+
+type Freeze = { symbols: Snapshot[]; history: Record<string, number[]>; time: string; universe?: string };
+
 export default function WatchlistPanel() {
-  const symbols = useStore((s) => s.symbols);
-  const priceHistory = useStore((s) => s.priceHistory);
-  const selected = useStore((s) => s.selected);
-  const select = useStore((s) => s.select);
-  const setMode = useLayoutStore((s) => s.setWatchlistMode);
-  const scheme = useThemeStore((s) => s.scheme);
-  const sparkUp = scheme === "red-up" ? "#f6465d" : "#0ecb81";
-  const sparkDown = scheme === "red-up" ? "#0ecb81" : "#f6465d";
+  const symbols = useStore(s => s.symbols);
+  const history = useStore(s => s.priceHistory);
+  const status = useStore(s => s.status);
+  const universe = status?.universe;
+  const multi = status?.multiMarket;
+  const mode = status?.execMode;
+  const connected = useStore(s => s.wsConnected);
+  const compact = useLayoutStore(s => s.watchlistMode === "compact");
+  const setMode = useLayoutStore(s => s.setWatchlistMode);
+  const { data: config } = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: 5000 });
+  const [pending, setPending] = useState<{ order: Parameters<typeof api.manualOrder>[0]; mode: string } | null>(null);
+  const [error, setError] = useState("");
+  const [freeze, setFreeze] = useState<Freeze>();
+  const [choice, setChoice] = useState(savedSort);
   const [search, setSearch] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  const frozen = freeze?.universe === universe ? freeze : undefined;
+  const snapshots = frozen?.symbols ?? symbols;
 
-  const rows = useMemo(() => {
-    const q = search.trim().toUpperCase();
-    const list = q ? symbols.filter((s) => s.symbol.includes(q)) : [...symbols];
-    // 紧凑模式不暴露列排序，固定按 1m 涨幅绝对值降序（异动在前），与全表默认口径一致。
-    list.sort((a, b) => Math.abs(b.change1mPct) - Math.abs(a.change1mPct) || a.symbol.localeCompare(b.symbol));
-    return list;
-  }, [symbols, search]);
+  useEffect(() => {
+    setFreeze(undefined);
+    setPending(null);
+    setError("");
+  }, [universe]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
+      if ((e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.matches("input, textarea, select"))) ||
+        document.querySelector("dialog:modal")) return;
+      e.preventDefault();
+      searchRef.current?.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
-  return (
-    <div className="flex h-full min-h-0 flex-col bg-panel">
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">
-        <div className="relative min-w-0 flex-1">
-          <Search className="w-3.5 h-3.5 absolute left-2 top-[7px] text-faint" />
-          <Input className="pl-7 text-[11px]" placeholder="搜币种（/）" value={search} onChange={(e) => setSearch(e.target.value)} />
-        </div>
-        <button
-          type="button"
-          onClick={() => setMode("full")}
-          title="切换到全字段表"
-          className="shrink-0 border border-line2 px-1.5 h-6 text-[10px] font-semibold text-muted hover:bg-panel2 hover:text-body cursor-pointer"
-        >
-          全表
-        </button>
+  const metrics = useMemo(() => watchMetrics(snapshots, config?.scanner), [snapshots, config?.scanner]);
+  const sort = useMemo(() => watchSort(metrics, choice), [metrics, choice]);
+  const { active, change, volatility, desc } = sort;
+  const { rows, up, down, flat, max } = useMemo(() => rankWatchlist(snapshots, search, sort), [snapshots, search, sort]);
+  const onSort = (key: WatchKey) => {
+    const next = { key, desc: key !== active.key || !desc, changeKey: key.startsWith("chg:") ? key : change.key };
+    setChoice(next);
+    try { localStorage.setItem(sortStorage, JSON.stringify(next)); } catch { /* 禁用本地存储时仍可排序 */ }
+  };
+
+  const manual = useMutation({
+    mutationFn: api.manualOrder,
+    onError: e => setError(e instanceof Error ? e.message : String(e)),
+  });
+  const limit = config?.risk.maxOrderUsdt ?? 0;
+  // 冻结只锁定展示。交易资格始终取实时池，单市场确认时再次核对。
+  const live = useMemo(() => frozen ? new Map(symbols.map(s => [s.symbol, s])) : undefined, [frozen, symbols]);
+  const canTrade = (s?: Snapshot) => !!(s && universe && universe === config?.market.universe && !s.exitOnly &&
+    (multi || (connected && mode && mode !== "off" && !status?.halted && !s.hasPosition)) && !manual.isPending && limit > 0);
+  const order = pending?.order;
+  const canConfirm = !!order && !multi && pending.mode === mode && order.universe === universe && order.usdt <= limit &&
+    canTrade(symbols.find(s => s.symbol === order.symbol));
+  useEffect(() => {
+    if (pending && !canConfirm) {
+      setPending(null);
+      setError("行情或交易条件已变化，请重新核对后操作。");
+    }
+  }, [pending, canConfirm]);
+  const tradeButton = (s: Snapshot) => {
+    const current = live ? live.get(s.symbol) : s;
+    return <Button size="xs" variant="ghost" className="gap-0 px-1.5 text-muted hover:text-accent group-hover:bg-active group-hover:text-body"
+      disabled={s.exitOnly || !canTrade(current)} onClick={e => {
+        e.stopPropagation();
+        if (!universe || !canTrade(current)) return;
+        setError("");
+        if (multi) useTradePanel.getState().open(universe, s.symbol);
+        else if (mode) setPending({ order: { symbol: s.symbol, universe, side: "LONG", usdt: limit }, mode });
+      }}>
+      {s.exitOnly || current?.exitOnly ? "仅退出" : multi ? "交易" : "手动做多"}
+    </Button>;
+  };
+
+  const Direction = desc ? ArrowDown : ArrowUp;
+  const otherSort = active !== change && active !== volatility;
+  const valid = up + flat + down;
+  const breadth = `${change.period} · 上涨 ${up} · 平盘 ${flat} · 下跌 ${down} · 暂无数据 ${rows.length - valid}`;
+  return <section data-testid="market-watch" className="@container flex min-h-0 flex-1 flex-col bg-panel text-[11px] tabular-nums">
+    <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-line bg-input/40 p-1.5 @[490px]:gap-2">
+      <div className="relative min-w-0 flex-1 @[490px]:max-w-56">
+        <Search size={13} className="pointer-events-none absolute left-1.5 top-1.5 text-muted" />
+        <input ref={searchRef} type="text" aria-label="搜索交易对" placeholder="搜索交易对"
+          className="h-6 w-full min-w-0 border border-line2 bg-input pl-5 pr-1 text-primary outline-none placeholder:text-transparent focus:border-accent @[180px]:placeholder:text-faint @[210px]:pr-5"
+          value={search} onChange={e => setSearch(e.target.value)}
+          onKeyDown={e => { if (e.key === "Escape") setSearch(""); }} />
+        {search ? <button type="button" aria-label="清空搜索" className="absolute inset-y-0 right-0 flex w-5 cursor-pointer items-center justify-center bg-input text-muted hover:text-primary"
+          onClick={() => { setSearch(""); searchRef.current?.focus(); }}><X size={12} /></button>
+          : <kbd className="pointer-events-none absolute right-2 top-1 hidden text-[10px] text-faint @[210px]:block">/</kbd>}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto">
-        {rows.map((s) => {
-          const hist = priceHistory[s.symbol];
-          const isSel = s.symbol === selected;
-          const upTrend = hist && hist.length >= 2 ? hist[hist.length - 1] >= hist[0] : s.change1mPct >= 0;
-          return (
-            <button
-              key={s.symbol}
-              type="button"
-              onClick={() => select(s.symbol)}
-              className={cn(
-                "flex w-full flex-col gap-0.5 border-b border-l-2 px-2 py-1 text-left cursor-pointer hover:bg-panel2",
-                isSel ? "border-l-accent bg-panel2" : "border-l-transparent border-b-line"
-              )}
-            >
-              <span className="flex items-baseline justify-between gap-2">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[12px] font-semibold">{fmtSymbol(s.symbol)}</span>
-                  {s.hasPosition ? <span className="h-1.5 w-1.5 shrink-0 bg-accent" title="持仓中" /> : null}
-                </span>
-                <span className="shrink-0 text-[12px] tabular-nums text-body">{fmtPriceTick(s.price, s.tickSize)}</span>
-              </span>
-              <span className="block h-[18px] w-full [&>svg]:block [&>svg]:h-full [&>svg]:w-full">
-                {hist && hist.length >= 2 ? (
-                  <Sparkline data={hist} width={180} height={18} color={upTrend ? sparkUp : sparkDown} />
-                ) : (
-                  <span className="mt-[9px] block h-px w-full bg-line2 opacity-60" title="走势积累中" />
-                )}
-              </span>
-            </button>
-          );
-        })}
-        {rows.length === 0 ? (
-          <div className="px-3 py-4 text-center text-[11px] text-faint">等待行情接入…</div>
-        ) : null}
+      <div className="order-last flex h-6 w-full items-stretch gap-px border border-line2 bg-line2 @[490px]:order-none @[490px]:w-auto">
+        {[change, volatility].map(m => (
+          <button type="button" key={m.key} data-testid={m === change ? "sort-change" : "sort-volatility"}
+            title={m.title + "，再次点击反向排序"} aria-pressed={m === active}
+            className={cn("inline-flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-0.5 whitespace-nowrap bg-panel text-[10px] font-semibold hover:bg-raised @[216px]:text-[11px] @[490px]:w-20 @[490px]:flex-auto",
+              m === active ? "bg-active text-accent" : "text-muted")}
+            onClick={() => onSort(m.key)}>
+            {m === change ? change.period + "涨跌" : m.label}
+            {m === active && <Direction className="hidden @[190px]:block" size={12} />}
+          </button>
+        ))}
+        <label title="选择涨跌周期或其他排序指标"
+          className={cn("relative inline-flex items-center justify-center gap-0.5 whitespace-nowrap bg-panel px-1 text-muted hover:bg-raised focus-within:outline",
+            otherSort && "bg-active text-accent")}>
+          {otherSort ? <>{active.label}<Direction size={11} /></> : <span className="hidden @[256px]:inline">更多</span>}
+          <ChevronDown size={12} />
+          <select data-testid="watch-sort" aria-label="排序指标" value={active.key}
+            className="absolute inset-0 h-full w-full cursor-pointer bg-panel text-primary opacity-0"
+            onChange={e => onSort(e.target.value as WatchKey)}>
+            {metrics.map(m => <option key={m.key} value={m.key}>{m.period ? m.period + " 涨跌幅" : m.label}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="ml-auto hidden min-w-0 items-center gap-1.5 text-[10px] @[580px]:flex" title={breadth} aria-label={breadth}>
+        <span className="text-muted">{change.period}</span>
+        <span className="text-up">涨 {up}</span>
+        <span className="flex h-1 w-14 gap-px bg-line2 @[780px]:w-24" aria-hidden>
+          <span className="bg-up" style={{ flex: up }} /><span style={{ flex: flat }} /><span className="bg-down" style={{ flex: down }} />
+        </span>
+        <span className="text-down">跌 {down}</span>
+      </div>
+      <div className="ml-auto flex shrink-0 items-center gap-1 @[580px]:ml-1">
+        <Button variant="outline" size="xs" className={cn("h-6 gap-1 px-1 @[300px]:px-1.5", frozen && "border-warn/50 text-warn")}
+          aria-label={frozen ? "恢复实时" : "冻结"} title={frozen ? "恢复实时行情" : "冻结当前行情和走势，便于阅读"}
+          onClick={() => setFreeze(frozen ? undefined : { symbols, history, universe, time: fmtTaipeiTime(Date.now() / 1000, true) })}>
+          {frozen ? <Play size={12} /> : <Pause size={12} />}
+          <span className="hidden @[240px]:inline">{frozen ? "恢复实时" : "冻结"}</span>
+        </Button>
+        <Button variant="outline" size="xs" className="h-6 gap-1 px-1 @[300px]:px-1.5"
+          title={compact ? "显示完整行情、信号和交易操作" : "缩小行高，优先显示排名指标"}
+          onClick={() => setMode(compact ? "full" : "compact")}>
+          {compact ? <Table2 size={12} /> : <List size={12} />}{compact ? "全表" : "紧凑"}
+        </Button>
       </div>
     </div>
-  );
+    {(frozen || error) && <div className="flex shrink-0 flex-wrap gap-x-2 border-b border-line px-2 py-1 text-[10px]">
+      {frozen && <span className="text-warn">已冻结 · {frozen.time}</span>}
+      {error && <span role="alert" className="text-danger">{error}</span>}
+    </div>}
+    <ScannerTable key={universe} rows={rows} history={frozen?.history ?? history} metrics={metrics}
+      compact={compact} search={search} sort={sort} max={max} onSort={onSort} tradeButton={tradeButton} />
+    <ConfirmDialog open={canConfirm} title="手动做多确认"
+      description={<>
+        将对 <b className="text-primary">{order && order.universe + " · " + fmtSymbol(order.symbol)}</b> 以单笔金额{" "}
+        <b className="text-primary">{order?.usdt.toLocaleString("en-US")} USDT</b>{" "}
+        手动做多。{mode === "live" ? "当前为实盘，将真实下单。" : "当前环境为 " + mode + "。"}确认执行？
+      </>}
+      confirmText="确认做多" danger loading={manual.isPending} disabled={!canConfirm}
+      onClose={() => setPending(null)} onConfirm={() => {
+        if (order && canConfirm) manual.mutate(order);
+        setPending(null);
+      }} />
+  </section>;
 }

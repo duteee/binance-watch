@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,6 +31,8 @@ type eventTarget struct {
 type eventPlan struct {
 	route             strategyRoute
 	topics            map[eventTopic][]eventTarget
+	books             map[string]bool
+	allBooks          bool
 	subscriptions     []market.QuoteSubscription
 	background        map[backgroundKey]bool
 	backgroundProtect map[backgroundKey][]backgroundEntry
@@ -64,10 +67,28 @@ func newEventInbox() eventInbox {
 		background: make(chan backgroundInput, 1024), backgroundReady: make(chan struct{}, 1), fills: map[string]float64{}}
 }
 
-func (r *liveRunner) installClocks(route strategyRoute) {
-	p := &eventPlan{route: route, topics: make(map[eventTopic][]eventTarget)}
+func (r *liveRunner) installClocks(route strategyRoute, desired map[string]*strategyx.Strategy, compiled map[string]*strategyx.Engine) {
+	p := &eventPlan{route: route, topics: make(map[eventTopic][]eventTarget), books: make(map[string]bool)}
+	// 首次装载可能早于监控池发现。新成分也需在创建会话之前就开始订阅。
+	for id, engine := range compiled {
+		if !engine.NeedsRealtimeBook() {
+			continue
+		}
+		scope := desired[id].Scope
+		if scope.Type == "symbol" {
+			for _, sym := range scope.Symbols {
+				p.books[strings.ToUpper(strings.TrimSpace(sym))] = true
+			}
+		} else {
+			p.allBooks = true
+		}
+	}
 	for _, sess := range r.sessions {
 		def := sess.def
+		// 收盘策略与冻结退出也可引用实时价差，不限于显式事件策略。
+		if !p.allBooks && sess.engine.NeedsRealtimeBook() {
+			p.books[sess.state.Symbol] = true
+		}
 		if !def.UsesEvents() {
 			continue
 		}
@@ -90,13 +111,20 @@ func (r *liveRunner) installClocks(route strategyRoute) {
 			}
 		}
 	}
-	if old := r.clocks.plan.Load(); old != nil && old.route != route {
+	old := r.clocks.plan.Load()
+	if old != nil && old.route != route {
 		clear(r.clocks.fills)
 	}
 	if _, ok := r.mgr.(backgroundDesk); ok {
 		p.background, p.backgroundProtect = exitSubscriptions(route.universe, r.mgr.Positions())
 	}
 	r.clocks.plan.Store(p)
+	if old == nil || old.route != route || old.allBooks != p.allBooks || !maps.Equal(old.books, p.books) {
+		select {
+		case r.bookChanges <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (g *accountRunners) subscriptions(route strategyRoute) []market.QuoteSubscription {

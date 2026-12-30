@@ -66,16 +66,18 @@ func (c Config) AccountPermissions(id string) Permissions {
 
 // ScannerConfig 扫描器指标窗口与雷达高亮阈值：
 // - ChangeWindowsSec/VolatilityWindowSec/VolumeSurgeWindowMin 控制市场快照与量比列计算；
-// - Alert* 由后端行情引擎检测并记录异动，不触发交易。
+// - Alert* 沿用历史字段名，实际检测窗口和开关由 Radar 指定，不触发交易。
 type ScannerConfig struct {
-	ChangeWindowsSec     []int   `json:"changeWindowsSec"`
-	VolatilityWindowSec  int     `json:"volatilityWindowSec"`
-	VolumeSurgeWindowMin int     `json:"volumeSurgeWindowMin"`
-	AlertChange1mPct     float64 `json:"alertChange1mPct"`
-	AlertDrop5mPct       float64 `json:"alertDrop5mPct"`
-	AlertVolumeRatio     float64 `json:"alertVolumeRatio"`
-	AlertSpreadPct       float64 `json:"alertSpreadPct"`
-	ShowChange24h        bool    `json:"showChange24h"`
+	ChangeWindowsSec     []int             `json:"changeWindowsSec"`
+	VolatilityWindowSec  int               `json:"volatilityWindowSec"`
+	VolumeSurgeWindowMin int               `json:"volumeSurgeWindowMin"`
+	AlertChange1mPct     float64           `json:"alertChange1mPct"`
+	AlertDrop5mPct       float64           `json:"alertDrop5mPct"`
+	AlertVolumeRatio     float64           `json:"alertVolumeRatio"`
+	AlertSpreadPct       float64           `json:"alertSpreadPct"`
+	Radar                RadarConfig       `json:"radar"`
+	Subscriptions        BookSubscriptions `json:"subscriptions"`
+	ShowChange24h        bool              `json:"showChange24h"`
 }
 
 const (
@@ -120,16 +122,16 @@ func NormalizeScanner(s ScannerConfig) ScannerConfig {
 	if volMin <= 0 {
 		volMin = 60
 	}
-	return ScannerConfig{
-		ChangeWindowsSec:     windows,
-		VolatilityWindowSec:  clamp(s.VolatilityWindowSec, 900),
-		VolumeSurgeWindowMin: volMin,
-		AlertChange1mPct:     s.AlertChange1mPct,
-		AlertDrop5mPct:       s.AlertDrop5mPct,
-		AlertVolumeRatio:     s.AlertVolumeRatio,
-		AlertSpreadPct:       s.AlertSpreadPct,
-		ShowChange24h:        s.ShowChange24h,
+	s.ChangeWindowsSec = windows
+	s.VolatilityWindowSec = clamp(s.VolatilityWindowSec, 900)
+	s.VolumeSurgeWindowMin = volMin
+	if s.Radar == (RadarConfig{}) {
+		s.Radar = s.legacyRadar()
 	}
+	if s.Subscriptions == (BookSubscriptions{}) {
+		s.Subscriptions = DefaultBookSubscriptions()
+	}
+	return s
 }
 
 // ScannerWindows 返回涨跌幅窗口（time.Duration 列表，归一化后）。
@@ -237,6 +239,8 @@ func Default() Config {
 		AlertSpreadPct:       1.5,
 		ShowChange24h:        true,
 	}
+	c.Scanner.Radar = c.Scanner.legacyRadar()
+	c.Scanner.Subscriptions = DefaultBookSubscriptions()
 	return c
 }
 
@@ -258,17 +262,27 @@ func Load(path string) (*Manager, error) {
 			if rawScan["volumeSurgeWindowMin"] == nil && cfg.Strategy.VolumeSurgeWindowMin > 0 {
 				cfg.Scanner.VolumeSurgeWindowMin = cfg.Strategy.VolumeSurgeWindowMin
 			}
-			if rawScan["alertChange1mPct"] == nil && cfg.Strategy.PriceChange1mPct > 0 {
+			if rawScan["alertChange1mPct"] == nil && cfg.Strategy.PriceChange1mPct >= 0 {
 				cfg.Scanner.AlertChange1mPct = cfg.Strategy.PriceChange1mPct
 			}
-			if rawScan["alertDrop5mPct"] == nil && cfg.Strategy.PriceDrop5mPct > 0 {
+			if rawScan["alertDrop5mPct"] == nil && cfg.Strategy.PriceDrop5mPct >= 0 {
 				cfg.Scanner.AlertDrop5mPct = cfg.Strategy.PriceDrop5mPct
 			}
-			if rawScan["alertVolumeRatio"] == nil && cfg.Strategy.VolumeSurgeRatio > 0 {
+			if rawScan["alertVolumeRatio"] == nil && cfg.Strategy.VolumeSurgeRatio >= 0 {
 				cfg.Scanner.AlertVolumeRatio = cfg.Strategy.VolumeSurgeRatio
 			}
-			if rawScan["alertSpreadPct"] == nil && cfg.Strategy.SpreadExpandPct > 0 {
+			if rawScan["alertSpreadPct"] == nil && cfg.Strategy.SpreadExpandPct >= 0 {
 				cfg.Scanner.AlertSpreadPct = cfg.Strategy.SpreadExpandPct
+			}
+			// 先按旧阈值推导缺省开关，再合并文件中明确指定的 false、0 和自定义窗口。
+			cfg.Scanner.Radar = cfg.Scanner.legacyRadar()
+			if radar := rawScan["radar"]; radar != nil {
+				if err := json.Unmarshal(radar, &cfg.Scanner.Radar); err != nil {
+					return nil, fmt.Errorf("parse %s scanner.radar: %w", path, err)
+				}
+				if err := cfg.Scanner.ValidateRadar(); err != nil {
+					return nil, fmt.Errorf("invalid configuration: %w", err)
+				}
 			}
 		} else if !os.IsNotExist(err) {
 			return nil, err
@@ -377,6 +391,18 @@ func (m *MarketConfig) applyFilters(patch MarketConfig) {
 	m.IncludeSymbols = slices.Clone(patch.IncludeSymbols)
 }
 
+// FeedSettingsChanged 比较可热改的筛选与历史回填参数。nil 和空名单等价。
+// 雷达直接使用引擎内的数据，修改规则无需重新发现或回填。
+func (c Config) FeedSettingsChanged(patch Config) bool {
+	a, b := c.Market, patch.Market
+	x, y := c.Scanner, patch.Scanner
+	return a.MaxQuoteVolume24h != b.MaxQuoteVolume24h || a.MinQuoteVolume24h != b.MinQuoteVolume24h ||
+		a.MaxSymbols != b.MaxSymbols || a.ExcludeStable != b.ExcludeStable ||
+		!slices.Equal(a.ExcludeSymbols, b.ExcludeSymbols) || !slices.Equal(a.IncludeSymbols, b.IncludeSymbols) ||
+		!slices.Equal(x.ChangeWindowsSec, y.ChangeWindowsSec) || x.VolatilityWindowSec != y.VolatilityWindowSec ||
+		x.VolumeSurgeWindowMin != y.VolumeSurgeWindowMin || x.ShowChange24h != y.ShowChange24h
+}
+
 // Update 合并可热更新字段（风控/池过滤/扫描器/执行模式）；服务器地址与 Binance 段
 // （基址/密钥环境变量名/实盘开关）保持现行值，禁止经 HTTP 修改。校验通过后回写配置文件并递增版本号。
 func (m *Manager) Update(patch Config) (Config, error) {
@@ -475,8 +501,11 @@ func (c Config) Validate() error {
 	if c.Scanner.VolumeSurgeWindowMin < 0 {
 		return fmt.Errorf("scanner.volumeSurgeWindowMin must be >= 0")
 	}
-	if c.Scanner.AlertChange1mPct < 0 || c.Scanner.AlertDrop5mPct < 0 || c.Scanner.AlertVolumeRatio < 0 || c.Scanner.AlertSpreadPct < 0 {
-		return fmt.Errorf("scanner alert thresholds must be >= 0")
+	if err := c.Scanner.Subscriptions.Validate(); err != nil {
+		return err
+	}
+	if err := c.Scanner.ValidateRadar(); err != nil {
+		return err
 	}
 	if err := c.Execution.Validate(); err != nil {
 		return err

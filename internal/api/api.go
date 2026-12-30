@@ -18,6 +18,7 @@ import (
 	"binance-trader/internal/model"
 	"binance-trader/internal/modelsignal"
 	"binance-trader/internal/portfolios"
+	"binance-trader/internal/review"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
 )
@@ -86,6 +87,7 @@ type Server struct {
 	klinesVal     atomic.Value            // klinesBox，按需 K 线拉取（组合根注入当前行情源，原子替换防并发数据竞争）
 	stratStore    strategyx.StrategyStore // 策略定义存储（组合根注入；nil 时策略接口 503）
 	poolHistory   PoolHistoryReader
+	reviewRanges  review.Ranges
 	brokerVal     atomic.Value // execution.Broker，SetBroker 运行时可换（市场切换）
 	e             *echo.Echo
 	feedMode      atomic.Value // string: binance (real market feed)
@@ -97,6 +99,14 @@ type Server struct {
 
 	// OnUniverseRefresh 配置变更后由组合根注入：按新过滤阈值重建监控池。
 	OnUniverseRefresh func()
+
+	// OnRadarUpdate 只替换实时雷达规则，保留订阅、回填和持仓。
+	OnRadarUpdate func()
+	// Reconcile only the optional U-margined book plan after a committed edit.
+	OnSubscriptionsUpdate func()
+
+	// MarketSubscriptions returns the shared public feed plan, without account identifiers.
+	MarketSubscriptions func(activeID string) any
 
 	// OnUniverseSwitch 市场切换回调（组合根负责停旧流、重建通道与发现）。
 	OnUniverseSwitch func(universe string) error
@@ -130,6 +140,9 @@ type klinesBox struct {
 
 // SetKlinesFetcher 注入当前行情源的 K 线拉取器（市场切换重建行情源时组合根同步更新）。
 func (s *Server) SetKlinesFetcher(f KlinesFetcher) { s.klinesVal.Store(klinesBox{f: f}) }
+
+// SetReviewRanges injects the immutable local price ranges before serving requests.
+func (s *Server) SetReviewRanges(r review.Ranges) { s.reviewRanges = r }
 
 func (s *Server) currentKlines() KlinesFetcher {
 	if v := s.klinesVal.Load(); v != nil {
@@ -229,6 +242,17 @@ func (s *Server) buildEcho() *echo.Echo {
 	e.GET("/api/snapshot", s.handleSnapshot)
 	e.GET("/api/symbols", s.handleSymbols)
 	e.GET("/api/radar", s.handleRadar)
+	e.GET("/api/market/subscriptions", func(c echo.Context) error {
+		if s.MarketSubscriptions == nil {
+			return jsonErr(c, http.StatusServiceUnavailable, "行情订阅未就绪")
+		}
+		c.Response().Header().Set("Cache-Control", "no-store")
+		id := "legacy"
+		if s.accounts != nil {
+			id = s.accounts.Active().ID
+		}
+		return c.JSON(http.StatusOK, s.MarketSubscriptions(id))
+	})
 	e.GET("/api/symbols/:symbol/candles", s.handleCandles)
 	e.GET("/api/config", s.handleGetConfig)
 	e.PUT("/api/config", s.handlePutConfig)

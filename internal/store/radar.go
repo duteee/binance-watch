@@ -94,6 +94,7 @@ func (l *RadarLog) Record(ev model.RadarEvent) {
 		l.markets[ev.Universe] = b
 	}
 	ev.Tags = slices.Clone(ev.Tags)
+	ev.Hits = slices.Clone(ev.Hits)
 	b.rows = trimAppend(b.rows, ev)
 	if l.db == nil {
 		b.pending++
@@ -124,6 +125,7 @@ func (l *RadarLog) Recent(universe string, limit int) ([]model.RadarEvent, bool)
 	l.mu.Unlock()
 	for i := range rows {
 		rows[i].Tags = slices.Clone(rows[i].Tags)
+		rows[i].Hits = slices.Clone(rows[i].Hits)
 	}
 	return rows, failed
 }

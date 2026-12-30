@@ -1,6 +1,70 @@
 import type { SeriesMarker, UTCTimestamp } from "lightweight-charts";
-import type { BacktestResult, BtMarker, Candle } from "./types";
-import { TF_SECONDS } from "./timeframes.ts";
+import type { BacktestResult, BtMarker, Candle, Position, TradeRecord } from "./types";
+import { strategyIntervals, TF_SECONDS } from "./timeframes.ts";
+import { tickDecimals } from "./format.ts";
+
+// Pairs that have left the scanner lack a tick size. Ignore floating point noise in feed data.
+export function candlePrecision(bars: Candle[], tick?: number) {
+  if (tick && tick > 0) return tickDecimals(tick);
+  const price = bars.at(-1)?.close;
+  if (!price || price <= 0) return 2;
+  const observed = bars.slice(-30).reduce((n, c) => Math.max(n, tickDecimals(c.close), tickDecimals(c.low)), 2);
+  if (observed <= 8) return observed;
+  return Math.min(12, Math.max(2, 4 - Math.floor(Math.log10(price))));
+}
+
+export type TradePoint = {
+  time: number;
+  price: number;
+  high: number;
+  low: number;
+  side: "B" | "S";
+  leg: "entry" | "exit";
+};
+
+// The ledger records a position's opening time and average cost, not individual add orders.
+export function tradePoints(bars: Candle[], tf: string, records: (Position | TradeRecord)[]): TradePoint[] {
+  const points = new Map<string, TradePoint>();
+  function add(iso: string, price: number, buy: boolean, leg: TradePoint["leg"]) {
+    const sec = Date.parse(iso) / 1000;
+    if (!Number.isFinite(sec) || !(price > 0)) return;
+    let lo = 0, hi = bars.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (bars[mid].ts <= sec) lo = mid + 1;
+      else hi = mid;
+    }
+    const bar = bars[lo - 1];
+    if (!bar || sec >= bar.ts + TF_SECONDS[tf]) return;
+    const side = buy ? "B" : "S";
+    const key = bar.ts + side;
+    if (!points.has(key)) points.set(key, { time: bar.ts, high: bar.high, low: bar.low, price, side, leg });
+  }
+  for (const t of records) {
+    if (t.side !== "LONG" && t.side !== "SHORT") continue;
+    add(t.entryTs, t.entryPrice, t.side === "LONG", "entry");
+    if ("exitTs" in t) add(t.exitTs, t.exitPrice, t.side === "SHORT", "exit");
+  }
+  return [...points.values()].sort((a, b) => a.time - b.time);
+}
+
+export function reviewInterval(trade: TradeRecord, preferred: string) {
+  const seconds = (Date.parse(trade.exitTs) - Date.parse(trade.entryTs)) / 1000;
+  const n = seconds / TF_SECONDS[preferred];
+  if (n >= 8 && n <= 120) return preferred;
+  return strategyIntervals.find(tf => seconds / TF_SECONDS[tf] <= 80) ?? "1w";
+}
+
+// Reserve candles on both sides and enough warmup history for indicators. The API caps each page at 1000.
+export function reviewWindow(trade: TradeRecord, tf: string) {
+  const entry = Date.parse(trade.entryTs), exit = Date.parse(trade.exitTs);
+  if (!(entry > 0 && exit >= entry)) return;
+  const width = TF_SECONDS[tf] * 1000;
+  const span = Math.ceil((exit - entry) / width);
+  const padding = Math.max(24, Math.ceil(span * 0.18));
+  if (span + padding + 1 > 1000) return;
+  return { endTime: exit + padding * width, limit: Math.min(1000, span + padding + 160) };
+}
 
 export function backtestEndNote(result: Pick<BacktestResult, "openAtEnd" | "unclosedPositions">) {
   if (result.unclosedPositions) return "期末缺少行情，持仓按最近收盘价估值，包含未实现盈亏";

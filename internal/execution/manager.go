@@ -347,34 +347,6 @@ func cloneMetrics(in map[string]float64) map[string]float64 {
 	return out
 }
 
-func computeMfeMae(pos model.Position) (mfePct, maePct float64) {
-	if pos.EntryPrice <= 0 {
-		return 0, 0
-	}
-	hi := pos.HighestPrice
-	if hi <= 0 || hi < pos.EntryPrice {
-		hi = pos.EntryPrice
-	}
-	lo := pos.LowestPrice
-	if lo <= 0 || lo > pos.EntryPrice {
-		lo = pos.EntryPrice
-	}
-	if pos.Side == "SHORT" {
-		mfePct = (pos.EntryPrice - lo) / pos.EntryPrice * 100
-		maePct = (pos.EntryPrice - hi) / pos.EntryPrice * 100
-	} else {
-		mfePct = (hi - pos.EntryPrice) / pos.EntryPrice * 100
-		maePct = (lo - pos.EntryPrice) / pos.EntryPrice * 100
-	}
-	if mfePct < 0 {
-		mfePct = 0
-	}
-	if maePct > 0 {
-		maePct = 0
-	}
-	return mfePct, maePct
-}
-
 func (m *Manager) buildTrade(pos model.Position, qty, exitPx, realized float64, exitReason string, exitMetrics map[string]float64, now time.Time) *model.TradeRecord {
 	var gross float64
 	if pos.Side == "SHORT" {
@@ -391,12 +363,11 @@ func (m *Manager) buildTrade(pos model.Position, qty, exitPx, realized float64, 
 	if notional > 0 {
 		pnlPct = realized / notional * 100
 	}
-	mfe, mae := computeMfeMae(pos)
 	holdSec := int64(now.Sub(pos.EntryTS).Seconds())
 	if holdSec < 0 {
 		holdSec = 0
 	}
-	return &model.TradeRecord{
+	tr := &model.TradeRecord{
 		Publication:     &model.ActivityPublication{CaptureFirst: true},
 		ID:              m.tradeSeq.Add(1),
 		Symbol:          pos.Symbol,
@@ -415,18 +386,25 @@ func (m *Manager) buildTrade(pos model.Position, qty, exitPx, realized float64, 
 		Fees:            fees,
 		NetPnL:          realized,
 		PnLPct:          pnlPct,
-		MfePct:          mfe,
-		MaePct:          mae,
 		EntryReason:     pos.EntryReason,
 		ExitReason:      exitReason,
 		Mode:            m.broker.Mode(),
 		EntryMetrics:    cloneMetrics(pos.EntryMetrics),
 		ExitMetrics:     cloneMetrics(exitMetrics),
 	}
+	tr.SetExcursions(pos.ExcursionRange())
+	return tr
 }
 
 func (m *Manager) publishTrade(tr model.TradeRecord, auditKind string, protection []model.Activity) {
 	m.emit("trade", tr)
+	detail := fmt.Sprintf("入场 %.6g → 平仓 %.6g · 净盈亏 %+.2fU (%+.2f%%)", tr.EntryPrice, tr.ExitPrice, tr.NetPnL, tr.PnLPct)
+	if tr.ExcursionSource != "" {
+		detail += fmt.Sprintf(" · MFE %+.2f%% / MAE %.2f%%", tr.MfePct, tr.MaePct)
+		if tr.ExcursionSource == "endpoints" {
+			detail += "（仅开平价）"
+		}
+	}
 	m.recordAudit(model.AuditEvent{
 		TS:         tr.ExitTS,
 		Kind:       auditKind,
@@ -438,7 +416,7 @@ func (m *Manager) publishTrade(tr model.TradeRecord, auditKind string, protectio
 		Qty:        tr.Qty,
 		PnL:        tr.NetPnL,
 		Reason:     tr.ExitReason,
-		Detail:     fmt.Sprintf("入场 %.6g → 平仓 %.6g · 净盈亏 %+.2fU (%+.2f%%) · MFE %+.2f%% / MAE %.2f%%", tr.EntryPrice, tr.ExitPrice, tr.NetPnL, tr.PnLPct, tr.MfePct, tr.MaePct),
+		Detail:     detail,
 		Metrics:    cloneMetrics(tr.ExitMetrics),
 	}, protection)
 }
@@ -650,6 +628,7 @@ func (m *Manager) recordOrder(o model.Order) model.Order {
 // refreshPosition 须持 m.mu 调用：以最新价刷新持仓的现价/峰谷/浮盈，
 // 返回浮盈% 与刷新后的峰谷价（供 trailing 判定用同一时刻快照）。
 func refreshPosition(live *model.Position, cur float64) (pnlPct, hi, lo float64) {
+	live.ObservePrice(cur)
 	live.CurrentPrice = cur
 	if cur > live.HighestPrice {
 		live.HighestPrice = cur

@@ -16,9 +16,11 @@ import (
 	"unicode"
 
 	"github.com/gorilla/websocket"
+
+	"binance-trader/internal/config"
 )
 
-var errStrategySubscription = errors.New("交易所拒绝策略行情订阅")
+var errStrategySubscription = errors.New("交易所拒绝公共行情订阅")
 
 // StrategyQuote is a public exchange observation. Reset invalidates temporal
 // predicates on an interrupted subscription before a new socket can emit.
@@ -239,15 +241,63 @@ func (p quotePlan) consume(raw []byte, universe string, emit func(StrategyQuote)
 	return 0, nil
 }
 
-// Keep active streams on the same socket across monitor pool changes.
 func (f *BinanceFeed) RunStrategyWS(ctx context.Context, demand func() []QuoteSubscription, emit func(StrategyQuote)) {
-	cfg := f.getCfg()
+	f.runQuoteStreams(ctx, f.getCfg(), demand, emit, nil)
+}
+
+// Each socket owns its contract states, including during reconnect backoff.
+// A wire stream can already be live when a second contract starts using it.
+type quoteReadiness struct {
+	notify func(QuoteSubscription, bool)
+	plan   quotePlan
+	ready  map[QuoteSubscription]bool
+}
+
+func (r *quoteReadiness) sync(next quotePlan, subscriptions map[string]int64) {
+	if r == nil {
+		return
+	}
+	for stream, subs := range r.plan {
+		for sub := range subs {
+			if !next[stream][sub] {
+				if r.ready[sub] {
+					r.notify(sub, false)
+				}
+				delete(r.ready, sub)
+			}
+		}
+	}
+	for stream, subs := range next {
+		pending, subscribed := subscriptions[stream]
+		up := subscribed && pending == 0
+		for sub := range subs {
+			if !r.plan[stream][sub] {
+				r.notify(sub, false)
+			}
+			if r.ready[sub] != up {
+				r.notify(sub, up)
+				r.ready[sub] = up
+			}
+		}
+	}
+	r.plan = next
+}
+
+// Keep active streams on the same socket across monitor pool changes.
+func (f *BinanceFeed) runQuoteStreams(ctx context.Context, cfg config.Config, demand func() []QuoteSubscription, emit func(StrategyQuote), onState func(QuoteSubscription, bool)) {
 	universe, base := cfg.Market.Universe, strings.TrimRight(cfg.Binance.WSBase, "/")
+	limit := 256
+	if universe == "options" {
+		// Options counts subscribed streams per connection, not contracts
+		// dispatched from one underlying's @optionTrade stream.
+		limit = 200
+	}
 	type group struct {
 		path    string
 		current quotePlan
 		updates chan quotePlan
 		stop    context.CancelFunc
+		done    chan struct{}
 	}
 	var groups []*group
 	var workers sync.WaitGroup
@@ -293,20 +343,30 @@ func (f *BinanceFeed) RunStrategyWS(ctx context.Context, demand func() []QuoteSu
 				break
 			}
 			i := 0
-			for i < len(next) && (groups[i].path != path || len(next[i]) >= 256) {
+			for i < len(next) && (groups[i].path != path || len(next[i]) >= limit) {
 				i++
 			}
 			if i == len(next) {
 				next = append(next, quotePlan{})
 				child, stop := context.WithCancel(ctx)
-				g := &group{path: path, updates: make(chan quotePlan, 1), stop: stop}
+				g := &group{path: path, updates: make(chan quotePlan, 1), stop: stop, done: make(chan struct{})}
 				groups = append(groups, g)
 				workers.Go(func() {
+					defer close(g.done)
+					var state *quoteReadiness
+					if onState != nil {
+						state = &quoteReadiness{ready: make(map[QuoteSubscription]bool), notify: func(sub QuoteSubscription, ready bool) {
+							if (!ready || child.Err() == nil) && current() {
+								onState(sub, ready)
+							}
+						}}
+						defer state.sync(nil, nil)
+					}
 					f.strategySocket(child, base+path, universe, g.updates, func(q StrategyQuote) {
 						if child.Err() == nil {
 							publish(q)
 						}
-					})
+					}, state)
 				})
 			}
 			next[i][key] = subs
@@ -315,6 +375,10 @@ func (f *BinanceFeed) RunStrategyWS(ctx context.Context, demand func() []QuoteSu
 		for i, g := range groups {
 			if len(next[i]) == 0 {
 				g.stop()
+				if onState != nil {
+					// An old socket must not withdraw a replacement's readiness.
+					<-g.done
+				}
 				g.current.resetMissing(nil, publish)
 				continue
 			}
@@ -344,7 +408,7 @@ func (f *BinanceFeed) RunStrategyWS(ctx context.Context, demand func() []QuoteSu
 	}
 }
 
-func (f *BinanceFeed) strategySocket(ctx context.Context, url, universe string, updates <-chan quotePlan, emit func(StrategyQuote)) {
+func (f *BinanceFeed) strategySocket(ctx context.Context, url, universe string, updates <-chan quotePlan, emit func(StrategyQuote), state *quoteReadiness) {
 	var want quotePlan
 	select {
 	case <-ctx.Done():
@@ -357,11 +421,13 @@ func (f *BinanceFeed) strategySocket(ctx context.Context, url, universe string, 
 		case want = <-updates:
 		default:
 		}
+		state.sync(want, nil)
 		child, stop := context.WithCancel(ctx)
-		conn, err := f.dialWS(child, url)
+		conn, err := f.dialSourceWS(child, url, quoteTrafficSource(want))
 		if err == nil {
 			started := time.Now()
-			want, err = readStrategySocket(child, conn, universe, want, updates, emit)
+			want, err = readStrategySocket(child, conn, universe, want, updates, emit, state)
+			state.sync(want, nil)
 			if time.Since(started) > time.Minute {
 				delay = time.Second
 			}
@@ -373,7 +439,7 @@ func (f *BinanceFeed) strategySocket(ctx context.Context, url, universe string, 
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Warn("策略行情连接中断，正在重新订阅", "market", universe, "subscriptions", len(want), "err", err)
+		slog.Warn("公共行情连接中断，正在重新订阅", "market", universe, "subscriptions", len(want), "err", err)
 		if !waitBackoff(ctx, delay) {
 			return
 		}
@@ -381,7 +447,7 @@ func (f *BinanceFeed) strategySocket(ctx context.Context, url, universe string, 
 	}
 }
 
-func readStrategySocket(ctx context.Context, conn *websocket.Conn, universe string, want quotePlan, updates <-chan quotePlan, emit func(StrategyQuote)) (quotePlan, error) {
+func readStrategySocket(ctx context.Context, conn *websocket.Conn, universe string, want quotePlan, updates <-chan quotePlan, emit func(StrategyQuote), state *quoteReadiness) (quotePlan, error) {
 	defer closeQuiet(conn)
 	stopClose := context.AfterFunc(ctx, func() { closeQuiet(conn) })
 	defer stopClose()
@@ -389,6 +455,9 @@ func readStrategySocket(ctx context.Context, conn *websocket.Conn, universe stri
 	// This goroutine is the only data writer. dialWS uses WriteControl for pings.
 	var id int64
 	pending := map[int64]time.Time{}
+	// Missing = not subscribed, positive = outstanding SUBSCRIBE id,
+	// zero = acknowledged. Late replies cannot revive a withdrawn stream.
+	subscriptions := map[string]int64{}
 	command := func(method string, from, to quotePlan) error {
 		var names []string
 		for key := range to {
@@ -402,6 +471,15 @@ func readStrategySocket(ctx context.Context, conn *websocket.Conn, universe stri
 		slices.Sort(names)
 		id++
 		pending[id] = time.Now()
+		if state != nil {
+			for _, name := range names {
+				if method == "SUBSCRIBE" {
+					subscriptions[name] = id
+				} else {
+					delete(subscriptions, name)
+				}
+			}
+		}
 		if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			return err
 		}
@@ -446,17 +524,19 @@ func readStrategySocket(ctx context.Context, conn *websocket.Conn, universe stri
 		case now := <-check.C:
 			for _, sent := range pending {
 				if now.Sub(sent) > 15*time.Second {
-					return want, errors.New("策略行情订阅确认超时")
+					return want, errors.New("公共行情订阅确认超时")
 				}
 			}
 		case next := <-updates:
 			want.resetMissing(next, emit)
+			state.sync(next, subscriptions)
 			if err := command("UNSUBSCRIBE", next, want); err != nil {
 				return next, err
 			}
 			if err := command("SUBSCRIBE", want, next); err != nil {
 				return next, err
 			}
+			reclassifyQuoteTraffic(conn.NetConn(), next)
 			want = next
 		case m := <-inbox:
 			if m.err != nil {
@@ -466,7 +546,17 @@ func readStrategySocket(ctx context.Context, conn *websocket.Conn, universe stri
 			if err != nil {
 				return want, err
 			}
-			delete(pending, ack)
+			if _, ok := pending[ack]; ok {
+				delete(pending, ack)
+				if state != nil {
+					for name, id := range subscriptions {
+						if id == ack {
+							subscriptions[name] = 0
+						}
+					}
+					state.sync(want, subscriptions)
+				}
+			}
 		}
 	}
 }

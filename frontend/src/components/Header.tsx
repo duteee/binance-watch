@@ -115,7 +115,7 @@ export default function Header({ center, risk }: {
     <header className="terminal-header">
       <div className="terminal-top">
         <button className="terminal-brand flex items-center gap-2 shrink-0 cursor-pointer" aria-label="返回行情工作区" onClick={() => center.open(null)}>
-          <span className="w-6 h-6 bg-accent text-black flex items-center justify-center font-black text-sm">B</span>
+          <img className="w-6 h-6" src="/assets/binance-trader.svg" alt="" />
           <span className="leading-tight text-left">
             <b className="block font-bold text-[13px] tracking-[0.18em]">小盘异动终端</b>
             <span className="block text-[9px] uppercase tracking-[0.22em] text-faint">Binance Trader</span>

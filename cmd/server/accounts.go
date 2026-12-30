@@ -15,6 +15,7 @@ import (
 	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/hedge"
+	"binance-trader/internal/market"
 	"binance-trader/internal/venue"
 )
 
@@ -65,7 +66,7 @@ func (w *watcher) replace(ctx context.Context, mgr *execution.Manager, c config.
 	w.start(ctx, mon)
 }
 
-func startPairs(ctx context.Context, file string, live bool, c config.Config, m *execution.Manager, s *api.Server) (func(), error) {
+func startPairs(ctx context.Context, file string, live bool, c config.Config, m *execution.Manager, s *api.Server, meter *market.TrafficMeter) (func(), error) {
 	if file == "" {
 		if live {
 			return nil, errors.New("未指定独立配对配置")
@@ -135,7 +136,7 @@ func startPairs(ctx context.Context, file string, live bool, c config.Config, m 
 		go func() { defer wg.Done(); mon.Run(sub) }()
 	}
 	wg.Add(1)
-	go func() { defer wg.Done(); service.Run(sub) }()
+	go func() { defer wg.Done(); service.Run(sub, meter) }()
 	slog.Warn("已载入旧账本，仅可退出已有配对仓位", "mode", service.Mode(), "symbols", cfg.Symbols)
 	return func() { cancel(); wg.Wait() }, nil
 }

@@ -66,8 +66,15 @@ func (f *BinanceFeed) tickerCombinedLoop(ctx context.Context, onTick func(model.
 
 // emitTickerMsg 解析组合流的单条 ticker 消息（data 对象优先，其次数组/单对象，兼容不同端点形态）。
 func (f *BinanceFeed) emitTickerMsg(data []byte, onTick func(model.Tick)) {
-	now := time.Now()
+	f.emitTickerMsgAt(data, time.Now(), onTick)
+}
+
+func (f *BinanceFeed) emitTickerMsgAt(data []byte, now time.Time, onTick func(model.Tick)) {
 	forEachCombinedMsg(data,
 		func(m tickerMsg) bool { return m.Symbol != "" },
-		func(m tickerMsg) { f.emitTicker(m, now, onTick) })
+		func(m tickerMsg) {
+			if m.Event > 0 && !staleMarketTime(m.Event, now) {
+				f.emitTicker(m, now, onTick)
+			}
+		})
 }

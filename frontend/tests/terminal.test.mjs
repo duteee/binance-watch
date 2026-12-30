@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { onlineManager } from "@tanstack/react-query";
 import { createTerminalClient } from "../src/lib/queryClient.ts";
 import { api, APIError, hasControlToken, setControlToken } from "../src/lib/api.ts";
@@ -9,10 +11,47 @@ import { connectTerminal } from "../src/lib/ws.ts";
 import { useStore } from "../src/lib/store.ts";
 import { useLogStore } from "../src/lib/logStore.ts";
 
+test("frontend actions use themed dialogs instead of browser popups", () => {
+  const src = join(import.meta.dirname, "../src");
+  for (const file of readdirSync(src, { recursive: true })) {
+    if (!/\.[jt]sx?$/.test(file)) continue;
+    const code = readFileSync(join(src, file), "utf8");
+    assert.doesNotMatch(code, /\b(?:alert|prompt|confirm)\s*(?:\?\.)?\s*\(/, file);
+  }
+});
+
 const frame = (universe, price, second) => ({
   status: { universe, ts: "2026-01-01T00:00:0" + second + "Z" },
   symbols: [{ symbol: "BTCUSDT", price }],
   positions: [{ symbol: "BTCUSDT", entryPrice: price }],
+});
+
+test("ledger review survives pool refresh without changing live selection and clears on navigation", (t) => {
+  accountSession(t);
+  const { pushSnapshot, reviewTrade, select } = useStore.getState();
+  const trade = { id: 1, symbol: "OLDUSDT", universe: "spot" };
+  pushSnapshot(frame("spot", 1, 1));
+  reviewTrade(trade);
+  pushSnapshot(frame("spot", 2, 2));
+  const first = useStore.getState().review;
+  assert.equal(first.trade.symbol, "OLDUSDT");
+  assert.equal(useStore.getState().selected, "BTCUSDT");
+  reviewTrade(trade);
+  assert.notEqual(useStore.getState().review, first);
+  select("BTCUSDT");
+  assert.equal(useStore.getState().review, undefined);
+  reviewTrade(trade, true);
+  pushSnapshot(frame("futures", 3, 3));
+  assert.equal(useStore.getState().review, undefined);
+});
+
+test("journal backfill enriches the same closed trade and keeps newer socket records", t => {
+  accountSession(t);
+  useStore.setState({ trades: [{ id: 8 }, { id: 7, mfePct: 0, maePct: 0 }] });
+  useStore.getState().setTrades([{ id: 7, mfePct: 8, maePct: -2, excursionSource: "klines" }]);
+  const rows = useStore.getState().trades;
+  assert.deepEqual(rows.map(t => t.id), [8, 7]);
+  assert.equal(rows[1].excursionSource, "klines");
 });
 
 function accountSession(t) {
@@ -408,6 +447,10 @@ test("cleanup cancels reconnects, late fallback cannot overwrite WS, reconnect m
   };
   const oldSocket = globalThis.WebSocket;
   globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 0;
+    sent = [];
+    send(message) { this.sent.push(JSON.parse(message)); }
     constructor() { sockets.push(this); }
     close() { this.onclose(); }
     sendEvent(type, data) { this.onmessage({ data: JSON.stringify({ type, data }) }); }
@@ -424,14 +467,25 @@ test("cleanup cancels reconnects, late fallback cannot overwrite WS, reconnect m
   assert.equal(timers.size, 0);
   const stop = connectTerminal();
   runTimeout(500);
+  useStore.setState({ selected: "", status: null });
+  sockets[1].readyState = 1;
   sockets[1].onopen();
   sockets[1].sendEvent("snapshot", frame("spot", 90, 4));
   pending.resolve(frame("spot", 10, 5));
   await Promise.resolve();
   assert.equal(useStore.getState().symbols[0].price, 90);
+  assert.deepEqual(sockets[1].sent, []);
+  sockets[1].sendEvent("snapshot", frame("futures", 90, 5));
+  sockets[1].sendEvent("snapshot", frame("futures", 90, 6));
+  useStore.getState().select("ETHUSDT");
+  assert.deepEqual(sockets[1].sent, [{ type: "view", symbol: "BTCUSDT" }, { type: "view", symbol: "ETHUSDT" }]);
   sockets[1].close();
   runTimeout(1000);
+  sockets[2].readyState = 1;
   sockets[2].onopen();
+  assert.deepEqual(sockets[2].sent, [{ type: "view", symbol: "ETHUSDT" }]);
+  sockets[2].sendEvent("snapshot", frame("spot", 90, 7));
+  assert.deepEqual(sockets[2].sent.at(-1), { type: "view", symbol: "" });
   sockets[2].sendEvent("order", { id: 3 });
   sockets[1].sendEvent("order", { id: 4 });
   await Promise.resolve();

@@ -490,6 +490,9 @@ func TestTradeRecordMfeMaeAndAuditTrail(t *testing.T) {
 	tr := trades[0]
 	approx(t, "mfePct", tr.MfePct, 10)
 	approx(t, "maePct", tr.MaePct, -5)
+	if tr.ExcursionSource != "tracked" {
+		t.Fatal("lost observed price range", tr)
+	}
 	if tr.EntryMetrics["ma5"] != 100.5 || tr.ExitMetrics["ma10"] != 105 || tr.StrategyName != "异动策略" {
 		t.Fatalf("unexpected trade review metadata/metrics: %+v", tr)
 	}

@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import Header from "./components/Header";
 import DockWorkspace from "./components/DockWorkspace";
+import { OpenRadar } from "./components/RadarLinks";
 import Footer from "./components/Footer";
 import { useControlCenter } from "./components/useControlCenter";
 import { useRiskActions } from "./components/useRiskActions";
@@ -34,7 +35,9 @@ export default function App() {
     >
       <Header center={center} risk={risk} />
       <main className="flex-1 min-h-0 min-w-0 p-2">
-        <DockWorkspace />
+        <OpenRadar.Provider value={field => center.open("radar", field)}>
+          <DockWorkspace />
+        </OpenRadar.Provider>
       </main>
       <Footer />
     </div>

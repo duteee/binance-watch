@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import {
-  Activity, ArrowLeftRight, Bell, Globe2, LayoutDashboard, Monitor, Radar,
+  Activity, ArrowLeftRight, Bell, ChartColumn, Globe2, LayoutDashboard, Monitor, Radar, Radio,
   Settings2, Shield, ShieldCheck, SlidersHorizontal, Unplug, UserRound, KeyRound, X, type LucideIcon,
 } from "lucide-react";
 import Authorization from "./Authorization";
@@ -27,7 +27,9 @@ const tabs: Record<CenterPage, [string, LucideIcon]> = {
   drills: ["故障演练", Unplug],
   worker: ["存量退出", Activity],
   market: ["监控池", Globe2],
-  scanner: ["扫描与提醒", Radar],
+  scanner: ["行情统计", ChartColumn],
+  subscriptions: ["行情订阅", Radio],
+  radar: ["异动雷达", Radar],
   appearance: ["界面外观", Monitor],
   notifications: ["消息通知", Bell],
 };
@@ -100,7 +102,7 @@ export default function ControlWorkspace({ center: c, risk, liveCount, shortcuts
         {status && <nav className="cc-nav" aria-label={title + "导航"}>
           {settings ? <>
             <small>安全与权限</small>{tab("access")}
-            <small>全账户共享</small>{tab("market")}{tab("scanner")}
+            <small>全账户共享</small>{tab("market")}{tab("scanner")}{tab("subscriptions")}{tab("radar")}
             <small>当前账户</small>{tab("notifications")}
             <small>本机偏好</small>{tab("appearance")}
           </> : <>
@@ -110,11 +112,11 @@ export default function ControlWorkspace({ center: c, risk, liveCount, shortcuts
             <small>辅助</small>
             {tab("drills")}
           </>}
-          <p>{settings ? "监控池和扫描规则全账户共享。消息订阅只对当前账户生效。" : "风控与执行参数仅影响当前账户。其他账户的限额和仓位独立管理。"}</p>
+          <p>{settings ? "监控池、行情统计、行情订阅和异动雷达全账户共享。消息通知只对当前账户生效。" : "风控与执行参数仅影响当前账户。其他账户的限额和仓位独立管理。"}</p>
         </nav>}
         <div className="cc-body">
-          {c.dirty && draftPage && !["limits", "manual", "execution", "market", "scanner"].includes(page) &&
-            <div className="cc-alert">还有未保存的修改<button onClick={() => c.open(draftPage)}>返回草稿</button></div>}
+          {c.dirty && draftPage && !["limits", "manual", "execution", "market", "scanner", "radar", "subscriptions"].includes(page) &&
+            <div className="cc-alert">还有未保存的修改<button onClick={() => c.open(draftPage, c.draft?.lastKey)}>返回草稿</button></div>}
           {body()}
         </div>
       </div>

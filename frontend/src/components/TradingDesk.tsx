@@ -185,13 +185,13 @@ export default function TradingDesk({
             ))}
           </div>
           {u === "p2p" && d.markets.includes(u) ? (
-            <P2PPanel d={d} confirm={confirmAction} />
+            <P2PPanel d={d} requestConfirm={confirmAction} />
           ) : (
             <div className="td-layout">
               {!d.markets.includes(u) ? (
                 <p className="text-warn">当前环境不提供此品种，请选择其他市场。</p>
               ) : u === "convert" ? (
-                <ConvertPanel d={d} confirm={confirmAction} />
+                <ConvertPanel d={d} requestConfirm={confirmAction} />
               ) : (
                 <Form
                   key={u + target.symbol + (close?.entryClientId ?? "")}
@@ -199,7 +199,7 @@ export default function TradingDesk({
                   start={target}
                   closing={close}
                   reset={() => open(u, target.symbol)}
-                  confirm={confirmAction}
+                  requestConfirm={confirmAction}
                 />
               )}
               <div className="min-w-0">
@@ -479,10 +479,10 @@ export default function TradingDesk({
   );
 }
 
-type PanelProps = { d: Portfolio; confirm: Confirm };
+type PanelProps = { d: Portfolio; requestConfirm: Confirm };
 function Form({
   d,
-  confirm,
+  requestConfirm,
   start,
   closing,
   reset,
@@ -561,7 +561,7 @@ function Form({
       borrow ? "允许自动借币并产生利息" : "",
       local ? "由本机监控触发，服务停止期间无法执行" : "",
     ].filter(Boolean);
-    confirm({ text: detail.join(" · "), run: async () => outcome(await trading.submit(t)) });
+    requestConfirm({ text: detail.join(" · "), run: async () => outcome(await trading.submit(t)) });
   };
   return (
     <form
@@ -663,7 +663,7 @@ function Form({
             variant="outline"
             disabled={!book || Number(lev) < 1}
             onClick={() =>
-              confirm({
+              requestConfirm({
                 text: "调整 " + symbol + " 合约杠杆至 " + lev + " 倍，可能影响整个合约的保证金要求。",
                 run: async () => {
                   await trading.leverage(d.mode, u, symbol, Number(lev), portfolio);
@@ -759,7 +759,7 @@ function Field({ name, value, set }: { name: string; value: string; set: (s: str
   );
 }
 
-function ConvertPanel({ d, confirm }: PanelProps) {
+function ConvertPanel({ d, requestConfirm }: PanelProps) {
   const [from, setFrom] = useState("USDT"),
     [to, setTo] = useState("BTC"),
     [amount, setAmount] = useState("");
@@ -809,7 +809,7 @@ function ConvertPanel({ d, confirm }: PanelProps) {
             type="button"
             disabled={time <= 0 || blocked}
             onClick={() =>
-              confirm({
+              requestConfirm({
                 text: "使用 " + q.fromAmount + " " + from + " 兑换 " + q.toAmount + " " + to,
                 run: async () => {
                   setQuote(null);

@@ -77,14 +77,16 @@ func (s *Server) handlePutConfig(c echo.Context) error {
 	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
-	updated, err := s.applySettingsIfCurrent(patch, c.Request().Header.Get("If-Match"))
+	updated, refreshStatus, err := s.applySettingsIfCurrent(patch, c.Request().Header.Get("If-Match"))
 	if errors.Is(err, errStaleSettings) {
 		return jsonErr(c, http.StatusPreconditionFailed, err.Error())
 	}
 	if err != nil {
 		return jsonErr(c, http.StatusBadRequest, err.Error())
 	}
-	s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
+	if refreshStatus {
+		s.hub.BroadcastEvent("status", s.Status(c.Request().Context()))
+	}
 	c.Response().Header().Set("ETag", settingsTag(updated))
 	return c.JSON(http.StatusOK, publicConfig(updated))
 }
@@ -230,7 +232,11 @@ func (s *Server) handleSignals(c echo.Context) error {
 
 func (s *Server) handleTrades(c echo.Context) error {
 	if as, ok := s.journal().(store.AuditStore); ok {
-		return c.JSON(http.StatusOK, as.LoadRecentTrades(queryLimit(c, 200)))
+		rows := as.LoadRecentTrades(queryLimit(c, 200))
+		for i := range rows {
+			s.reviewRanges.Apply(&rows[i])
+		}
+		return c.JSON(http.StatusOK, rows)
 	}
 	return c.JSON(http.StatusOK, []model.TradeRecord{})
 }
@@ -273,7 +279,7 @@ var upgrader = websocket.Upgrader{
 	ReadBufferSize: 1024, WriteBufferSize: 4096,
 }
 
-// handleWS 单向推送连接：解包 ResponseWriter 后升级，存活期间只读客户端消息，断开即注销。
+// handleWS 行情推送连接。仅接受当前浏览标的提示，断开即注销。
 func (s *Server) handleWS(c echo.Context) error {
 	// Echo 的 ResponseWriter 需解包到真实连接才能 Hijack 升级 WebSocket。
 	w := c.Response().Writer
@@ -287,6 +293,7 @@ func (s *Server) handleWS(c echo.Context) error {
 	}
 	client := s.hub.Register(wsConn)
 	defer s.hub.Unregister(client)
+	wsConn.SetReadLimit(1024)
 	// 立即向新连接下发一次全量快照（旧实现误用 BroadcastEvent 广播全场，每次新连接都扰动所有客户端）。
 	func() {
 		s.accountGate.RLock()
@@ -301,8 +308,12 @@ func (s *Server) handleWS(c echo.Context) error {
 		client.sendEvent(targets)
 	}()
 	for {
-		if _, _, err := wsConn.ReadMessage(); err != nil {
+		kind, data, err := wsConn.ReadMessage()
+		if err != nil {
 			return nil
+		}
+		if kind == websocket.TextMessage {
+			s.hub.recordView(client, data)
 		}
 	}
 }

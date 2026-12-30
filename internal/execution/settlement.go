@@ -258,6 +258,9 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 			realized = m.ledger.SettlePartial(sym, pos.Side, q, pos.EntryPrice, px)
 			pos.Qty = remainingQty(pos.Qty, q)
 			pos.Reduced = true
+			// The reduction is also an observed price for the remaining lots.
+			// Keep the existing trailing-stop and valuation inputs unchanged.
+			pos.ObservePrice(px)
 			if in.ScaleOutStep > 0 {
 				// Publish a fresh slice: Positions and RiskSnapshot hand out value copies.
 				pos.ScaleOutSteps = append(slices.Clone(pos.ScaleOutSteps), in.ScaleOutStep)
@@ -272,6 +275,10 @@ func (m *Manager) settle(ctx context.Context, in model.OrderIntent, o model.Orde
 		}
 		trade = m.buildTrade(before, q, px, realized, in.Reason, metrics, o.TS)
 		trade.Universe = in.Universe
+		if in.Kind == "IMPORT" {
+			// Local observations may postdate this externally executed exit.
+			trade.SetExcursions(0, 0)
+		}
 	}
 	protect := pos != nil && pos.StrategyID == "" && (pos.TPPrice > 0 || pos.SLPrice > 0)
 	var snapshot model.Position

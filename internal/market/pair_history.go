@@ -16,12 +16,12 @@ type PairHistory struct {
 	futures, spot *BinanceFeed
 }
 
-func NewPairHistory(policy network.Policy) *PairHistory {
+func NewPairHistory(policy network.Policy, meter *TrafficMeter) *PairHistory {
 	feed := func(market string) *BinanceFeed {
 		cfg := config.Default()
 		cfg.Market.Universe = market
 		cfg.Binance.APIBase, cfg.Binance.WSBase = config.UniverseBases(market)
-		return newBinanceFeed(cfg, policy.Transport(false))
+		return newMeteredFeed(cfg, policy.Transport(false), meter)
 	}
 	return &PairHistory{futures: feed("futures"), spot: feed("spot")}
 }

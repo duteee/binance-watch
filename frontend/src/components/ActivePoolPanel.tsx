@@ -1,15 +1,18 @@
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Flame, Radar } from "lucide-react";
+import { Flame, Radar, SlidersHorizontal } from "lucide-react";
 import { api } from "../lib/api";
+import { radarConfig } from "../lib/settings";
+import { formatSpread, formatVolumeRatio, optionVolumeNote, radarFeedNote } from "../lib/radar";
 import { fmtPct, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTime } from "../lib/format";
 import { useStore } from "../lib/store";
 import { Badge } from "./ui/badge";
+import { OpenRadar, RadarLinks } from "./RadarLinks";
 import { cn } from "../lib/utils";
-import type { RadarReading } from "../lib/types";
+import type { RadarReading, Snapshot } from "../lib/types";
 
 type FilterMode = "all" | "strategy" | "radar" | "history";
-type RadarRow = RadarReading & { symbol: string; price: number; tickSize?: number };
+type RadarRow = RadarReading & Pick<Snapshot, "symbol" | "price" | "tickSize" | "optionRadarVolumeStatus">;
 
 // 策略状态和异动均由后端产生。客户端只做选择、排序和展示。
 export default function ActivePoolPanel() {
@@ -18,9 +21,15 @@ export default function ActivePoolPanel() {
   const selected = useStore((s) => s.selected);
   const select = useStore((s) => s.select);
   const [mode, setMode] = useState<FilterMode>("all");
+  const openRadar = useContext(OpenRadar);
 
   const universe = useStore((s) => s.status?.universe ?? "");
   const connected = useStore((s) => s.wsConnected);
+  const config = useQuery({ queryKey: ["config"], queryFn: api.config, enabled: mode === "radar", refetchInterval: 5000 });
+  const radar = config.data?.scanner && radarConfig(config.data.scanner);
+  const recoveryNote = (mode === "all" || mode === "radar") && optionVolumeNote(universe, symbols);
+  const feedNote = mode === "radar" && radar && radarFeedNote(universe, radar, config.data?.scanner.subscriptions);
+  const paused = radar && (!radar.enabled || !(radar.riseEnabled || radar.dropEnabled || radar.volumeEnabled || radar.spreadEnabled));
   const history = useQuery({
     queryKey: ["radar", universe, connected],
     queryFn: ({ signal }) => api.radar(universe, signal),
@@ -35,25 +44,21 @@ export default function ActivePoolPanel() {
     const hits: RadarRow[] = [];
     for (const s of symbols) {
       if (s.radar?.tags.length) {
-        hits.push({ ...s.radar, symbol: s.symbol, price: s.price, tickSize: s.tickSize });
+        hits.push({ ...s.radar, symbol: s.symbol, price: s.radar.referencePrice ?? s.price, tickSize: s.tickSize, optionRadarVolumeStatus: s.optionRadarVolumeStatus });
       }
     }
     return hits.sort((a, b) => Math.abs(b.change1mPct) - Math.abs(a.change1mPct));
   }, [symbols]);
-  const otherHits = useMemo(() => {
-    const active = new Set(activeTargets.map((t) => t.symbol));
-    return radarHits.filter((s) => !active.has(s.symbol));
-  }, [activeTargets, radarHits]);
-  const rows = mode === "history" ? history.data?.events ?? [] : mode === "all" ? otherHits : radarHits;
+  const rows: RadarRow[] = mode === "history" ? history.data?.events ?? [] : radarHits;
   const showStrategy = mode === "all" || mode === "strategy";
   const showRadar = mode !== "strategy";
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-panel">
+    <div className="flex h-full min-h-0 flex-col bg-panel" data-radar-panel>
       <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-line px-2 py-1">
         <div className="flex flex-wrap items-center gap-0.5">
           {([
-            ["all", `全部 (${activeTargets.length + otherHits.length})`],
+            ["all", `全部 (${activeTargets.length + radarHits.length})`],
             ["strategy", `策略池 (${activeTargets.length})`],
             ["radar", `实时异动 (${radarHits.length})`],
             ["history", "历史"],
@@ -71,9 +76,15 @@ export default function ActivePoolPanel() {
             </button>
           ))}
         </div>
+        <button type="button" className="p-1 shrink-0 text-muted hover:text-accent cursor-pointer"
+          aria-label="设置异动雷达" title="设置异动雷达 · 全账户共享" aria-haspopup="dialog" onClick={() => openRadar()}>
+          <SlidersHorizontal size={14} />
+        </button>
       </div>
 
       <div key={mode} className="min-h-0 flex-1 overflow-auto divide-y divide-line">
+        {recoveryNote ? <div className="px-2 py-1.5 text-[10px] text-warn" role="status">{recoveryNote}</div>
+          : feedNote && <div className="px-2 py-1.5 text-[10px] text-muted">{feedNote}</div>}
         {mode === "history" && (
           <div className="px-2 py-1.5 text-[10px] text-faint">
             <span>后端记录 · 当前市场最近 200 条 · UTC+8</span>
@@ -87,6 +98,7 @@ export default function ActivePoolPanel() {
         )}
         {showStrategy && activeTargets.length > 0 ? (
           <div className="divide-y divide-line">
+            {mode === "all" && <div className="text-[10px] text-faint px-2 py-1">当前账户 · 策略池</div>}
             {activeTargets.map((t) => {
               const isSel = t.symbol === selected;
               const tick = tickOf.get(t.symbol);
@@ -146,47 +158,42 @@ export default function ActivePoolPanel() {
 
         {showRadar && rows.length > 0 ? (
           <div className="divide-y divide-line">
+            {mode === "all" && <div className="text-[10px] text-faint px-2 py-1">共享行情 · 实时异动</div>}
             {rows.map((snap, i) => {
               const available = tickOf.has(snap.symbol);
               const isSel = snap.symbol === selected;
               return (
-                <button
+                <div
                   key={mode === "history" ? snap.ts + "|" + snap.symbol + "|" + i : snap.symbol}
-                  disabled={!available}
-                  type="button"
-                  onClick={() => select(snap.symbol)}
                   className={cn(
-                    "w-full text-left px-2 py-1.5 border-l-2 enabled:hover:bg-panel2 enabled:cursor-pointer",
+                    "w-full text-left px-2 py-1.5 border-l-2 hover:bg-panel2",
                     isSel ? "border-l-accent bg-panel2" : "border-l-transparent"
                   )}
                 >
-                  <div className="flex items-center justify-between gap-1.5">
+                  <button disabled={!available} type="button" onClick={() => select(snap.symbol)}
+                    className="flex w-full items-center justify-between gap-1.5 enabled:cursor-pointer hover:text-accent">
                     <span className="flex items-center gap-1 min-w-0">
                       <Radar className="w-3 h-3 text-warn shrink-0" />
                       <span className="text-[12px] font-semibold text-body truncate">{fmtSymbol(snap.symbol)}</span>
                     </span>
-                    <span className="flex flex-wrap justify-end gap-1">
-                      {snap.tags.map((tag) => (
-                        <Badge key={tag} tone={tag.includes("跌") ? "down" : "warn"}>{tag}</Badge>
-                      ))}
-                    </span>
-                  </div>
+                    <span className="text-[11px] tabular-nums font-medium">{fmtPriceTick(snap.price, snap.tickSize)}</span>
+                  </button>
                   {mode === "history" && (
                     <div className="mt-0.5 text-[10px] tabular-nums text-faint">
                       {fmtTaipeiDate(Date.parse(snap.ts) / 1000)} {fmtTime(snap.ts)}
                       {!available && " · 已移出监控池"}
                     </div>
                   )}
-                  <div className="mt-0.5 flex flex-wrap items-center justify-between text-[10px] text-muted tabular-nums">
+                  <RadarLinks reading={snap} />
+                  {!snap.hits?.length && <div className="mt-1 text-[10px] text-muted tabular-nums">
                     <span>
-                      1m <span className={snap.change1mPct >= 0 ? "text-up" : "text-down"}>{fmtPct(snap.change1mPct)}</span>
-                      {" · "}5m <span className={snap.change5mPct >= 0 ? "text-up" : "text-down"}>{fmtPct(snap.change5mPct)}</span>
-                      {" · "}量比 {snap.volumeRatio.toFixed(1)}x
-                      {snap.tags.includes("价差异动") && <> · 价差 {snap.spreadPct.toFixed(2)}%</>}
+                      1 分钟 {fmtPct(snap.change1mPct)} · 5 分钟 {fmtPct(snap.change5mPct)}
+                      {" · "}量比 {formatVolumeRatio({ volumeRatio: snap.volumeRatio, optionVolumeStatus: snap.optionRadarVolumeStatus }, 1)}
+                      {snap.tags.includes("价差异动") && <> · 价差 {formatSpread(snap)}</>}
                     </span>
-                    <span className="text-body font-medium">{fmtPriceTick(snap.price, snap.tickSize)}</span>
-                  </div>
-                </button>
+                    {mode === "history" && <div className="text-faint">旧记录未保存触发阈值</div>}
+                  </div>}
+                </div>
               );
             })}
           </div>
@@ -194,7 +201,9 @@ export default function ActivePoolPanel() {
 
         {mode !== "history" && !((showStrategy && activeTargets.length) || (showRadar && rows.length)) ? (
           <div className="px-3 py-5 text-center text-[11px] leading-relaxed text-faint">
-            {mode === "radar" ? "当前没有正在触发的异动，可在「历史」回看。" : "当前暂无活跃目标。"}
+            {mode !== "radar" ? "当前暂无活跃目标。" : paused
+              ? <button className="text-accent cursor-pointer" onClick={() => openRadar()}>异动雷达已关闭 · 前往设置</button>
+              : "当前没有正在触发的异动，可在「历史」回看。"}
           </div>
         ) : null}
       </div>

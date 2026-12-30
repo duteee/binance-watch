@@ -10,6 +10,8 @@
     "minQuoteVolume24h": 0,
     "maxSymbols": 0,
     "excludeStable": true,
+    "excludeSymbols": [],
+    "includeSymbols": [],
     "refreshIntervalSec": 300,
     "wsCompression": true
   },
@@ -23,22 +25,26 @@
     "cooldownMin": 10
   },
   "risk": {
+    "maxGrossPct": 0,
+    "maxDrawdownPct": 0,
     "capitalUsdt": 100,
     "maxOrderUsdt": 2000,
     "maxOpenPositions": 5,
     "dailyLossLimitUsdt": 3000,
+    "dailyLossLimitPct": 0,
+    "maxSpreadPct": 0,
     "takeProfitPct": 8,
     "stopLossPct": 4,
     "trailingStopPct": 3
   },
   "execution": {
     "mode": "paper",
-    "orderType": "MARKET"
+    "orderType": "MARKET",
+    "maxSlippageBps": 0
   },
   "binance": {
-    "liveTrading": false,
     "multiMarket": true,
-    "portfolioMargin": false,
+    "liveTrading": false,
     "apiKeyEnv": "BINANCE_API_KEY",
     "apiSecretEnv": "BINANCE_API_SECRET",
     "weightLimitPerMin": 1200,
@@ -61,8 +67,22 @@
     "alertDrop5mPct": 4,
     "alertVolumeRatio": 5,
     "alertSpreadPct": 1.5,
+    "radar": {
+      "enabled": true,
+      "riseEnabled": true,
+      "dropEnabled": true,
+      "volumeEnabled": true,
+      "spreadEnabled": true,
+      "riseWindowSec": 60,
+      "dropWindowSec": 300,
+      "volumeWindowSec": 60,
+      "volumeBaselineMin": 60,
+      "volumeMinRisePct": 5,
+      "riseCooldownSec": 0,
+      "dropCooldownSec": 0,
+      "volumeCooldownSec": 0,
+      "spreadCooldownSec": 0
+    },
     "showChange24h": false
-  },
-  "feedModeEffective": "binance",
-  "universeType": "futures"
+  }
 }

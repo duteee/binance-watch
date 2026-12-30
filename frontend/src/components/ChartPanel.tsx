@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { formatSpread, formatVolumeRatio, spreadHint, volumeStatusHint } from "../lib/radar";
 import { useQuery } from "@tanstack/react-query";
 import { Check, ChevronDown, ChevronRight, Download, Flame, Plus, RotateCcw, Ruler, Trash2, X } from "lucide-react";
 import {
   CandlestickSeries, createChart, createSeriesMarkers, HistogramSeries, LineSeries, LineStyle, TickMarkType,
-  type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp,
+  type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import { api } from "../lib/api";
 import { MarketSnapshotPanel } from "./MarketSnapshotPanel";
-import { backtestEndNote, backtestRange, BT_RANGE_OPTS, chartPaneSizes, mapBtMarkers, MAX_BARS, mergePage, type BtRangeKey, type CandleWindow } from "../lib/chartData";
+import { backtestEndNote, backtestRange, BT_RANGE_OPTS, candlePrecision, chartPaneSizes, mapBtMarkers, MAX_BARS, mergePage, reviewInterval, reviewWindow, tradePoints, type BtRangeKey, type CandleWindow } from "../lib/chartData";
+import { tradePins } from "../lib/tradePins";
+import { marketLabels, modeLabels } from "../lib/trading";
+import { tradeLegs, tradeTime } from "../lib/tradeMetrics";
 import { TF_SECONDS } from "../lib/timeframes";
 import { needsReplay } from "../lib/eventReplay";
-import { fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTick, fmtUsdt, fmtVol, tickDecimals } from "../lib/format";
+import { fmtPct, fmtPrice, fmtPriceTick, fmtSymbol, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTick, fmtUsdt, fmtVol } from "../lib/format";
 import type { BtActivation, BtTrade, Candle } from "../lib/types";
 import { atr as calcAtr, bollinger as calcBollinger, kdj as calcKdj, macd as calcMacd, smaSeries, smaValues } from "../lib/indicators";
 import { useStore } from "../lib/store";
@@ -32,14 +36,6 @@ import { cn } from "../lib/utils";
 
 const EMPTY_CANDLES: Candle[] = [];
 
-const UNIVERSE_LABEL: Record<string, string> = {
-  spot: "现货",
-  futures: "U本位",
-  coinm: "币本位",
-  options: "期权",
-  margin: "杠杆",
-};
-
 function toLocalInputVal(ms: number): string {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
@@ -54,7 +50,7 @@ function parseLocalInputSec(s: string): number {
 
 // 统一时间周期：全部走同一 K 线接口（按市场端点拉取）。limit 为首屏条数，
 // 也是向左滑动到已加载边缘时一次向前翻页的条数（后端单次上限 1000）。
-type Tf = "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
+type Tf = "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "6h" | "12h" | "1d" | "1w";
 
 const TF_CONFIG: Record<Tf, { limit: number; refetchMs: number }> = {
   "1m": { limit: 1000, refetchMs: 5000 },
@@ -63,14 +59,18 @@ const TF_CONFIG: Record<Tf, { limit: number; refetchMs: number }> = {
   "15m": { limit: 480, refetchMs: 30000 },
   "30m": { limit: 360, refetchMs: 30000 },
   "1h": { limit: 240, refetchMs: 60000 },
+  "2h": { limit: 200, refetchMs: 120000 },
   "4h": { limit: 180, refetchMs: 120000 },
-  "1d": { limit: 120, refetchMs: 300000 }
+  "6h": { limit: 180, refetchMs: 180000 },
+  "12h": { limit: 160, refetchMs: 300000 },
+  "1d": { limit: 120, refetchMs: 300000 },
+  "1w": { limit: 120, refetchMs: 300000 }
 };
 
 // 可见范围左边缘在多少根以内视为「滑到已加载数据的开头」，触发向前加载一页。
 const LOAD_OLDER_THRESHOLD = 10;
 
-const TF_LIST: Tf[] = ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"];
+const TF_LIST = Object.keys(TF_CONFIG) as Tf[];
 const HOTKEY_TFS: Tf[] = ["1m", "5m", "15m", "1h", "1d"];
 
 interface MaItem {
@@ -130,7 +130,7 @@ function fmtAxisTick(tsSec: number, tickMarkType: TickMarkType): string {
 }
 
 function fmtHoverTime(tsSec: number, tf: Tf): string {
-  return tf === "1d" ? fmtTaipeiDate(tsSec) : fmtTaipeiFull(tsSec);
+  return TF_SECONDS[tf] >= 86400 ? fmtTaipeiDate(tsSec) : fmtTaipeiFull(tsSec);
 }
 
 interface HoverInfo {
@@ -171,28 +171,44 @@ function loadBoolPref(key: string, def: boolean): boolean {
   }
 }
 
-export default function ChartPanel({ embedded }: { embedded?: boolean } = {}) {
+export default function ChartPanel({ embedded, popup = false }: { embedded?: boolean; popup?: boolean } = {}) {
   const universe = useStore((s) => s.status?.universe ?? "");
-  // Recreate chart series and outstanding pagination for each market.
-  return <MarketChart key={universe} universe={universe} embedded={embedded} />;
+  const review = useStore((s) => s.review);
+  if (!!review?.popup !== popup) return null;
+  // Isolate historical windows from live pagination, saved backtest state and delayed responses.
+  return <MarketChart key={universe + "|" + (review?.trade.id ?? "live")} universe={universe} embedded={embedded} />;
 }
 
 function MarketChart({ universe, embedded }: { universe: string; embedded?: boolean }) {
-  const selected = useStore((s) => s.selected);
-  const snap = useStore((s) => s.symbols.find((x) => x.symbol === s.selected));
-  const activeTargets = useStore((s) => s.activeTargets);
+  const review = useStore((s) => s.review);
+  const trade = review?.trade;
+  const exitReview = useStore((s) => s.reviewTrade);
+  const selected = useStore((s) => trade?.symbol ?? s.selected);
+  const snap = useStore((s) => trade ? undefined : s.symbols.find((x) => x.symbol === s.selected));
+  const trades = useStore((s) => trade ? undefined : s.trades);
+  const mode = useStore((s) => s.status?.execMode);
+  const activeTargets = useStore((s) => trade ? undefined : s.activeTargets);
   const [tf, setTfState] = useState<Tf>(() => {
+    let preferred: Tf = "15m";
     try {
       const v = localStorage.getItem("bt-chart-tf") as Tf | null;
-      return v && v in TF_CONFIG ? v : "15m";
-    } catch { return "15m"; }
+      if (v && TF_LIST.includes(v)) preferred = v;
+    } catch { /* ignore */ }
+    return trade ? reviewInterval(trade, preferred) as Tf : preferred;
   });
+  const history = trade && reviewWindow(trade, tf);
+  const reviewError = trade?.universe && trade.universe !== universe
+    ? `交易市场不匹配，请切换至${marketLabels[trade.universe] ?? trade.universe}市场后查看`
+    : trade && !history ? "台账时间无效，无法定位开平仓" : "";
   const setTf = (next: Tf) => {
+    if (trade && !reviewWindow(trade, next)) return;
     setTfState(next);
+    if (trade) return;
     try { localStorage.setItem("bt-chart-tf", next); } catch { /* ignore */ }
   };
-  // 图表回测所选策略（空=不显示 B/S 点），选择持久化到 localStorage。
+  // 复盘期间只画台账买卖点，保留用户原来的回测偏好。
   const [btStrategyId, setBtStrategyId] = useState<string>(() => {
+    if (trade) return "";
     try { return localStorage.getItem("bt-chart-strategy") ?? ""; } catch { return ""; }
   });
   const [btRangeKey, setBtRangeKey] = useState<BtRangeKey>(() => {
@@ -273,7 +289,6 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
     }
     setMaMenuOpen(true);
   };
-  const positions = useStore((s) => s.positions);
   const themeName = useThemeStore((s) => s.theme);
   const themeAccent = useThemeStore((s) => s.accent);
   const themeScheme = useThemeStore((s) => s.scheme);
@@ -360,7 +375,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   const btInterval = btStratDef?.timeframe || undefined;
   // 自定义历史模式仅当回测周期与图表周期一致时接管图表（回测 K 线即图表周期）；
   // 两者不一致时图表照常走实时/轮询 K 线，回测只驱动明细列表、不回灌不同周期的 K 线。
-  const isCustomHist = !!btStrategyId && !manualReplay && btRangeKey === "custom" && (!btInterval || btInterval === tf);
+  const isCustomHist = !!btStrategyId && !manualReplay && btRangeKey === "custom" && btInterval === tf;
   const isCustomHistRef = useRef(isCustomHist);
   isCustomHistRef.current = isCustomHist;
   const prevCustomHistRef = useRef(isCustomHist);
@@ -428,7 +443,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   // 向历史加载一页：以已加载最早一根的开盘时间为界（endTime = 该时间ms - 1）向前取一页。
   // 期间切换了币种/周期则丢弃结果；加载期间再次滑动由 loadingOlderRef 防重复请求。
   const loadOlder = async () => {
-    if (isCustomHistRef.current || loadingOlderRef.current || exhaustedRef.current || suppressRangeRef.current) return;
+    if (trade || isCustomHistRef.current || loadingOlderRef.current || exhaustedRef.current || suppressRangeRef.current) return;
     const cur = candlesRef.current;
     const chart = chartRef.current;
     if (cur.length === 0 || cur.length >= MAX_BARS || !chart) return;
@@ -462,12 +477,13 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   };
 
   const candlesQ = useQuery({
-    queryKey: ["klines", universe, selected, tf],
-    enabled: !!universe && !!selected && !isCustomHist,
-    queryFn: () => api.klines(universe, selected, tf, TF_CONFIG[tf].limit),
-    refetchInterval: TF_CONFIG[tf].refetchMs
+    queryKey: ["klines", universe, selected, tf, history],
+    enabled: !!universe && !!selected && !isCustomHist && !reviewError,
+    queryFn: () => api.klines(universe, selected, tf, history?.limit ?? TF_CONFIG[tf].limit,
+      history ? Math.min(Date.now(), history.endTime) : 0),
+    refetchInterval: trade ? false : TF_CONFIG[tf].refetchMs
   });
-  const candlesData = candlesQ.data;
+  const candlesData = reviewError ? undefined : candlesQ.data;
   const klinesErrRef = useRef("");
   useEffect(() => {
     if (candlesQ.isError && candlesQ.error) {
@@ -520,9 +536,10 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       localization: {
         locale: "zh-TW",
         // 十字光标在 X 轴上的时间标签：同样走台北时间；日线只显示日期，避免北八时出现 08:00 造成误读。
-        timeFormatter: (time: UTCTimestamp) => fmtTaipeiFull(time as number, tfRef.current === "1d")
+        timeFormatter: (time: UTCTimestamp) => fmtHoverTime(time as number, tfRef.current)
       },
       timeScale: {
+        lockVisibleTimeRangeOnResize: !!trade,
         timeVisible: true,
         secondsVisible: false,
         tickMarkFormatter: (time: UTCTimestamp, tickMarkType: TickMarkType) => fmtAxisTick(time as number, tickMarkType)
@@ -642,15 +659,11 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
     series.applyOptions({ upColor: cc.up, downColor: cc.down, wickUpColor: cc.up, wickDownColor: cc.down });
   }, [themeKey]);
 
-  // 按选中交易对的真实 tickSize 设置价格轴精度，避免小价币种在轴上被四舍五入成 0.00。
+  const tick = useStore(s => s.symbols.find(x => x.symbol === selected)?.tickSize);
+  const precision = useMemo(() => candlePrecision(candles, tick), [candles, tick]);
   useEffect(() => {
-    const series = candleRef.current;
-    const tick = snap?.tickSize;
-    if (!series || !tick || tick <= 0) return;
-    const dec = tickDecimals(tick);
-    if (dec < 0) return;
-    series.applyOptions({ priceFormat: { type: "price", precision: Math.min(8, dec), minMove: tick } });
-  }, [snap?.tickSize, selected]);
+    candleRef.current?.applyOptions({ priceFormat: { type: "price", precision, minMove: tick || 10 ** -precision } });
+  }, [precision, tick]);
 
   // 快捷键：1-5 切换常用周期（1m/5m/15m/1h/1d），R 回到最新（输入框中不拦截）。
   useEffect(() => {
@@ -660,7 +673,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
       if (e.key >= "1" && e.key <= "5") {
         setTf(HOTKEY_TFS[Number(e.key) - 1]);
-      } else if (e.key === "r" || e.key === "R") {
+      } else if (!trade && (e.key === "r" || e.key === "R")) {
         chartRef.current?.timeScale().scrollToRealTime();
       } else if (e.key === "Escape") {
         setMeasureAnchorTs(null);
@@ -710,7 +723,8 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   }, [measureMode, measureAnchorTs, measureEndTs, candles]);
 
   // 当前选中币种有持仓时，在图上画入场/止盈/止损三条价格线，持仓变化时先移除旧线再重建。
-  const selPos = positions.find((p) => p.symbol === selected && (!p.universe || p.universe === universe));
+  const selPos = useStore(s => trade || isCustomHist ? undefined :
+    s.positions.find(p => p.symbol === selected && (!p.universe || p.universe === universe)));
   useEffect(() => {
     const series = candleRef.current;
     if (!series || !selPos) return;
@@ -910,7 +924,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
     // 刷新后按当前悬停时间取新索引中的值，避免继续显示上一版算出的旧数值。
     setBarInfo((prev) => (prev && idx.has(prev.time) ? idx.get(prev.time)! : last));
 
-    if (!isCustomHist) {
+    if (!isCustomHist && !trade) {
       const viewKey = selected + "|" + tf;
       if (lastViewKeyRef.current !== viewKey) {
         lastViewKeyRef.current = viewKey;
@@ -919,50 +933,54 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
     }
   }, [candles, selected, tf, showMacd, showKdj, showBoll, showVolMa, mas, isCustomHist, themeKey]);
 
-  // 交易与回测标记统一渲染：按时间升序合并当前实盘持仓入场点与选中策略回测标记（含入池/观察/B/S/反手/平仓），
-  // 严格校验 btValid 归属当前币种与周期，杜绝跨币种残留标记。
+  // The strategy overlay describes a simulation. Never mix its signals with ledger fills.
   useEffect(() => {
-    const markers = markersRef.current;
-    if (!markers) return;
-    if (candles.length === 0) {
-      markers.setMarkers([]);
-      return;
-    }
-    const ccTheme = chartColors();
-    const posMarkers: SeriesMarker<UTCTimestamp>[] = [];
-    const posNow = !isCustomHist ? positions.find((p) => p.symbol === selected && (!p.universe || p.universe === universe)) : undefined;
-    if (posNow) {
-      const t = Date.parse(posNow.entryTs) / 1000;
-      if (isFinite(t)) {
-        let lo = 0;
-        let hi = candles.length - 1;
-        let bt: number | null = null;
-        while (lo <= hi) {
-          const mid = (lo + hi) >> 1;
-          if (candles[mid].ts <= t) { bt = candles[mid].ts; lo = mid + 1; } else { hi = mid - 1; }
-        }
-        if (bt !== null) {
-          const isShort = posNow.side === "SHORT";
-          posMarkers.push({
-            time: bt as UTCTimestamp,
-            position: isShort ? "aboveBar" : "belowBar",
-            shape: "circle",
-            color: ccTheme.accent,
-            size: 1.5,
-            text: "持仓入场",
-          });
-        }
-      }
-    }
-    const btMarkers = btValid && btValid.interval === tf ? mapBtMarkers(btValid.markers, candles, showPoolMarkers) : [];
-    const merged = [...posMarkers, ...btMarkers].sort((a, b) => (a.time as number) - (b.time as number));
-    markers.setMarkers(merged);
-  }, [candles, selected, tf, positions, btValid, showPoolMarkers, isCustomHist, themeKey]);
+    markersRef.current?.setMarkers(btValid?.interval === tf ? mapBtMarkers(btValid.markers, candles, showPoolMarkers) : []);
+  }, [btValid, candles, tf, showPoolMarkers]);
+
+  const records = useMemo(() => {
+    if (trade) return [trade];
+    if (isCustomHist || btValid?.interval === tf) return [];
+    const history = trades?.filter(t => t.symbol === selected && t.universe === universe && t.mode === mode) ?? [];
+    return selPos ? [selPos, ...history] : history;
+  }, [trade, isCustomHist, btValid, tf, selected, universe, mode, trades, selPos]);
+
+  const points = useMemo(() => tradePoints(candles, tf, records), [candles, tf, records]);
+
+  useEffect(() => {
+    const chart = chartRef.current, series = candleRef.current;
+    if (!chart || !series || !points.length) return;
+    const pins = tradePins(chart, series, points, !!trade);
+    series.attachPrimitive(pins);
+    return () => {
+      if (series === candleRef.current) series.detachPrimitive(pins);
+    };
+  }, [points, trade, themeKey]);
+
+  const locateReview = () => {
+    const scale = chartRef.current?.timeScale();
+    if (!scale || !points.length) return;
+    const from = candles.findIndex(c => c.ts === points[0].time);
+    const to = candles.findIndex(c => c.ts === points[points.length - 1].time);
+    const pad = Math.max(22, Math.ceil((to - from) * 0.18));
+    scale.setVisibleLogicalRange({ from: from - pad, to: to + pad });
+  };
+  useEffect(() => {
+    if (review) locateReview();
+  }, [review, points]);
+
+  const missing = trade && !reviewError && !candlesQ.isFetching && !candlesQ.isError && points.length < 2
+    ? !points.length ? "缺少开平仓时段的 K 线" : points[0].leg === "entry" ? "缺少平仓时段的 K 线" : "缺少开仓时段的 K 线"
+    : "";
 
   const selStrat = btStratDef;
-  const symTargets = activeTargets.filter((t) => t.symbol === selected);
+  const symTargets = activeTargets?.filter((t) => t.symbol === selected) ?? [];
+  const intervals = TF_LIST.filter(t => {
+    if (trade) return !!reviewWindow(trade, t);
+    return t === tf || t === btInterval || !["2h", "6h", "12h", "1w"].includes(t);
+  });
   const universeKey = universe || cfgQ.data?.market.universe || "—";
-  const universeLabel = UNIVERSE_LABEL[universeKey] ?? universeKey;
+  const universeLabel = marketLabels[universeKey] ?? universeKey;
   const applyCustomRange = () => {
     const s = parseLocalInputSec(customStartInput);
     const e = parseLocalInputSec(customEndInput);
@@ -1031,7 +1049,27 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
   };
 
   return (
-    <Card className={embedded ? "flex h-full flex-col min-h-0 border-0 bg-transparent" : "flex h-full flex-col min-h-0"}>
+    <Card data-market-chart="" className={embedded ? "flex h-full flex-col min-h-0 border-0 bg-transparent" : "flex h-full flex-col min-h-0"}>
+      {trade ? (
+        <CardHeader data-testid="trade-review" className="flex-wrap justify-start gap-x-3 gap-y-1 text-[11px] tabular-nums">
+          <span className="font-bold text-accent">台账复盘</span>
+          <strong className="text-[13px]">{fmtSymbol(trade.symbol)}</strong>
+          <span className="text-muted">{trade.universe ? marketLabels[trade.universe] ?? trade.universe : "未记录市场 · 按" + universeLabel + "查看"} · {modeLabels[trade.mode] ?? trade.mode} · {tf}</span>
+          {history && tradeLegs(trade).map(({ buy, ts, label, price }) => (
+            <span key={label} className="whitespace-nowrap" title={tradeTime(ts, true) + " UTC+8"}>
+              <b className={buy ? "text-up" : "text-down"}>{buy ? "B" : "S"} {label}</b>
+              {" "}{fmtPrice(price)} <span className="text-muted">{tradeTime(ts)}</span>
+            </span>
+          ))}
+          <b className={trade.netPnlUsdt >= 0 ? "text-up" : "text-down"}>{fmtUsdt(trade.netPnlUsdt)} U</b>
+          <div className="flex items-center gap-2 ml-auto">
+            {points.length > 0 && <button type="button" onClick={locateReview} className="cursor-pointer text-muted hover:text-primary">重新定位</button>}
+            <button type="button" className="inline-flex items-center gap-1 cursor-pointer border border-line2 px-2 py-1 hover:bg-panel2" onClick={() => exitReview()}>
+              <X className="size-3" /> 退出复盘
+            </button>
+          </div>
+        </CardHeader>
+      ) : (
       <CardHeader className="flex-wrap gap-x-3 gap-y-1 py-1.5">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
           <span className="text-[13px] font-bold tracking-wider text-primary shrink-0">
@@ -1047,7 +1085,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
               <Badge tone={snap.change5mPct >= 0 ? "up" : "down"}>{fmtPct(snap.change5mPct)} 5m</Badge>
               <Badge tone={snap.change24hPct >= 0 ? "up" : "down"}>{fmtPct(snap.change24hPct)} 24h</Badge>
               <span className="text-[11px] text-faint tabular-nums">
-                24h额 {fmtVol(snap.quoteVolume24h)} · 量比 {snap.volumeRatio.toFixed(2)}x · 价差 {snap.spreadPct.toFixed(2)}% · 波动 {snap.volatilityPct.toFixed(2)}%{lastAtrPct !== null ? " · ATR% " + lastAtrPct.toFixed(2) : ""}
+                24h额 {fmtVol(snap.quoteVolume24h)} · <span title={volumeStatusHint(snap.optionVolumeStatus)}>量比 {formatVolumeRatio(snap)}</span> · <span title={spreadHint(snap)}>价差 {formatSpread(snap)}</span> · 波动 {snap.volatilityPct.toFixed(2)}%{lastAtrPct !== null ? " · ATR% " + lastAtrPct.toFixed(2) : ""}
               </span>
               {snap.inCooldown ? <Badge tone="warn">冷却 {snap.cooldownRemainSec}s</Badge> : null}
             </>
@@ -1077,8 +1115,9 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
           {loadingOlder ? "加载更早数据…" : btQ.isFetching ? "回测计算中…" : candlesQ.isFetching ? "刷新中…" : tf + " · " + candles.length + " 根"} · 台北 UTC+8
         </span>
       </CardHeader>
+      )}
       <div className="flex items-center gap-1 px-3 py-1.5 border-b border-line shrink-0 overflow-x-auto">
-        {TF_LIST.map((t) => (
+        {intervals.map((t) => (
           <Chip key={t} active={tf === t} onClick={() => setTf(t)}>{t === "1d" ? "1D" : t}</Chip>
         ))}
         <span className="mx-1 h-4 w-px bg-line2 shrink-0" />
@@ -1212,7 +1251,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
           <Ruler className="w-3 h-3" /> 区间测量
         </button>
         <span className="mx-1 h-4 w-px bg-line2 shrink-0" />
-        <label className="inline-flex items-center gap-1 shrink-0 text-[10px] text-faint">
+        {!trade && <label className="inline-flex items-center gap-1 shrink-0 text-[10px] text-faint">
           回测策略
           <select
             className="bg-input border border-line2 text-[10px] font-semibold px-1.5 h-5 text-body cursor-pointer max-w-[165px]"
@@ -1227,7 +1266,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
               <option key={s.id} value={s.id}>{s.name}（{s.timeframe}）</option>
             ))}
           </select>
-        </label>
+        </label>}
         {btStrategyId ? (
           <>
             <label className="inline-flex items-center gap-1 shrink-0 text-[10px] text-faint">
@@ -1260,7 +1299,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
             ) : null}
           </>
         ) : null}
-        <span className="ml-auto pl-2 text-[10px] text-faint shrink-0">快捷键 1–5 切周期 · R 回到最新</span>
+        <span className="ml-auto pl-2 text-[10px] text-faint shrink-0">{trade ? "B 买入 · S 卖出 · UTC+8" : "快捷键 1–5 切周期 · R 回到最新"}</span>
       </div>
       {btStrategyId && btRangeKey === "custom" ? (
         <div className="flex flex-wrap items-center gap-2 px-3 py-1 border-b border-line bg-base/70 text-[10px] shrink-0">
@@ -1297,7 +1336,7 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
       {/* OHLC/指标信息放在图表上方的文档流条里（预留固定最小高度），
           不再绝对定位浮在 Canvas 上，避免上涨行情中最新/最高 candle 被遮挡而看不全。
           窄宽度下允许换行增高，图表由 ResizeObserver 自动适配，不会裁掉信息。 */}
-      <div className="shrink-0 border-b border-line bg-base px-3 py-1.5 text-[11px] tabular-nums min-h-[52px]">
+      <div className={cn("shrink-0 border-b border-line bg-base px-3 py-1.5 text-[11px] tabular-nums", trade ? "max-h-[24%] overflow-auto" : "min-h-[52px]")}>
         {measureMode ? (
           measureStats ? (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border border-accent/40 bg-accent/10 px-2 py-1 mb-1.5">
@@ -1326,7 +1365,12 @@ function MarketChart({ universe, embedded }: { universe: string; embedded?: bool
             </div>
           )
         ) : null}
-        {barInfo ? (
+        {trade && (reviewError || missing || candlesQ.isError) ? (
+          <span className="text-warn" role="status">
+            {reviewError || missing || "历史 K 线加载失败"}
+            {!reviewError && <button type="button" className="ml-2 cursor-pointer text-primary underline" onClick={() => void candlesQ.refetch()}>重试</button>}
+          </span>
+        ) : barInfo ? (
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
               <span className="text-muted font-semibold">{fmtHoverTime(barInfo.time, tf)}</span>

@@ -1,0 +1,103 @@
+/* The log dock can be resized independently of the viewport. */
+.trade-ledger { container: ledger / inline-size; }
+.ledger-summary {
+  display: grid;
+  grid-template-columns: 1.2fr 1.5fr 1fr 1fr 1fr auto;
+  align-items: center;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--c-line);
+}
+.ledger-summary > div { padding: 0 clamp(12px, 1.8cqi, 28px); }
+.ledger-summary > div + div { border-left: 1px solid var(--c-line); }
+.ledger-summary dt, .ledger-settlement dt { color: var(--c-muted); font-size: 10px; }
+.ledger-summary dd {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+.ledger-summary > div + div dd { font-size: 13px; font-weight: 600; color: var(--c-text); }
+
+.ledger-row {
+  display: grid;
+  grid-template-columns: 16px minmax(135px, 1.55fr) minmax(104px, 1.15fr) minmax(90px, 1.7fr) minmax(155px, 1.85fr) .9fr 1.05fr 1.25fr .95fr;
+  gap: clamp(6px, 1cqi, 18px);
+  align-items: center;
+  padding: 0 clamp(10px, 1.3cqi, 22px) 0 10px;
+  min-height: 36px;
+  white-space: nowrap;
+}
+.ledger-row > :nth-child(n+5) { text-align: right; }
+.ledger-time { display: none; }
+.ledger-row.ledger-head { min-height: 27px; border-bottom: 1px solid var(--c-line); }
+.trade-ledger section { scroll-margin-top: 27px; }
+.ledger-selected { position: relative; background: var(--c-input); }
+.ledger-selected::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  background: var(--c-accent);
+}
+.ledger-details { padding: 10px 2cqi 8px max(3cqi, 16px); }
+.ledger-breakdown {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(380px, 1fr);
+  padding: 10px 0 12px;
+  gap: 18px;
+}
+.ledger-path { display: flex; flex-direction: column; justify-content: space-between; gap: 12px; position: relative; }
+.ledger-path > :first-child::after {
+  content: "";
+  position: absolute;
+  inset: 20px auto -15px 9px;
+  border-left: 1px dashed var(--c-line2);
+}
+.ledger-settlement {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-content: space-between;
+  gap: 6px 2cqi;
+  border-left: 1px solid var(--c-line2);
+  padding-left: 2cqi;
+}
+.ledger-settlement > div { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.ledger-settlement dt { white-space: nowrap; }
+.ledger-settlement dd { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+.ledger-settlement > :nth-last-child(-n+2) { border-top: 1px solid var(--c-line); padding-top: 7px; }
+.ledger-indicators :is(th,td) { padding: 3px 6px; }
+.ledger-indicators th { color: var(--c-muted); font-weight: 500; font-size: 10px; }
+.ledger-indicators thead th { padding-top: 8px; }
+.ledger-indicators th:first-child { text-align: left; padding-left: 0; position: sticky; left: 0; background: var(--c-input); }
+.ledger-indicators tr > :last-child { padding-right: 0; }
+
+@container ledger (width < 950px) {
+  .ledger-summary { grid-template-columns: 1.1fr 1.5fr 1fr 1fr auto; }
+  .ledger-summary > :nth-child(5), .ledger-row > :nth-child(7) { display: none; }
+  .ledger-row { grid-template-columns: 14px 1.4fr 104px 1.2fr 1.7fr .8fr 1fr .9fr; }
+}
+@container ledger (width < 800px) {
+  .ledger-summary { grid-template-columns: 1fr 1.4fr 1fr 1fr; }
+  .ledger-summary > :nth-child(6), .ledger-row > :nth-child(4) { display: none; }
+  .ledger-row { grid-template-columns: 14px 1.4fr 104px 1.6fr .8fr 1fr .9fr; }
+  .ledger-breakdown { grid-template-columns: 1fr; gap: 12px; }
+  .ledger-settlement { padding: 10px 0 0; border-left: 0; border-top: 1px solid var(--c-line); gap: 6px 5cqi; }
+}
+@container ledger (width < 660px) {
+  .ledger-row > :nth-child(5) { display: none; }
+  .ledger-row { grid-template-columns: 14px 1.45fr 104px .85fr 1fr .9fr; }
+}
+@container ledger (width < 530px) {
+  .ledger-summary { grid-template-columns: 1fr 1.2fr; }
+  .ledger-summary > :nth-child(n+3), .ledger-row > :is(:nth-child(3),:nth-child(6)) { display: none; }
+  .ledger-row { grid-template-columns: 14px minmax(0, 1fr) minmax(78px, auto) 70px; }
+  .ledger-row button:nth-child(2) { display: grid; grid-template-columns: minmax(0, auto) auto auto; justify-content: start; text-align: left; padding-block: 5px; row-gap: 1px; }
+  .ledger-time { display: block; grid-column: 1 / -1; font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+  .ledger-settlement { grid-template-columns: 1fr; }
+  .ledger-summary > div { padding: 0 9px; }
+}
+@container ledger (width < 340px) {
+  .ledger-row > :nth-child(9), .ledger-summary dd > div { display: none; }
+  .ledger-row { grid-template-columns: 14px minmax(0, 1fr) auto; }
+}

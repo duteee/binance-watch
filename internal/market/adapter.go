@@ -2,9 +2,8 @@ package market
 
 // adapter 单个市场的端点与流约定（纯数据，无 IO）。按 market.universe 选择；
 // margin（杠杆现货）行情与现货同源，仅池过滤多一层 MARGIN 权限要求。
-// 期货走 combined @miniTicker（实测 2s 一推、带累计成交量但无买卖一价，价差在期货模式不可用；
-// 流量约为全量 @ticker 一半、远低于实时 bookTicker），不再订实时 bookTicker；
-// 期权保留 bookmid（盘口中间价派生）。
+// U 本位 @miniTicker 走 /market，买卖一走 /public。
+// 期权在 /public 接收盘口和逐笔成交，价格保留原有的盘口中间价口径。
 type adapter struct {
 	exchangeInfoPath string
 	tickerPath       string // 常规市场 24h ticker；期权为 /eapi/v1/ticker（结构不同，专用解析）
@@ -17,10 +16,12 @@ type adapter struct {
 	tickerSuffix     string // 组合订阅的 ticker 流后缀（@ticker/@miniTicker），空缺省 @ticker
 }
 
+const futuresPricePath = "/fapi/v2/ticker/price"
+
 func adapterFor(u string) adapter {
 	switch u {
 	case "futures":
-		return adapter{"/fapi/v1/exchangeInfo", "/fapi/v1/ticker/24hr", "/fapi/v1/klines", "/fapi/v1/ticker/price", "", "combined", map[string]bool{"USDT": true}, "/market", "@miniTicker"}
+		return adapter{"/fapi/v1/exchangeInfo", "/fapi/v1/ticker/24hr", "/fapi/v1/klines", futuresPricePath, "", "combined", map[string]bool{"USDT": true}, "/market", "@miniTicker"}
 	case "coinm":
 		return adapter{"/dapi/v1/exchangeInfo", "/dapi/v1/ticker/24hr", "/dapi/v1/klines", "/dapi/v1/ticker/price", "!ticker@arr", "arr", map[string]bool{"USD": true}, "", "@ticker"}
 	case "options":

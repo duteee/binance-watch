@@ -16,6 +16,7 @@ const wsSendBuffer = 64
 
 type wsClient struct {
 	conn *websocket.Conn
+	view string // 仅在 Hub.mu 下访问，随连接一同释放
 	send chan []byte
 	done chan struct{}
 	once sync.Once
@@ -68,6 +69,33 @@ type Hub struct {
 }
 
 func NewHub() *Hub { return &Hub{clients: map[*wsClient]struct{}{}} }
+
+// ViewedSymbols only supplies optional display demand. The feed intersects it
+// with its own pool. A client cannot add symbols or remove another consumer.
+func (s *Server) ViewedSymbols() map[string]bool {
+	views := map[string]bool{}
+	s.hub.mu.RLock()
+	defer s.hub.mu.RUnlock()
+	for c := range s.hub.clients {
+		if c.view != "" {
+			views[c.view] = true
+		}
+	}
+	return views
+}
+
+func (h *Hub) recordView(client *wsClient, data []byte) {
+	var m struct {
+		Type   string `json:"type"`
+		Symbol string `json:"symbol"`
+	}
+	if json.Unmarshal(data, &m) != nil || m.Type != "view" || len(m.Symbol) > 128 {
+		return
+	}
+	h.mu.Lock()
+	client.view = m.Symbol
+	h.mu.Unlock()
+}
 
 func (h *Hub) hasClients() bool {
 	h.mu.RLock()

@@ -28,8 +28,15 @@ func (f *BinanceFeed) combinedURL(parts []string) string {
 // 按配置（market.wsCompression，默认开）在握手时提议 permessage-deflate：协商成功则
 // 服务端下行帧压缩传输（gorilla 自动解压），省流量；服务端拒绝则自动回退明文，行为不变。
 func (f *BinanceFeed) dialWS(ctx context.Context, url string) (*websocket.Conn, error) {
+	return f.dialSourceWS(ctx, url, streamTrafficSource(url))
+}
+
+func (f *BinanceFeed) dialSourceWS(ctx context.Context, url string, source trafficSource) (*websocket.Conn, error) {
 	compression := f.getCfg().Market.WsCompression
 	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, EnableCompression: compression, Proxy: f.proxy}
+	if f.traffic != nil {
+		d.NetDialContext = f.traffic.dial(source, nil)
+	}
 	c, resp, err := d.DialContext(ctx, url, nil)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
@@ -184,52 +191,43 @@ func forEachCombinedMsg[T any](data []byte, valid func(T) bool, emit func(T)) {
 
 // RunWS 按市场适配器分流价格流：
 //   - arr 模式（币本位）：全市场完整 ticker 双连接热备，23h50m 主动轮换；
-//   - combined 模式（现货/杠杆 @ticker、U 本位期货 @miniTicker）：单连接组合订阅逐币种 ticker 流，池变更重连换订阅，失败指数退避；
-//   - bookmid 模式（期权）：无独立 ticker 连接，价格由组合根以盘口中间价派生 Tick 并注意 REST 补数兜底。
-//
-// 组合盘口流（bookLoop）仅在非期货市场启动（维护价差与派生 tick）；期货改走 @ticker 后
-// 不再订阅实时 bookTicker（省下无上限的逐跳推送流量），注意期货 @ticker 无买卖一字段，
-// 其价差列/盘口异动信号在该模式下无数据。
+//   - 现货/杠杆组合订阅 @ticker；
+//   - U 本位、期权分片订阅 /public 盘口，盘口失效通知 onBook(symbol, 0, 0)。
+//     U 本位价格与成交量来自独立的 /market @miniTicker，期权由上层采样盘口中间价。
 //
 // getSymbols 返回当前监控池币种，供组合订阅使用。
 func (f *BinanceFeed) RunWS(ctx context.Context, onTick func(model.Tick), onBook func(symbol string, bid, ask float64), getSymbols func() []string, onStatus func(string)) {
-	if f.getCfg().Market.Universe != "futures" {
-		go f.bookLoop(ctx, onBook, getSymbols)
+	if u := f.getCfg().Market.Universe; u == "futures" || u == "options" {
+		f.runDerivativeWS(ctx, onTick, onBook, getSymbols, onStatus, BookDemand{})
+		return
 	}
+	go f.bookLoop(ctx, onBook, getSymbols)
 	switch f.adapter().tickerMode {
 	case "arr":
 		f.runArrTicker(ctx, onTick, onStatus)
 	case "combined":
 		f.tickerCombinedLoop(ctx, onTick, getSymbols, onStatus)
-	default: // bookmid：等待取消，价格随盘口流派生
-		<-ctx.Done()
 	}
 }
 
 // runArrTicker 全市场完整 ticker 双连接热备：主断切备、备断只补备、已被替换旧连接的迟到错误忽略。
 func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick), onStatus func(string)) {
 	url := f.streamURL(f.adapter().tickerStream)
-	errCh := make(chan *websocket.Conn, 4) // 携带连接身份：区分主/备/已被替换的旧连接
+	frames := make(chan arrTickerFrame)
 	rotate := time.NewTimer(23*time.Hour + 50*time.Minute)
 	defer rotate.Stop()
 
-	connect := func() (*websocket.Conn, error) {
-		c, err := f.dialWS(ctx, url)
-		if err != nil {
-			return nil, err
-		}
-		go f.readTickerLoop(c, onTick, errCh)
-		return c, nil
-	}
-	spawn := func() *websocket.Conn {
+	// 仅主连接的可用性影响状态。补拨备用连接时可能仍在正常收价。
+	spawn := func(initial bool) *websocket.Conn {
 		backoff := time.Second
 		for ctx.Err() == nil {
-			c, err := connect()
+			c, err := f.dialWS(ctx, url)
 			if err == nil {
-				onStatus("connected")
 				return c
 			}
-			onStatus("reconnecting")
+			if initial {
+				onStatus("reconnecting")
+			}
 			slog.Warn("binance ws dial failed, backing off", "err", err, "backoff", backoff)
 			if !waitBackoff(ctx, backoff) {
 				return nil
@@ -239,11 +237,13 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 		return nil
 	}
 
-	active := spawn()
+	active := spawn(true)
 	if active == nil {
 		return
 	}
-	standbyCh := make(chan *websocket.Conn, 1)
+	onStatus("connected")
+	go readTickerLoop(ctx, active, frames)
+	standbyCh := make(chan *websocket.Conn)
 	var standby *websocket.Conn
 	dialingStandby := false
 	triggerStandby := func() {
@@ -252,7 +252,7 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 		}
 		dialingStandby = true
 		go func() {
-			c := spawn()
+			c := spawn(false)
 			select {
 			case standbyCh <- c:
 			case <-ctx.Done():
@@ -269,9 +269,14 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 			closeQuiet(standby)
 			return
 		case c := <-standbyCh:
+			if c == nil {
+				continue // 取消期间拨号退出
+			}
+			go readTickerLoop(ctx, c, frames)
 			dialingStandby = false
 			if active == nil {
 				active = c
+				onStatus("connected")
 				triggerStandby()
 			} else {
 				standby = c
@@ -286,7 +291,17 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 			}
 			triggerStandby()
 			rotate.Reset(23*time.Hour + 50*time.Minute)
-		case dead := <-errCh:
+		case frame := <-frames:
+			// 备连接持续读帧保持热备。由同一循环串行切换身份和发布，
+			// 不让旧连接或尚未晋升的备连接更新成交量、盘口或价格时钟。
+			if !frame.failed {
+				if frame.conn == active {
+					f.emitTickerMsgAt(frame.data, frame.received, onTick)
+				}
+				continue
+			}
+			dead := frame.conn
+			closeQuiet(dead)
 			if dead == standby {
 				slog.Warn("binance ws standby connection lost, redialing standby")
 				standby = nil
@@ -297,14 +312,11 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 				continue // 已被替换的旧连接（如轮换时主动关闭）迟到，忽略
 			}
 			slog.Warn("binance ws active connection lost, promoting standby")
-			onStatus("reconnecting")
-			old := active
 			active = standby
 			standby = nil
-			closeQuiet(old)
+			// 备用连接尚在拨号时，由 standbyCh 接手主连接。
 			if active == nil {
-				// 备连接尚未就绪：同步回退拨号确保尽快恢复主连接
-				active = spawn()
+				onStatus("reconnecting")
 			}
 			triggerStandby()
 			rotate.Reset(23*time.Hour + 50*time.Minute)
@@ -312,50 +324,53 @@ func (f *BinanceFeed) runArrTicker(ctx context.Context, onTick func(model.Tick),
 	}
 }
 
-// readTickerLoop 逐条读取完整 ticker 数组消息并分发；读取失败按连接身份回报后退出。
-// 连接由 runArrTicker 在 ctx 取消/轮换时主动 Close，读循环随即可靠退出，故不再需要 ctx 参数。
-func (f *BinanceFeed) readTickerLoop(c *websocket.Conn, onTick func(model.Tick), errCh chan<- *websocket.Conn) {
+type arrTickerFrame struct {
+	conn     *websocket.Conn
+	data     []byte
+	received time.Time
+	failed   bool
+}
+
+func readTickerLoop(ctx context.Context, c *websocket.Conn, frames chan<- arrTickerFrame) {
 	for {
 		_, data, err := c.ReadMessage()
-		if err != nil {
-			select {
-			case errCh <- c:
-			default:
-			}
+		select {
+		case frames <- arrTickerFrame{c, data, time.Now(), err != nil}:
+		case <-ctx.Done():
 			return
 		}
-		now := time.Now()
-		var arr []tickerMsg
-		if json.Unmarshal(data, &arr) == nil {
-			for _, m := range arr {
-				f.emitTicker(m, now, onTick)
-			}
-			continue
-		}
-		var one tickerMsg
-		if json.Unmarshal(data, &one) == nil && one.Symbol != "" {
-			f.emitTicker(one, now, onTick)
+		if err != nil {
+			return
 		}
 	}
 }
 
-// emitTicker 以累计成交量差分得到本采样间隔成交量（首条与回绕记 0），并带出买一卖一价。
+// 交易所事件时间只用于去重和判断差分是否有效，价格时钟沿用本机收包时间。
 func (f *BinanceFeed) emitTicker(m tickerMsg, now time.Time, onTick func(model.Tick)) {
-	px := util.ParseFloat(m.LastPrice)
-	if px <= 0 || m.Symbol == "" {
+	px, validPrice := tickerNumber(m.LastPrice)
+	cum, validVolume := tickerNumber(m.Volume)
+	if !validPrice || px <= 0 || m.Symbol == "" {
 		return
 	}
-	cum := util.ParseFloat(m.Volume)
+	if !validVolume || cum < 0 {
+		cum = 0 // 保留有效现价，待下一次有效累计量重新建立差分基准
+	}
 	f.mu.Lock()
 	prev, tracked := f.cumVol[m.Symbol]
-	if f.poolSet && !tracked {
+	last := f.tickerTime[m.Symbol]
+	if f.poolSet && !tracked || m.Event > 0 && m.Event <= last {
 		f.mu.Unlock()
 		return
 	}
+	if f.tickerTime == nil {
+		f.tickerTime = make(map[string]int64)
+	}
+	f.tickerTime[m.Symbol] = m.Event
 	f.cumVol[m.Symbol] = cum
 	f.mu.Unlock()
+	// 跨越整个量比窗口后无法拆出近一分钟的成交，首帧只重建基准。
 	delta := cum - prev
-	if delta < 0 || prev == 0 {
+	if delta < 0 || prev == 0 || m.Event-last >= time.Minute.Milliseconds() {
 		delta = 0
 	}
 	onTick(model.Tick{Symbol: m.Symbol, Price: px, Bid: util.ParseFloat(m.BidPrice), Ask: util.ParseFloat(m.AskPrice), VolDelta: delta, TS: now})

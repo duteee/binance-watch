@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,6 +25,46 @@ func openRadarDB(t *testing.T, db *Database) *RadarLog {
 	}
 	t.Cleanup(log.Close)
 	return log
+}
+
+func TestRadarEvidenceIsolatedAndPreservedAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	want := []model.RadarHit{
+		{Rule: "rise", Threshold: 2, Value: 4, WindowSec: 30, CooldownSec: 5},
+		{Rule: "volume", Threshold: 3, Value: 8, WindowSec: 15, BaselineMin: 10, RisePct: 2, MinRisePct: 1, CooldownSec: 30},
+	}
+	record := func(l *RadarLog) {
+		l.Record(radarSample(1)) // 仅有标签的旧事件
+		ev := radarSample(2)
+		ev.Tags, ev.Hits = []string{"30s急涨", "量价齐升"}, slices.Clone(want)
+		l.Record(ev)
+		ev.Hits[0].Value = 999
+		rows, _ := l.Recent("spot", 1)
+		if len(rows) != 1 || !slices.Equal(rows[0].Hits, want) {
+			t.Fatalf("shared input or lost evidence: %+v", rows)
+		}
+		rows[0].Hits[1].MinRisePct = 999
+		if again, _ := l.Recent("spot", 1); !slices.Equal(again[0].Hits, want) {
+			t.Fatal("Recent returned shared evidence")
+		}
+		l.Close()
+	}
+	check := func(l *RadarLog) {
+		rows, failed := l.Recent("spot", 2)
+		if failed || len(rows) != 2 || !slices.Equal(rows[0].Hits, want) ||
+			rows[1].Hits != nil || !slices.Equal(rows[1].Tags, []string{"1m急涨"}) {
+			t.Fatalf("incomplete replay of mixed versions: %+v", rows)
+		}
+	}
+	record(NewRadarLog(root))
+	legacy := NewRadarLog(root)
+	check(legacy)
+	legacy.Close()
+	db := openTestDB(t, root)
+	imported := openRadarDB(t, db)
+	check(imported)
+	record(imported)
+	check(openRadarDB(t, db))
 }
 
 func TestSQLiteRadarGlobalImportOnce(t *testing.T) {

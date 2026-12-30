@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
+import { ValueCurve } from "./ValueCurve";
 import type { BtTrade, PortfolioResult } from "../lib/types";
 import { fmtPct, fmtTaipeiDate, fmtTaipeiFull, fmtTaipeiTime, fmtUsdt } from "../lib/format";
 import { formatBtEntryReason, formatBtExitReason, sideLabelZh, tradeNotional } from "../lib/tradeFormat";
@@ -25,53 +26,19 @@ export function download(name: string, data: unknown) {
 function EquityCurve({ result }: { result: PortfolioResult }) {
   const [selected, select] = useState<number>();
   const data = result.equityCurve;
-  const graph = useMemo(() => {
-    let low = result.initialCapital, high = low;
-    for (const row of data) {
-      low = Math.min(low, row.equity);
-      high = Math.max(high, row.equity);
-    }
-    const y = (v: number) => low === high ? 50 : 96 - 92 * (v - low) / (high - low);
-    const x = (i: number) => data.length < 2 ? 50 : 100 * i / (data.length - 1);
-    const line = data.map((row, i) => x(i).toFixed(4) + "," + y(row.equity).toFixed(3)).join(" ");
-    return { low, high, x, y, line };
-  }, [result.initialCapital, data]);
+  const values = useMemo(() => data.map(d => d.equity), [data]);
   if (!data.length) return null;
   const index = Math.min(selected ?? data.length - 1, data.length - 1);
   const row = data[index];
   const label = fmtTaipeiFull(row.time) + " · 权益 " + money(row.equity);
-  const cursor = graph.x(index);
   return (
     <section aria-label="组合权益曲线" className="space-y-1.5 border border-line2 bg-base/50 px-3 py-2 text-[11px]">
       <div className="flex flex-wrap items-center gap-x-3">
         <h3 className="font-semibold text-primary">组合权益 · USDT</h3>
         <span className="text-accent">{label}</span>
       </div>
-      <div className="flex gap-2">
-        <div className="relative flex-1 h-32 min-w-0 focus-within:ring-1 focus-within:ring-accent">
-          <svg aria-hidden className="absolute inset-0 w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-            {[4, 50, 96].map((y) => <line key={y} x1="0" x2="100" y1={y} y2={y} stroke="var(--c-line2)" vectorEffect="non-scaling-stroke" />)}
-            <line x1="0" x2="100" y1={graph.y(result.initialCapital)} y2={graph.y(result.initialCapital)}
-              stroke="var(--c-muted)" strokeDasharray="3 4" vectorEffect="non-scaling-stroke" />
-            <polygon points={"0,100 " + graph.line + " 100,100"} fill="var(--c-accent)" opacity=".07" />
-            <polyline points={graph.line} fill="none" stroke="var(--c-accent)" strokeWidth="1.75" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-            <line x1={cursor} x2={cursor} y1="0" y2="100" stroke="var(--c-muted)" vectorEffect="non-scaling-stroke" />
-          </svg>
-          <span className="absolute size-1.5 bg-accent -translate-1/2" style={{ left: cursor + "%", top: graph.y(row.equity) + "%" }} />
-          <input aria-label="查看各期组合权益" aria-valuetext={label} type="range" min="0" max={data.length - 1} value={index}
-            className="absolute inset-0 w-full h-full opacity-0 cursor-crosshair"
-            onChange={(e) => select(Number(e.target.value))}
-            onPointerMove={(e) => {
-              if (e.pointerType !== "mouse" || e.buttons) return;
-              const bounds = e.currentTarget.getBoundingClientRect();
-              const t = Math.max(0, Math.min(1, (e.clientX - bounds.left) / bounds.width));
-              select(Math.round(t * (data.length - 1)));
-            }} />
-        </div>
-        <div className="flex flex-col justify-between text-muted text-right">
-          <span>{money(graph.high)}</span><span>{money(graph.low)}</span>
-        </div>
-      </div>
+      <ValueCurve data={values} baseline={result.initialCapital} index={index} select={select}
+        format={money} label={label} ariaLabel="查看各期组合权益" heightClass="h-32" />
       <div className="flex flex-wrap gap-x-2 justify-between text-muted text-[10px]">
         <span>{fmtTaipeiFull(data[0].time)}</span><span>{fmtTaipeiFull(data[data.length - 1].time)}</span>
       </div>

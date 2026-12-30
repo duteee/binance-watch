@@ -50,6 +50,7 @@ type liveRunner struct {
 	cfgMgr       *config.Manager
 	stratStore   strategyx.StrategyStore
 	marketSource func() (strategyRoute, api.KlinesFetcher)
+	bookChanges  chan<- struct{}
 	now          func() time.Time // wall clock for determining completed primary candles
 	references   liveMarket
 	sessionEpoch uint64

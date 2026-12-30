@@ -1,0 +1,35 @@
+.sub-traffic, .sub-plan { font-variant-numeric: tabular-nums; }
+.sub-traffic .cc-numbers { padding: 4px 14px 0; margin: 0; }
+.sub-traffic .cc-numbers > div { gap: 0; }
+.sub-row { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; padding: 8px 14px; font-size: 12px; }
+.sub-row .cc-link[aria-expanded=true] svg { transform: rotate(180deg); }
+.sub-period { display: flex; gap: 2px; }
+.sub-period button, .sub-choices button {
+  color: var(--c-muted); background: var(--c-panel);
+  padding: 3px 8px; font-size: 12px; cursor: pointer; border: 1px solid transparent;
+}
+.sub-period button:hover, .sub-choices button:hover { background: var(--c-panel2); color: var(--c-text); }
+.sub-period button[aria-pressed=true], .sub-choices button[aria-pressed=true] {
+  color: var(--c-accent); background: var(--c-panel2); border-color: var(--c-accent);
+}
+.sub-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
+.sub-choices button { display: grid; text-align: left; gap: 3px; border-color: var(--c-line2); padding: 8px 12px; color: var(--c-text2); }
+.sub-choices b { font-size: 13px; font-weight: 600; }
+.sub-choices button:disabled { opacity: .6; cursor: not-allowed; }
+.sub-choices span { color: var(--c-muted); }
+.sub-mode .cc-row { padding: 6px 0; font-size: 12px; }
+.sub-warning { font-size: 12px; color: var(--c-warn); margin: 4px 0; }
+.sub-detail { display: grid; gap: 6px; padding: 8px 14px; border-top: 1px solid var(--c-line); }
+.sub-detail .sub-row { padding: 0; }
+.sub-detail .cc-field { width: 174px; }
+.sub-table { min-width: 0; max-height: 245px; overflow: auto; }
+.sub-table table { width: 100%; font-size: 12px; text-align: left; }
+.sub-table :is(th, td) { padding: 6px 8px; border-bottom: 1px solid var(--c-line); }
+.sub-table th { font-weight: 500; position: sticky; top: 0; background: var(--c-panel2); color: var(--c-muted); }
+.sub-traffic .sub-table :is(th, td):not(:first-child) { text-align: right; }
+@container controls (max-width: 690px) {
+  .sub-table table { min-width: 440px; }
+  .sub-choices { grid-template-columns: 1fr; gap: 5px; }
+  .sub-choices button { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; justify-content: space-between; padding: 6px 8px; }
+  .sub-row, .sub-detail, .sub-traffic .cc-numbers { padding-inline: 10px; }
+}

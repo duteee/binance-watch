@@ -118,6 +118,65 @@ func mustPlace(t *testing.T, d *Desk, in Ticket) model.Order {
 	}
 	return *o
 }
+
+func TestTradeReviewUsesObservedPricesAndActualExit(t *testing.T) {
+	for _, tc := range []struct {
+		name, market, side string
+		quotes             []int64
+		partial, exit      int64
+		source             string
+		mfe, mae           float64
+	}{
+		{"unobserved", "spot", "LONG", nil, 0, 101, "endpoints", 0, 0},
+		{"observed flat", "spot", "LONG", []int64{101}, 0, 101, "tracked", 0, 0},
+		{"new high on exit", "spot", "LONG", []int64{109, 96}, 0, 115, "tracked", 14, -5},
+		{"observed short", "futures", "SHORT", []int64{112, 92}, 0, 95, "tracked", 8, -12},
+		{"partial before loss", "spot", "LONG", nil, 111, 96, "tracked", 10, -5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tradingConfig(t, Paper)
+			c.Execution.OrderType, c.Market.Universe = "MARKET", tc.market
+			var price atomic.Int64
+			price.Store(100)
+			if tc.side == "SHORT" {
+				price.Store(101)
+			}
+			d := fakeDesk(t, &c, t.TempDir(), &price)
+			var trade model.TradeRecord
+			d.emit = func(kind string, v any) {
+				if kind == "trade" {
+					trade = v.(model.TradeRecord)
+				}
+			}
+			in := ticket(Paper, tc.market)
+			in.Side = tc.side
+			mustPlace(t, d, in)
+			for _, ask := range tc.quotes {
+				price.Store(ask)
+				d.pollPosition(t.Context(), in.key(), false)
+			}
+			p := d.Positions()[0]
+			req := execution.ExitRequest{Symbol: p.Symbol, EntryClientID: p.EntryClientID, EntryTS: p.EntryTS}
+			if tc.partial > 0 {
+				price.Store(tc.partial)
+				req.Fraction = .5
+				if _, _, err := d.ExitPosition(t.Context(), req); err != nil || trade.ExcursionSource != "endpoints" ||
+					trade.MfePct != 10 || trade.MaePct != 0 {
+					t.Fatal("incorrect partial sale", trade, err)
+				}
+			}
+			price.Store(tc.exit)
+			req.Fraction = 1
+			if _, _, err := d.ExitPosition(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if trade.ExcursionSource != tc.source || math.Abs(trade.MfePct-tc.mfe) > 1e-9 || math.Abs(trade.MaePct-tc.mae) > 1e-9 {
+				t.Fatal("incorrect recorded excursions", trade)
+			}
+		})
+	}
+}
+
 func TestPaperPortfolio(t *testing.T) {
 	c := tradingConfig(t, Paper)
 	ctx := context.Background()

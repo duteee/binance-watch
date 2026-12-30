@@ -31,63 +31,89 @@ type Point struct {
 	TS    time.Time `json:"ts"`
 	Price float64   `json:"price"`
 	Vol   float64   `json:"vol"`
+	// 期权断流兜底的最新成交价可供持仓估值，不能充当实时盘口中间价。
+	OptionLastPrice bool `json:"-"`
 }
 
 // Tick 一次行情推送。
 type Tick struct {
-	Symbol   string
-	Price    float64
-	Bid      float64
-	Ask      float64
-	VolDelta float64
-	TS       time.Time
+	OptionLastPrice bool
+	Symbol          string
+	Price           float64
+	Bid             float64
+	Ask             float64
+	VolDelta        float64
+	TS              time.Time
 }
 
 // WindowChange 一个可配置窗口的涨跌幅（窗口由 config.scanner.changeWindowsSec 定义）。
 type WindowChange struct {
-	WindowSec int     `json:"windowSec"`
-	Pct       float64 `json:"pct"`
+	WindowSec   int     `json:"windowSec"`
+	Pct         float64 `json:"pct"`
+	Unavailable bool    `json:"unavailable,omitempty"` // 展示时区分未取得基准价和真实零涨跌
 }
 
 // Snapshot 扫描器一行。
 type Snapshot struct {
-	// 区分真实的零值和行情缺失，供策略求值使用，不改变终端接口。
-	HasSpread           bool           `json:"-"`
-	HasQuoteVolume24h   bool           `json:"-"`
-	HasChange24h        bool           `json:"-"`
-	ExitOnly            bool           `json:"exitOnly,omitempty"`
-	ContractType        string         `json:"-"`
-	Symbol              string         `json:"symbol"`
-	Price               float64        `json:"price"`
-	Changes             []WindowChange `json:"changes,omitempty"` // 可配置窗口涨跌幅（新口径，前端动态列）
-	Change1mPct         float64        `json:"change1mPct"`       // 旧固定字段：窗口含 60s 时镜像同步，兼容旧消费方
-	Change5mPct         float64        `json:"change5mPct"`
-	Change15mPct        float64        `json:"change15mPct"`
-	Change24hPct        float64        `json:"change24hPct"`
-	Volume1m            float64        `json:"volume1m"`
-	VolumeRatio         float64        `json:"volumeRatio"`
-	SpreadPct           float64        `json:"spreadPct"`
-	QuoteVolume24h      float64        `json:"quoteVolume24h"`
-	VolatilityPct       float64        `json:"volatilityPct"`
-	VolatilityWindowSec int            `json:"volatilityWindowSec,omitempty"` // 本快照实际使用的波动率窗口（秒）
-	InCooldown          bool           `json:"inCooldown"`
-	CooldownRemain      int64          `json:"cooldownRemainSec"`
-	TickSize            float64        `json:"tickSize"` // 交易所最小价格变动（前端按其精度展示价格）
-	HasPosition         bool           `json:"hasPosition"`
-	SignalType          string         `json:"signalType,omitempty"`
-	Radar               *RadarReading  `json:"radar,omitempty"`
-	VolumeAlert         bool           `json:"volumeAlert,omitempty"`
-	TS                  time.Time      `json:"ts"`
+	// 零价差与缺少有效盘口的语义不同，策略与终端都需要区分。
+	HasSpread               bool           `json:"hasSpread"`
+	BookSource              string         `json:"bookSource,omitempty"`
+	BookAt                  int64          `json:"bookAt,omitempty"`
+	HasQuoteVolume24h       bool           `json:"hasQuoteVolume24h"`
+	HasChange24h            bool           `json:"hasChange24h"`
+	ExitOnly                bool           `json:"exitOnly,omitempty"`
+	ContractType            string         `json:"-"`
+	Symbol                  string         `json:"symbol"`
+	Price                   float64        `json:"price"`
+	Changes                 []WindowChange `json:"changes,omitempty"` // 可配置窗口涨跌幅（新口径，前端动态列）
+	Change1mPct             float64        `json:"change1mPct"`       // 旧固定字段：窗口含 60s 时镜像同步，兼容旧消费方
+	Change5mPct             float64        `json:"change5mPct"`
+	Change15mPct            float64        `json:"change15mPct"`
+	Change24hPct            float64        `json:"change24hPct"`
+	Volume1m                float64        `json:"volume1m"`
+	VolumeRatio             float64        `json:"volumeRatio"`
+	SpreadPct               float64        `json:"spreadPct"`
+	QuoteVolume24h          float64        `json:"quoteVolume24h"`
+	VolatilityPct           float64        `json:"volatilityPct"`
+	VolatilityWindowSec     int            `json:"volatilityWindowSec,omitempty"`  // 本快照实际使用的波动率窗口（秒）
+	VolatilityIncomplete    bool           `json:"volatilityIncomplete,omitempty"` // 历史未覆盖窗口，保留原计算值供兼容使用
+	VolatilityGapped        bool           `json:"volatilityGapped,omitempty"`     // 长窗首尾已覆盖，中间缺少分钟线，振幅仅供参考
+	InCooldown              bool           `json:"inCooldown"`
+	CooldownRemain          int64          `json:"cooldownRemainSec"`
+	TickSize                float64        `json:"tickSize"` // 交易所最小价格变动（前端按其精度展示价格）
+	HasPosition             bool           `json:"hasPosition"`
+	SignalType              string         `json:"signalType,omitempty"`
+	Radar                   *RadarReading  `json:"radar,omitempty"`
+	VolumeAlert             bool           `json:"volumeAlert,omitempty"`
+	OptionVolumeStatus      string         `json:"optionVolumeStatus,omitempty"`
+	OptionRadarVolumeStatus string         `json:"optionRadarVolumeStatus,omitempty"`
+	TS                      time.Time      `json:"ts"`
 }
 
-// RadarReading 使用独立的固定窗口，隐藏表格列不影响监测。
+// RadarHit 保存命中时的实测值和规则参数，历史回看不依赖当前配置。
+// 急跌按正的跌幅记录。量价齐升的窗口指涨幅周期，量比分子固定为近一分钟量。
+type RadarHit struct {
+	Rule        string  `json:"rule"`
+	Value       float64 `json:"value"`
+	Threshold   float64 `json:"threshold"`
+	WindowSec   int     `json:"windowSec,omitempty"`
+	BaselineMin int     `json:"baselineMin,omitempty"`
+	RisePct     float64 `json:"risePct,omitempty"`
+	MinRisePct  float64 `json:"minRisePct,omitempty"`
+	CooldownSec int     `json:"cooldownSec"`
+}
+
+// RadarReading 的 Hits 与 Tags 按序对应。旧记录仅有标签，1m/5m 指标始终保留原口径。
 type RadarReading struct {
-	Tags        []string  `json:"tags"`
-	Change1mPct float64   `json:"change1mPct"`
-	Change5mPct float64   `json:"change5mPct"`
-	VolumeRatio float64   `json:"volumeRatio"`
-	SpreadPct   float64   `json:"spreadPct"`
-	TS          time.Time `json:"ts"`
+	BookSource     string     `json:"bookSource,omitempty"`
+	ReferencePrice float64    `json:"referencePrice,omitempty"` // 比价格采样更早到达的盘口中间价，仅用于解释异动
+	Tags           []string   `json:"tags"`
+	Hits           []RadarHit `json:"hits,omitempty"`
+	Change1mPct    float64    `json:"change1mPct"`
+	Change5mPct    float64    `json:"change5mPct"`
+	VolumeRatio    float64    `json:"volumeRatio"`
+	SpreadPct      float64    `json:"spreadPct"`
+	TS             time.Time  `json:"ts"`
 }
 
 // RadarEvent 只用于回看异动，不能进入交易信号队列。
@@ -256,6 +282,8 @@ type Position struct {
 	CurrentPrice    float64            `json:"currentPrice"`
 	HighestPrice    float64            `json:"highestPrice"`
 	LowestPrice     float64            `json:"lowestPrice"`
+	ObservedHigh    float64            `json:"observedHigh,omitempty"` // 复盘采样独立于移动止损峰谷，不用入场价初始化
+	ObservedLow     float64            `json:"observedLow,omitempty"`
 	TPPrice         float64            `json:"takeProfitPrice"`
 	SLPrice         float64            `json:"stopLossPrice"`
 	TickSize        float64            `json:"tickSize,omitempty"` // 交易所价格步长，供挂止盈止损单与重启恢复规整精度
@@ -430,6 +458,7 @@ type TradeRecord struct {
 	PnLPct            float64            `json:"pnlPct"`
 	MfePct            float64            `json:"mfePct"`
 	MaePct            float64            `json:"maePct"`
+	ExcursionSource   string             `json:"excursionSource,omitempty"`
 	EntryReason       string             `json:"entryReason,omitempty"`
 	ExitReason        string             `json:"exitReason,omitempty"`
 	Mode              string             `json:"mode"`

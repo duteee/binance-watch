@@ -11,10 +11,11 @@ import {
   type SplitNode
 } from "../lib/layoutStore";
 import ActivePoolPanel from "./ActivePoolPanel";
-import ScannerTable from "./ScannerTable";
 import WatchlistPanel from "./WatchlistPanel";
 import PositionsPanel from "./PositionsPanel";
 import LogsPanel from "./LogsPanel";
+import { ModalSurface } from "./ui/dialog";
+import { useStore } from "../lib/store";
 import { cn } from "../lib/utils";
 
 const ChartPanel = lazy(() => import("./ChartPanel"));
@@ -29,9 +30,8 @@ export const PANEL_META: Record<PanelId, { title: string; icon: typeof Activity 
 export const PANEL_IDS = Object.keys(PANEL_META) as PanelId[];
 
 function PanelBody({ panel }: { panel: PanelId }) {
-  const watchMode = useLayoutStore((s) => s.watchlistMode);
   if (panel === "active") return <ActivePoolPanel />;
-  if (panel === "watchlist") return watchMode === "compact" ? <WatchlistPanel /> : <ScannerTable embedded />;
+  if (panel === "watchlist") return <WatchlistPanel />;
   if (panel === "chart") {
     return (
       <Suspense fallback={<div className="flex h-full items-center justify-center bg-panel text-xs text-muted">K 线图加载中…</div>}>
@@ -95,7 +95,7 @@ function LeafView({
     <div data-dock-leaf={node.id} className="relative flex h-full min-h-0 min-w-0 flex-col border border-line bg-panel">
       <div
         className={cn(
-          "flex h-[30px] shrink-0 select-none items-stretch border-b border-line bg-input",
+          "@container/header flex h-[30px] shrink-0 select-none items-stretch border-b border-line bg-input",
           !locked && "cursor-grab active:cursor-grabbing"
         )}
         onPointerDown={(e) => onHeaderDown(active, node.id, e)}
@@ -127,9 +127,9 @@ function LeafView({
             })}
           </div>
         ) : (
-          <span className="flex items-center gap-1.5 px-1.5 text-[11px] font-bold tracking-wide text-body whitespace-nowrap">
-            <Icon className="h-3.5 w-3.5 text-accent" />
-            {Meta.title}
+          <span className="flex min-w-0 items-center gap-1.5 px-1.5 text-[11px] font-bold tracking-wide text-body whitespace-nowrap">
+            <Icon className="hidden h-3.5 w-3.5 text-accent @[184px]/header:block" />
+            <span className="truncate">{Meta.title}</span>
           </span>
         )}
         <span className="ml-auto flex items-center gap-0.5 pr-1">
@@ -378,6 +378,8 @@ function FloatWinView({ f }: { f: FloatWin }) {
 }
 
 export default function DockWorkspace() {
+  const reviewPopup = useStore(s => s.review?.popup);
+  const reviewTrade = useStore(s => s.reviewTrade);
   const tree = useLayoutStore((s) => s.tree);
   const floats = useLayoutStore((s) => s.floats);
   const maximizedLeaf = useLayoutStore((s) => s.maximizedLeaf);
@@ -449,6 +451,13 @@ export default function DockWorkspace() {
 
   return (
     <div data-dock-workspace className="relative h-full min-h-0 min-w-0 overflow-hidden">
+      {reviewPopup && (
+        <ModalSurface title="台账复盘" onDismiss={() => reviewTrade()} className="w-[1160px] h-[760px]">
+          <Suspense fallback={<div className="p-4 text-xs text-muted">正在加载走势图…</div>}>
+            <ChartPanel embedded popup />
+          </Suspense>
+        </ModalSurface>
+      )}
       {empty ? (
         <div className="flex h-full flex-col items-center justify-center gap-3 border border-dashed border-line2 bg-panel text-center">
           <div className="text-sm font-semibold text-body">工作区为空 — 所有窗口都已关闭</div>

@@ -3,12 +3,14 @@ package market
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,22 +85,39 @@ func WeightAllowed(used, limit int, core bool) bool {
 
 // BinanceFeed 真实行情：exchangeInfo 发现 + 全市场完整 ticker/bookTicker 双连接热备。
 type BinanceFeed struct {
-	cfgMu         sync.RWMutex // 保护 cfg 热更新与并发读
-	cfg           config.Config
-	contractSizes map[string]float64 // COIN-M 每张合约的美元面值，随交易规则整体更新
-	http          *http.Client
-	proxy         func(*http.Request) (*url.URL, error)
-	wt            *WeightTracker
-	mu            sync.Mutex
-	cumVol        map[string]float64
-	poolSet       bool
+	cfgMu           sync.RWMutex // 保护 cfg 热更新与并发读
+	cfg             config.Config
+	contractSizes   map[string]float64 // COIN-M 每张合约的美元面值，随交易规则整体更新
+	http            *http.Client
+	proxy           func(*http.Request) (*url.URL, error)
+	wt              *WeightTracker
+	traffic         *TrafficMeter
+	mu              sync.Mutex
+	cumVol          map[string]float64
+	tickerTime      map[string]int64 // 各合约已接收的最新 ticker 事件时间（毫秒）
+	poolSet         bool
+	priceRetryUntil atomic.Int64 // U 本位补价限流只暂停该请求，不阻塞行情或交易
 	// ws 压缩协商结果只打一次日志（进程级），避免重连风暴刷屏。
 	wsCompLogged atomic.Bool
 	wsCompWarned atomic.Bool
 }
 
 func NewBinanceFeed(cfg config.Config) *BinanceFeed {
-	return newBinanceFeed(cfg, cfg.PublicTransport())
+	return NewMeteredBinanceFeed(cfg, nil)
+}
+
+// NewMeteredBinanceFeed 保留原有传输策略和连接复用，计量器可跨行情重连或市场切换共享。
+func NewMeteredBinanceFeed(cfg config.Config, meter *TrafficMeter) *BinanceFeed {
+	return newMeteredFeed(cfg, cfg.PublicTransport(), meter)
+}
+
+func newMeteredFeed(cfg config.Config, tr *http.Transport, meter *TrafficMeter) *BinanceFeed {
+	if meter != nil {
+		tr.DialContext = meter.dial(trafficREST, tr.DialContext)
+	}
+	f := newBinanceFeed(cfg, tr)
+	f.traffic = meter
+	return f
 }
 
 func newBinanceFeed(cfg config.Config, transport *http.Transport) *BinanceFeed {
@@ -308,12 +327,14 @@ func tickerNumber(raw string) (float64, bool) {
 // subscriptions, including positions kept solely for exits.
 func (f *BinanceFeed) SetTrackedSymbols(metas []model.SymbolMeta) {
 	next := make(map[string]float64, len(metas))
+	times := make(map[string]int64, len(metas))
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, m := range metas {
 		next[m.Symbol] = f.cumVol[m.Symbol]
+		times[m.Symbol] = f.tickerTime[m.Symbol]
 	}
-	f.cumVol, f.poolSet = next, true
+	f.cumVol, f.tickerTime, f.poolSet = next, times, true
 }
 
 // 权重拦截/限流日志节流（30s）：轮询类调用失败时避免刷爆日志缓冲与 stdout。
@@ -329,6 +350,11 @@ func logThrottled(last *atomic.Int64, window time.Duration) bool {
 	return last.CompareAndSwap(prev, now)
 }
 
+type marketRateLimit struct {
+	error
+	until time.Time
+}
+
 // getJSON 统一 REST GET：发送前检查权重预算，响应后回填权重观测；
 // 429/418 视为限流错误返回交易所原文，调用方各自退避或重试。
 func (f *BinanceFeed) getJSON(ctx context.Context, path string, estWeight int, core bool, out any) error {
@@ -342,19 +368,32 @@ func (f *BinanceFeed) getJSON(ctx context.Context, path string, estWeight int, c
 	if err != nil {
 		return err
 	}
+	f.traffic.observeREST(req.URL.Path)
 	resp, err := f.http.Do(req)
 	if err != nil {
 		return f.connectionError(ctx, "REST", err)
 	}
 	defer resp.Body.Close()
-	f.wt.Observe(firstNonEmpty(resp.Header.Get("X-MBX-USED-WEIGHT-1M"), resp.Header.Get("X-MBX-USED-WEIGHT")))
+	// U 本位 bookTicker 和 price v2 的权重响应头不可靠，不能覆盖其他请求的观测。
+	if req.URL.Path != bookSnapshotPath && req.URL.Path != futuresPricePath {
+		f.wt.Observe(firstNonEmpty(resp.Header.Get("X-MBX-USED-WEIGHT-1M"), resp.Header.Get("X-MBX-USED-WEIGHT")))
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 418 {
 			if logThrottled(&lastRateLimitLog, 30*time.Second) {
 				slog.Warn("binance rate limited by exchange", "path", path, "status", resp.StatusCode, "retryAfter", resp.Header.Get("Retry-After"))
 			}
-			return fmt.Errorf("binance rate limit %d retry-after=%s body=%s", resp.StatusCode, resp.Header.Get("Retry-After"), util.Trunc(string(body), 200))
+			header := resp.Header.Get("Retry-After")
+			until, err := http.ParseTime(header)
+			if err != nil || !until.After(time.Now()) {
+				seconds, err := strconv.ParseInt(header, 10, 32)
+				if err != nil || seconds < 1 {
+					seconds = 60
+				}
+				until = time.Now().Add(time.Duration(seconds) * time.Second)
+			}
+			return &marketRateLimit{fmt.Errorf("binance rate limit %d retry-after=%s body=%s", resp.StatusCode, header, util.Trunc(string(body), 200)), until}
 		}
 		return fmt.Errorf("binance %s -> %d %s", path, resp.StatusCode, util.Trunc(string(body), 300))
 	}
@@ -367,27 +406,52 @@ func (f *BinanceFeed) PollPricesOnce(ctx context.Context, symbols []string, onTi
 	if !f.wt.Allow(2, true) {
 		return
 	}
-	if f.getCfg().Market.Universe == "options" {
+	universe := f.getCfg().Market.Universe
+	if universe == "futures" && time.Now().UnixNano() < f.priceRetryUntil.Load() {
+		return
+	}
+	if universe == "options" {
 		f.pollOptionsOnce(ctx, onTick)
 		return
 	}
 	var rows []struct {
-		Symbol string `json:"symbol"`
-		Price  string `json:"price"`
+		Symbol  string          `json:"symbol"`
+		Price   string          `json:"price"`
+		Time    int64           `json:"time"`
+		Product json.RawMessage `json:"st"`
 	}
 	path := f.tickerPricePath()
-	if len(symbols) > 0 && len(symbols) <= 20 {
+	started := time.Now() // 请求期间若 WS 已恢复，响应不得覆盖更新的实时价
+	if universe != "futures" && len(symbols) > 0 && len(symbols) <= 20 {
 		b, _ := json.Marshal(symbols)
 		path += "?symbols=" + url.QueryEscape(string(b))
 	}
 	if err := f.getJSON(ctx, path, 2, true, &rows); err != nil {
+		var limited *marketRateLimit
+		if universe == "futures" && errors.As(err, &limited) {
+			f.priceRetryUntil.Store(limited.until.UnixNano())
+		}
 		slog.Warn("rest price poll failed", "err", err)
 		return
 	}
 	now := time.Now()
 	for _, r := range rows {
-		if px := util.ParseFloat(r.Price); px > 0 {
-			onTick(model.Tick{Symbol: r.Symbol, Price: px, TS: now})
+		ts := started
+		if universe == "futures" {
+			// The transaction time is a price observation, not a heartbeat.
+			// Never make an old trade look fresh to a timer-based strategy.
+			if !usdmProduct(r.Product) || r.Time <= 0 || staleMarketTime(r.Time, now) || r.Time > now.Add(2*time.Second).UnixMilli() {
+				continue
+			}
+			if len(symbols) > 0 && !slices.Contains(symbols, r.Symbol) {
+				continue
+			}
+			if traded := time.UnixMilli(r.Time); traded.Before(ts) {
+				ts = traded
+			}
+		}
+		if px := util.ParseFloat(r.Price); px > 0 && !math.IsInf(px, 0) {
+			onTick(model.Tick{Symbol: r.Symbol, Price: px, TS: ts})
 		}
 	}
 }

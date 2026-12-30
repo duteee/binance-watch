@@ -101,21 +101,20 @@ func (f *BinanceFeed) discoverOptions(ctx context.Context) ([]model.SymbolMeta, 
 	return metas, nil
 }
 
-// pollOptionsOnce 期权断流补数：拉全量期权 ticker 并以最新价/买卖一生成 Tick。
-// 期权无全市场 ticker 流时，实时价由本轮询兜底（看门狗在 WS 陈旧时周期调用）。
+// 断流时只为原有的持仓和价格查询保留最新价。REST ticker 不能恢复实时盘口。
 func (f *BinanceFeed) pollOptionsOnce(ctx context.Context, onTick func(model.Tick)) {
+	started := time.Now()
 	var rows []map[string]any
 	if err := f.getJSON(ctx, f.adapter().pricePath, 2, true, &rows); err != nil {
 		slog.Warn("options ticker poll failed", "err", err)
 		return
 	}
-	now := time.Now()
 	for _, row := range rows {
 		sym := strField(row, "symbol")
 		px := util.ParseFloat(firstStr(row, "lastPrice", "markPrice"))
 		if px <= 0 || sym == "" {
 			continue
 		}
-		onTick(model.Tick{Symbol: sym, Price: px, Bid: util.ParseFloat(strField(row, "bidPrice")), Ask: util.ParseFloat(strField(row, "askPrice")), TS: now})
+		onTick(model.Tick{Symbol: sym, Price: px, TS: started, OptionLastPrice: true})
 	}
 }

@@ -8,9 +8,9 @@ import type { AppConfig } from "../lib/types";
 
 export type CenterPage = EditorPage | "overview" | "access" | "drills" | "worker" | "appearance" | "notifications";
 export function isSettings(page: CenterPage | null) {
-  return page === "market" || page === "scanner" || page === "appearance" || page === "notifications" || page === "access";
+  return page === "market" || page === "scanner" || page === "radar" || page === "subscriptions" || page === "appearance" || page === "notifications" || page === "access";
 }
-type Draft = { base: AppConfig; page: EditorPage; inputs: Inputs; revision?: string };
+type Draft = { base: AppConfig; page: EditorPage; lastKey: SettingKey; inputs: Inputs; revision?: string };
 type Route = { page: CenterPage | null; focus?: SettingKey; initial?: boolean };
 
 export function useControlCenter() {
@@ -49,6 +49,8 @@ export function useControlCenter() {
     onSuccess(saved, edit) {
       if (useStore.getState().accountChanging) return;
       qc.setQueryData(["config"], saved);
+      if (scopeOf(edit.page) === "shared")
+        void qc.invalidateQueries({ queryKey: ["market-subscriptions"] });
       setDraft(undefined);
       const text = scopeOf(edit.page) === "shared" ? "共享行情设置已保存并热更新" : "当前账户风控与执行设置已保存并热更新";
       setMessage(text);
@@ -92,7 +94,7 @@ export function useControlCenter() {
     change(editPage: EditorPage, key: SettingKey, value: string) {
       if (!base || save.isPending || stale) return;
       setMessage("");
-      setDraft({ base, page: editPage, revision, inputs: { ...draft?.inputs, [key]: value } });
+      setDraft({ base, page: editPage, lastKey: key, revision, inputs: { ...draft?.inputs, [key]: value } });
     },
     submit() {
       if (review && dirty && draft && prepared?.valid && !stale && !save.isPending) save.mutate(draft);

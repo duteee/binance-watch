@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { fields, initialValue, scopeOf, type EditorPage, type SettingKey } from "../lib/settings";
+import { fields, initialValue, scopeOf, settingHint, type EditorPage, type SettingKey } from "../lib/settings";
 import { useStore } from "../lib/store";
 import { modeLabels } from "../lib/trading";
 import { Dialog } from "./ui/dialog";
@@ -7,6 +7,9 @@ import { Button } from "./ui/button";
 import { Label } from "./ui/input";
 import { Switch } from "./ui/switch";
 import type { ControlCenter } from "./useControlCenter";
+import RadarSettings from "./RadarSettings";
+import SubscriptionSettings from "./SubscriptionSettings";
+import { bookImpact, bookModes } from "../lib/subscriptions";
 
 const groups: Record<EditorPage, [string, string, SettingKey?][]> = {
   limits: [
@@ -16,13 +19,12 @@ const groups: Record<EditorPage, [string, string, SettingKey?][]> = {
   manual: [["手动仓保护", "填 0 可关闭对应保护。策略仓仍按开仓时冻结的退出规则执行。"]],
   execution: [["委托执行", "多市场策略按此方式自动下单，手动委托以交易表单为准。自动期权委托始终使用限价 IOC。"]],
   market: [["监控池过滤", "影响所有运行账户。已有仓位仍可能以仅跟踪方式保留。"]],
-  scanner: [
-    ["扫描窗口", "窗口调整会影响所有账户的行情统计。"],
-    ["异动提醒", "提醒由后端持续记录，不会下单。填 0 关闭对应提醒。", "alertChange1mPct"],
-  ],
+  scanner: [["行情统计", "设置行情表的统计窗口。异动雷达的周期与量比基准单独设置。"]],
+  radar: [],
+  subscriptions: [],
 };
 
-const display = (s: string) => ({ true: "开启", false: "关闭", MARKET: "市价单", LIMIT_IOC: "滑点限价 IOC" }[s] ?? (s || "空名单"));
+const display = (s: string) => ({ true: "开启", false: "关闭", MARKET: "市价单", LIMIT_IOC: "滑点限价 IOC", ...bookModes }[s] ?? (s || "空名单"));
 
 export default function SettingsEditor({ center: c, page, liveCount }: {
   center: ControlCenter; page: EditorPage; liveCount?: number;
@@ -54,7 +56,9 @@ export default function SettingsEditor({ center: c, page, liveCount }: {
   const errors = fields.filter(f => prepared?.errors[f.key]);
   const ratio = config.risk.stopLossPct > 0 ? config.risk.takeProfitPct / config.risk.stopLossPct : 0;
   return <>
-    {shared && <p className="cc-alert">全账户共享 · {affected}。修改前请确认后台账户的监控范围。</p>}
+    {shared && page !== "subscriptions" && <p className="cc-alert">全账户共享 · {affected}。修改前请确认后台账户的监控范围。</p>}
+    {page === "subscriptions" && <SubscriptionSettings center={c} config={config} status={status} />}
+    {page === "radar" && <RadarSettings center={c} base={base} />}
     {groups[page].map(([name, description, from], index, rows) => {
       const end = rows[index + 1]?.[2];
       return <section className="cc-box" key={name}>
@@ -67,9 +71,8 @@ export default function SettingsEditor({ center: c, page, liveCount }: {
             const id = "setting-" + f.key;
             const label = f.label + (f.unit ? " (" + f.unit + ")" : "");
             return <div key={f.key} className={"cc-row " + (f.kind === "symbols" || f.kind === "windows" ? "cc-wide" : "")}>
-              <div><Label className="mb-0" htmlFor={id}>{f.label}</Label><p id={id + "-hint"}>{f.key === "trailingStopPct" && !status.multiMarket
-                ? "单市场需峰值浮盈先达到阈值后才启用移动止损。" : f.key === "maxSlippageBps" && config.execution.orderType !== "LIMIT_IOC"
-                ? "不限制市价单。多市场自动期权委托仍使用该值，填 0 时默认 50 bps。" : f.hint}</p>
+              <div><Label className="mb-0" htmlFor={id}>{f.label}</Label>
+                <p id={id + "-hint"}>{settingHint(f, config, status.multiMarket)}</p>
                 {error && <p className="cc-negative">{error}</p>}
               </div>
               {f.kind === "toggle" ? <Switch id={id} checked={value === "true"} onChange={on => change(String(on))} disabled={c.saving || c.stale} aria-label={label} /> :
@@ -111,8 +114,10 @@ export default function SettingsEditor({ center: c, page, liveCount }: {
       {prepared?.changes.map(({ field, before, after }) => <div key={field.key} className="cc-diff">
         <b>{field.label} {field.unit}</b><span>{display(before)} → {display(after)}</span>
       </div>)}
+      {prepared?.changes.some(c => c.field.page === "subscriptions") && config.scanner.subscriptions &&
+        <p className="cc-alert">仅影响 U 本位。{bookImpact(config.scanner.subscriptions)}策略、交易和风控需要的实时行情会保留。</p>}
       <p className="cc-note">{c.stale ? "版本变化，请取消后重新核对。" : shared
-        ? "将更新所有账户共用的监控池或扫描设置。" : "仅修改当前账户的风控与执行设置，共享行情设置保持不变。"}</p>
+        ? "将更新所有账户共用的行情设置。" : "仅修改当前账户的风控与执行设置，共享行情设置保持不变。"}</p>
     </Dialog>
   </>;
 }

@@ -140,8 +140,7 @@ func (s *Service) Command(ctx context.Context, c Control) error {
 
 // Poll only symbols which already carry exposure. A failed public quote
 // cannot delay forced exits or the independent risk checks in Run.
-func (s *Service) poll(ctx context.Context, out chan<- feedResult) {
-	h := market.NewPairHistory(s.network)
+func (s *Service) poll(ctx context.Context, out chan<- feedResult, h *market.PairHistory) {
 	var sent int64
 	for ctx.Err() == nil {
 		now := time.Now()
@@ -183,7 +182,7 @@ func (s *Service) poll(ctx context.Context, out chan<- feedResult) {
 	}
 }
 
-func (s *Service) Run(ctx context.Context) {
+func (s *Service) Run(ctx context.Context, meter *market.TrafficMeter) {
 	if !s.active.CompareAndSwap(false, true) {
 		return
 	}
@@ -192,7 +191,7 @@ func (s *Service) Run(ctx context.Context) {
 	defer s.active.Store(false)
 	b := s.book
 	input := make(chan feedResult, 1)
-	go s.poll(ctx, input)
+	go s.poll(ctx, input, market.NewPairHistory(s.network, meter))
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	if b.Mode == "live" && len(b.Positions) > 0 {

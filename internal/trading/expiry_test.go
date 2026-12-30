@@ -97,6 +97,13 @@ func TestAutoExpiryAndReplay(t *testing.T) {
 				len(trades) != 1 || trades[0].Universe != tc.u || trades[0].NetPnL != audits[0].PnL {
 				t.Fatal("lost, duplicated or misattributed expiry", audits, trades)
 			}
+			move := (tc.price - h.Position.EntryPrice) / h.Position.EntryPrice * 100
+			if tc.side == "SHORT" {
+				move = -move
+			}
+			if tr := trades[0]; tr.ExcursionSource != "endpoints" || tr.MfePct != max(0, move) || tr.MaePct != min(0, move) {
+				t.Fatal("settlement price missing from review", tr)
+			}
 			d = fakeDesk(t, &c, dir, &px)
 			out := d.View()
 			if len(out.Settlements) != 1 || len(out.Risk.Positions) != 0 || out.Risk.Halted || out.Settlements[0].Price != tc.price || math.Abs(out.Settlements[0].Net-tc.net) > 1e-7 || math.Abs(d.Cash()-100000-tc.net) > 1e-7 {

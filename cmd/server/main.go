@@ -23,6 +23,7 @@ import (
 	"binance-trader/internal/monitoring"
 	"binance-trader/internal/notify"
 	"binance-trader/internal/portfolios"
+	"binance-trader/internal/review"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
 	"binance-trader/internal/trading"
@@ -136,7 +137,7 @@ func run(args ...string) error {
 	}
 	broker := buildBroker()
 
-	runners := &accountRunners{hub: hub}
+	runners := &accountRunners{hub: hub, exposureChanges: make(chan struct{}, 1)}
 	var mgr strategyManager
 	var legacy *execution.Manager
 	if multi {
@@ -241,7 +242,8 @@ func run(args ...string) error {
 		wallet.replace(ctx, legacy, cfgMgr.Get(), broker)
 	}
 	defer wallet.stop()
-	stopPairs, err := startPairs(ctx, *pairFile, *pairLive, cfgMgr.Get(), legacy, srv)
+	feeds := newFeedRunner(cfgMgr, eng, mgr, srv)
+	stopPairs, err := startPairs(ctx, *pairFile, *pairLive, cfgMgr.Get(), legacy, srv, feeds.traffic)
 	if err != nil {
 		return err
 	}
@@ -264,7 +266,6 @@ func run(args ...string) error {
 		cancel()
 	}()
 
-	feeds := newFeedRunner(cfgMgr, eng, mgr, srv)
 	feeds.clocks = runners
 	if multi {
 		feeds.running = accounts.Running
@@ -273,6 +274,11 @@ func run(args ...string) error {
 	srv.SetRadarLog(radarLog)
 	feeds.history = poolHistory
 	srv.SetPoolHistory(poolHistory)
+	if ranges, err := review.Load("data"); err != nil {
+		slog.Warn("复盘行情读取失败，历史缺失记录仅按开平价估计", "err", err)
+	} else {
+		srv.SetReviewRanges(ranges)
+	}
 
 	rebuildBroker := func() {
 		if multi {
@@ -291,6 +297,9 @@ func run(args ...string) error {
 		return nil
 	}
 	srv.OnUniverseRefresh = feeds.requestRefresh
+	srv.OnRadarUpdate = feeds.updateRadar
+	srv.OnSubscriptionsUpdate = feeds.requestBookUpdate
+	srv.MarketSubscriptions = func(id string) any { return feeds.subscriptionStatus(id) }
 	srv.OnExecutionSwitch = rebuildBroker
 
 	var writers sync.WaitGroup
@@ -330,7 +339,7 @@ func run(args ...string) error {
 					if !multi {
 						held = mgr.HasPositionMap()
 					}
-					payload, err := json.Marshal(eng.Snapshots(time.Now(), cur.Scanner.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), held))
+					payload, err := json.Marshal(eng.LiveSnapshots(time.Now(), cur.Scanner.VolumeSurgeWindowMin, cur.ScannerWindows(), cur.VolatilityWindow(), held))
 					if err == nil {
 						redisPub.Publish(ctx, payload)
 					}
@@ -344,10 +353,11 @@ func run(args ...string) error {
 	go func() { defer writers.Done(); feeds.run(ctx) }()
 	if multi {
 		writers.Add(1)
-		go func() { defer writers.Done(); runners.backgroundFeeds(ctx, cfgMgr) }()
+		go func() { defer writers.Done(); runners.backgroundFeeds(ctx, cfgMgr, feeds.traffic) }()
 		accounts.Start(func(session *portfolios.Session) func() {
 			r := newLiveRunner(eng, session.Desk, session.Journal, hub, nt, cfgMgr, session.Strategies)
 			r.marketSource = feeds.strategySource
+			r.bookChanges = feeds.bookChanges
 			return runners.start(ctx, session, r)
 		})
 	} else {

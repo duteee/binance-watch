@@ -109,7 +109,7 @@ func (source backgroundSource) publish(g *accountRunners, q market.StrategyQuote
 	})
 }
 
-func (g *accountRunners) backgroundFeeds(ctx context.Context, cfg *config.Manager) {
+func (g *accountRunners) backgroundFeeds(ctx context.Context, cfg *config.Manager, meter *market.TrafficMeter) {
 	var wg sync.WaitGroup
 	start := func(source backgroundSource) {
 		c := cfg.Get()
@@ -118,7 +118,7 @@ func (g *accountRunners) backgroundFeeds(ctx context.Context, cfg *config.Manage
 		if source.demo {
 			c.Binance.WSBase = demoStreams[source.universe]
 		}
-		feed := market.NewBinanceFeed(c)
+		feed := market.NewMeteredBinanceFeed(c, meter)
 		wg.Go(func() {
 			feed.RunStrategyWS(ctx, func() []market.QuoteSubscription { return source.subscriptions(g) },
 				func(q market.StrategyQuote) { source.publish(g, q) })

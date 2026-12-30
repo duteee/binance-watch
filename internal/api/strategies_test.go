@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"binance-trader/internal/config"
 	"binance-trader/internal/execution"
 	"binance-trader/internal/market"
 	"binance-trader/internal/model"
+	"binance-trader/internal/review"
 	"binance-trader/internal/store"
 	"binance-trader/internal/strategyx"
 )
@@ -188,7 +190,9 @@ func TestActiveTargetsTradesAndAuditEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	_ = st.AppendTrade(model.TradeRecord{ID: 1, Symbol: "BTCUSDT", Side: "LONG", NetPnL: 25})
+	_ = st.AppendTrade(model.TradeRecord{ID: 1, Symbol: "BTCUSDT", Side: "LONG", NetPnL: 25,
+		Universe: "futures", Mode: "paper", EntryPrice: 100, ExitPrice: 125,
+		EntryTS: time.Unix(25, 0), ExitTS: time.Unix(142, 0)})
 	_ = st.AppendAudit(model.AuditEvent{ID: 1, Kind: "ACTIVATED", Symbol: "BTCUSDT", Reason: "test"})
 
 	eng := market.NewEngine()
@@ -197,6 +201,7 @@ func TestActiveTargetsTradesAndAuditEndpoints(t *testing.T) {
 	srv.SetActiveTargetsFunc(func() []model.ActiveTarget {
 		return []model.ActiveTarget{{StrategyID: "s1", Symbol: "BTCUSDT", Phase: "ACTIVE", RemainBars: 12}}
 	})
+	srv.SetReviewRanges(review.Ranges{"futures/BTCUSDT/60/120": {High: 130, Low: 92}})
 
 	for _, tc := range []struct {
 		path string
@@ -204,6 +209,9 @@ func TestActiveTargetsTradesAndAuditEndpoints(t *testing.T) {
 	}{
 		{"/api/strategies/active", "BTCUSDT"},
 		{"/api/trades", `"netPnlUsdt":25`},
+		{"/api/trades", `"excursionSource":"klines"`},
+		{"/api/trades", `"mfePct":30`},
+		{"/api/trades", `"maePct":-8`},
 		{"/api/audit", `"kind":"ACTIVATED"`},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -212,6 +220,9 @@ func TestActiveTargetsTradesAndAuditEndpoints(t *testing.T) {
 		if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(tc.want)) {
 			t.Fatalf("%s failed: code=%d body=%s", tc.path, rec.Code, rec.Body.String())
 		}
+	}
+	if saved := st.LoadRecentTrades(1)[0]; saved.MfePct != 0 || saved.MaePct != 0 || saved.ExcursionSource != "" {
+		t.Fatal("review changed original ledger")
 	}
 }
 
